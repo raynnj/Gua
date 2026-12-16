@@ -1,0 +1,199 @@
+import AliRtcEngine, {
+  AliRtcDataChannelMsg,
+  AliRtcSdkChannelProfile,
+  AliRtcSdkClientRole,
+} from 'aliyun-rtc-sdk';
+
+export interface RtcVoiceListener {
+  onJoinResult(success: boolean, message?: string): void;
+  onRemoteUserOffline(uid: string): void;
+  onDataChannelMessage(uid: string, bytes: Uint8Array): void;
+  onSpeakingUsersChanged(speakingUids: Set<string>, localSpeaking: boolean): void;
+}
+
+export interface RtcVoiceEngine {
+  joinRoom(params: {
+    base64Token: string;
+    displayName: string;
+    initialMicEnabled: boolean;
+    initialVoiceVolume: number; // 0..100
+    listener: RtcVoiceListener;
+  }): Promise<void>;
+  leaveRoom(): Promise<void>;
+  setMicMuted(muted: boolean): void;
+  setDeafened(deafened: boolean): void;
+  setPlayoutVolume(volume: number): void;
+  sendDataChannelMessage(bytes: Uint8Array): boolean;
+  release(): Promise<void>;
+}
+
+/**
+ * 阿里云 ARTC Web SDK 封装：
+ * - 纯语音模式 + 互动角色，确保 DataChannel 双向收发与 Android 100% 互通
+ * - 闭麦始终使用 muteLocalMic(true) 推静音帧，禁止停止推流导致 DataChannel 断链
+ */
+export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
+  private engine: AliRtcEngine | null = null;
+  private listener: RtcVoiceListener | null = null;
+  private savedVoiceVolume = 100;
+  private deafened = false;
+  private joined = false;
+
+  async joinRoom(params: {
+    base64Token: string;
+    displayName: string;
+    initialMicEnabled: boolean;
+    initialVoiceVolume: number;
+    listener: RtcVoiceListener;
+  }): Promise<void> {
+    this.listener = params.listener;
+    this.savedVoiceVolume = Math.max(0, Math.min(100, Math.round(params.initialVoiceVolume)));
+    this.deafened = false;
+
+    const support = await AliRtcEngine.isSupported();
+    if (!support.support) {
+      params.listener.onJoinResult(false, '当前浏览器不支持实时语音，请使用最新版 Chrome / Edge / Safari');
+      return;
+    }
+
+    const rtc = this.ensureEngine();
+    rtc.setChannelProfile(AliRtcSdkChannelProfile.AliRtcSdkInteractiveLive);
+    await rtc.setClientRole(AliRtcSdkClientRole.AliRtcSdkInteractive);
+    rtc.setAudioOnlyMode(true);
+
+    // 必须在 joinChannel 前开启双向自定义消息通道（DataChannel）
+    rtc.setParameter(
+      JSON.stringify({
+        data: {
+          enablePubDataChannel: true,
+          enableSubDataChannel: true,
+        },
+      }),
+    );
+
+    rtc.enableAudioVolumeIndication(400);
+    rtc.setPlayoutVolume(this.savedVoiceVolume);
+
+    try {
+      await rtc.joinChannel(params.base64Token, params.displayName);
+      this.joined = true;
+      rtc.muteLocalMic(!params.initialMicEnabled);
+      params.listener.onJoinResult(true);
+    } catch (err) {
+      this.joined = false;
+      const msg = err instanceof Error ? err.message : '进房失败';
+      params.listener.onJoinResult(false, msg);
+    }
+  }
+
+  async leaveRoom(): Promise<void> {
+    this.joined = false;
+    const rtc = this.engine;
+    if (rtc) {
+      try {
+        await rtc.leaveChannel();
+      } catch {
+        // ignore leave errors
+      }
+    }
+    this.listener = null;
+  }
+
+  setMicMuted(muted: boolean): void {
+    if (!this.engine || !this.joined) return;
+    this.engine.muteLocalMic(muted);
+  }
+
+  setDeafened(deafened: boolean): void {
+    this.deafened = deafened;
+    if (!this.engine) return;
+    this.engine.setPlayoutVolume(deafened ? 0 : this.savedVoiceVolume);
+  }
+
+  setPlayoutVolume(volume: number): void {
+    this.savedVoiceVolume = Math.max(0, Math.min(100, Math.round(volume)));
+    if (!this.engine || this.deafened) return;
+    this.engine.setPlayoutVolume(this.savedVoiceVolume);
+  }
+
+  sendDataChannelMessage(bytes: Uint8Array): boolean {
+    if (!this.engine || !this.joined) return false;
+    try {
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const msg = new AliRtcDataChannelMsg(copy.buffer);
+      this.engine.sendDataChannelMessage(msg);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async release(): Promise<void> {
+    await this.leaveRoom();
+    if (this.engine) {
+      try {
+        this.engine.destroy();
+      } catch {
+        // ignore destroy errors
+      }
+      this.engine = null;
+    }
+  }
+
+  private ensureEngine(): AliRtcEngine {
+    if (this.engine) return this.engine;
+    const rtc = AliRtcEngine.getInstance();
+
+    rtc.on('remoteUserOffLineNotify', (userId: string) => {
+      this.listener?.onRemoteUserOffline(userId);
+    });
+
+    rtc.on('dataChannelMsg', (uid: string, message: AliRtcDataChannelMsg) => {
+      if (!message?.data) return;
+      const bytes = new Uint8Array(message.data);
+      this.listener?.onDataChannelMessage(uid, bytes);
+    });
+
+    rtc.on('audioVolume', (speakers: Array<{ userId: string; volume: number }>) => {
+      const speakingUids = new Set<string>();
+      let localSpeaking = false;
+      for (const s of speakers ?? []) {
+        if (s.volume > 15) {
+          if (!s.userId || s.userId === '0') {
+            localSpeaking = true;
+          } else {
+            speakingUids.add(s.userId);
+          }
+        }
+      }
+      this.listener?.onSpeakingUsersChanged(speakingUids, localSpeaking);
+    });
+
+    this.engine = rtc;
+    return rtc;
+  }
+}
+
+/**
+ * 未配置云密钥时的本地空实现，用于纯界面体验与联调
+ */
+export class NoOpRtcVoiceEngine implements RtcVoiceEngine {
+  async joinRoom(params: {
+    base64Token: string;
+    displayName: string;
+    initialMicEnabled: boolean;
+    initialVoiceVolume: number;
+    listener: RtcVoiceListener;
+  }): Promise<void> {
+    params.listener.onJoinResult(true);
+  }
+  async leaveRoom(): Promise<void> {}
+  setMicMuted(_muted: boolean): void {}
+  setDeafened(_deafened: boolean): void {}
+  setPlayoutVolume(_volume: number): void {}
+  sendDataChannelMessage(_bytes: Uint8Array): boolean {
+    return true;
+  }
+  async release(): Promise<void> {}
+}

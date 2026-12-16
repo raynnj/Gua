@@ -36,7 +36,7 @@ Gua/
 ├── specs/                  # 跨端共享协议、签名算法与设计文档
 ├── shared/                 # 跨端共享预设头像、自定义表情与测试样例
 ├── android/                # [一期] Android 原生客户端 (Kotlin + Jetpack Compose)
-├── web/                    # [规划中] 网页端客户端 (TypeScript + React + Web SDK)
+├── web/                    # [二期] 网页端客户端 (Vite + React + TypeScript)
 └── ios/                    # [规划中] iOS 原生客户端 (Swift + SwiftUI)
 ```
 

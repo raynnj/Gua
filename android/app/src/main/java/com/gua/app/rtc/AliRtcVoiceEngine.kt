@@ -113,6 +113,8 @@ class AliRtcVoiceEngine(
 
     private fun ensureEngine(): AliRtcEngine {
         engine?.let { return it }
+        // 开启 H5 互通兼容模式，确保 Android 与 Web 端在同一房间内语音与 DataChannel 正常互通
+        AliRtcEngine.setH5CompatibleMode(1)
         val created = AliRtcEngine.getInstance(context.applicationContext)
         created.setRtcEngineEventListener(eventListener)
         created.setRtcEngineNotify(engineNotify)

@@ -23,10 +23,11 @@ android/captures/
 android/.cxx/
 android/app/release/
 
-# Web (future)
+# Web
 web/node_modules/
 web/dist/
 web/.vite/
+*.tsbuildinfo
 
 # iOS (future)
 ios/Pods/
