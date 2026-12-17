@@ -172,12 +172,37 @@ function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // 仅本地桌面端运行（窗口已锁定 APP_ORIGIN 且禁止跳转外部页面），关闭同源策略以直连私有 OSS 无需配 CORS 并可直接读取分片 ETag
+      webSecurity: false,
       backgroundThrottling: false,
     },
   });
 
   win.once('ready-to-show', () => {
     win.show();
+  });
+
+  const allowedNavOrigins = new Set([APP_ORIGIN]);
+  if (DEV_URL) {
+    try {
+      allowedNavOrigins.add(new URL(DEV_URL).origin);
+    } catch {
+      // ignore invalid DEV_URL
+    }
+  }
+
+  // 锁定窗口只能停留在本应用本地源，禁止页面跳转到任何外部网页
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      const origin = new URL(targetUrl).origin;
+      if (allowedNavOrigins.has(origin)) return;
+    } catch {
+      // fall through and block
+    }
+    event.preventDefault();
+    if (targetUrl.startsWith('https://') || targetUrl.startsWith('http://')) {
+      void shell.openExternal(targetUrl);
+    }
   });
 
   // 外部链接（例如下载 OSS 文件）用系统浏览器打开，不弹出空白 Electron 窗口
