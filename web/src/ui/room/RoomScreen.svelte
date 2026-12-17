@@ -66,7 +66,8 @@
   function formatFileSize(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
 
   async function handleSend() {
@@ -356,6 +357,44 @@
                 <span>{emoji.label}</span>
               </button>
             {/each}
+          </div>
+        </div>
+      {/if}
+
+      <!-- 上传进度条（大文件支持分片与断点续传） -->
+      {#if store.uploadProgress}
+        <div class="shrink-0 px-3.5 py-2 bg-card border-t border-white/[0.07]">
+          <div class="max-w-3xl mx-auto space-y-1.5">
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <div class="flex items-center gap-2 min-w-0">
+                <Loader2 class="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />
+                <span class="text-slate-200 truncate">{store.uploadProgress.fileName}</span>
+                {#if store.uploadProgress.resumed}
+                  <span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] shrink-0">
+                    续传中
+                  </span>
+                {/if}
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <span class="text-slate-400 font-mono tabular-nums">
+                  {formatFileSize(store.uploadProgress.uploadedBytes)} / {formatFileSize(store.uploadProgress.totalBytes)} · {store.uploadProgress.percent}%
+                </span>
+                <button
+                  type="button"
+                  onclick={() => store.cancelUpload()}
+                  title="取消上传"
+                  class="w-6 h-6 rounded-lg hover:bg-white/10 flex items-center justify-center text-slate-400 hover:text-red-400 transition cursor-pointer"
+                >
+                  <X class="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            <div class="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+              <div
+                class="h-full rounded-full gua-gradient-btn transition-all duration-150"
+                style={`width: ${store.uploadProgress.percent}%`}
+              ></div>
+            </div>
           </div>
         </div>
       {/if}

@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
                         onToggleDanmaku = viewModel::toggleDanmaku,
                         onSendText = viewModel::sendTextMessage,
                         onPickFile = viewModel::sendFileFromUri,
+                        onCancelUpload = viewModel::cancelUpload,
                         onToggleBroadcast = viewModel::toggleMyLiveBroadcast
                     )
                 }

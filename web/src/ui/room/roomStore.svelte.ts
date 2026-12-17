@@ -3,7 +3,7 @@ import {
   isLiveConfigured,
   loadCloudConfig,
 } from '../../config/cloudConfig';
-import { uploadFileToOss } from '../../core/media/ossUploader';
+import { UploadProgress, uploadFileToOss } from '../../core/media/ossUploader';
 import { DataChannelSender, SendPriority } from '../../core/protocol/dataChannelSender';
 import { validateTextMessage } from '../../core/protocol/messageValidator';
 import {
@@ -88,6 +88,7 @@ export class GuaRoomStore {
   danmakuEnabled = $state(true);
   danmakuEntries = $state<DanmakuEntry[]>([]);
   uploadingFile = $state(false);
+  uploadProgress = $state<UploadProgress | null>(null);
   toast = $state<string | null>(null);
 
   private rtc: RtcVoiceEngine | null = null;
@@ -95,6 +96,7 @@ export class GuaRoomStore {
   private sync: RoomSyncEngine | null = null;
   private livePlayer: AliRtsWebLivePlayer | null = null;
   private videoEl: HTMLVideoElement | null = null;
+  private uploadAbortController: AbortController | null = null;
   private joinedAtMs = 0;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private playSeq = 0;
@@ -471,12 +473,36 @@ export class GuaRoomStore {
     return true;
   }
 
+  cancelUpload(): void {
+    this.uploadAbortController?.abort();
+  }
+
   async sendFile(file: File): Promise<void> {
     const room = this.currentRoomCode;
     if (!room) return;
+    if (this.uploadingFile) {
+      this.showToast('当前有文件正在上传，请稍候或先取消');
+      return;
+    }
+
+    const controller = new AbortController();
+    this.uploadAbortController = controller;
     this.uploadingFile = true;
+    this.uploadProgress = {
+      fileName: file.name,
+      uploadedBytes: 0,
+      totalBytes: file.size,
+      percent: 0,
+      resumed: false,
+    };
+
     try {
-      const body = await uploadFileToOss(this.config, file);
+      const body = await uploadFileToOss(this.config, file, {
+        signal: controller.signal,
+        onProgress: (progress) => {
+          this.uploadProgress = progress;
+        },
+      });
       const now = Date.now();
       const id = generateMessageId();
       const senderName = this.profile.nickname.trim() || '好友';
@@ -506,9 +532,15 @@ export class GuaRoomStore {
       await this.messageStore.saveMessages(room, [item]);
       this.appendUniqueMessages([item]);
     } catch (err) {
-      this.showToast(err instanceof Error ? err.message : '文件发送失败');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        this.showToast('已取消上传');
+      } else {
+        this.showToast(err instanceof Error ? err.message : '文件发送失败');
+      }
     } finally {
+      this.uploadAbortController = null;
       this.uploadingFile = false;
+      this.uploadProgress = null;
     }
   }
 }

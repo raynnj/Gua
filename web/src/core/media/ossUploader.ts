@@ -1,6 +1,30 @@
 import { CloudConfig, isOssConfigured } from '../../config/cloudConfig';
 import { FileBody, FileKind, FileKinds } from '../protocol/protocolModels';
 
+export const MULTIPART_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB 以上自动启用分片上传与断点续传
+export const DEFAULT_CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB / 片（最多 10,000 片 = 50 GB）
+const MAX_OSS_PARTS = 10_000;
+const UPLOAD_CONCURRENCY = 3;
+const PART_MAX_RETRIES = 3;
+const CHECKPOINT_TTL_MS = 24 * 60 * 60 * 1000;
+const CHECKPOINT_STORAGE_KEY = 'gua_oss_upload_checkpoints_v1';
+
+export interface UploadProgress {
+  fileName: string;
+  uploadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  resumed: boolean;
+}
+
+export interface UploadCheckpoint {
+  objectKey: string;
+  uploadId: string;
+  chunkSize: number;
+  completedParts: Record<number, string>; // partNumber -> ETag
+  updatedAt: number;
+}
+
 export function resolveFileKind(mime: string, fileName: string): FileKind {
   const lowerMime = mime.toLowerCase();
   const ext = fileName.includes('.') ? fileName.split('.').pop()!.toLowerCase() : '';
@@ -8,6 +32,31 @@ export function resolveFileKind(mime: string, fileName: string): FileKind {
   if (lowerMime.startsWith('image/')) return FileKinds.IMAGE;
   if (lowerMime.startsWith('video/')) return FileKinds.VIDEO;
   return FileKinds.FILE;
+}
+
+export function computeChunkSize(totalBytes: number): number {
+  if (totalBytes <= DEFAULT_CHUNK_SIZE_BYTES * MAX_OSS_PARTS) {
+    return DEFAULT_CHUNK_SIZE_BYTES;
+  }
+  const minRequired = Math.ceil(totalBytes / MAX_OSS_PARTS);
+  const mb = 1024 * 1024;
+  return Math.ceil(minRequired / mb) * mb;
+}
+
+export function buildCompleteMultipartXml(parts: Array<{ partNumber: number; etag: string }>): string {
+  const sorted = [...parts].sort((a, b) => a.partNumber - b.partNumber);
+  const items = sorted
+    .map((p) => {
+      const normalizedEtag = p.etag.startsWith('"') ? p.etag : `"${p.etag}"`;
+      return `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${normalizedEtag}</ETag></Part>`;
+    })
+    .join('');
+  return `<CompleteMultipartUpload>${items}</CompleteMultipartUpload>`;
+}
+
+export function extractUploadIdFromXml(xml: string): string | null {
+  const match = xml.match(/<UploadId>([^<]+)<\/UploadId>/);
+  return match ? match[1].trim() : null;
 }
 
 async function hmacSha1Base64(secret: string, message: string): Promise<string> {
@@ -28,6 +77,37 @@ async function hmacSha1Base64(secret: string, message: string): Promise<string> 
   return btoa(binary);
 }
 
+/**
+ * 生成标准阿里云 OSS V1 预签名请求地址（兼容浏览器、Electron 与原生端，避免 Forbidden Date Header）
+ * 注意：subResource 若含多个参数必须按字典序排列（如 partNumber=1&uploadId=xxx）
+ */
+export async function buildOssPresignedUrl(params: {
+  method: 'PUT' | 'POST' | 'DELETE';
+  endpoint: string;
+  bucket: string;
+  objectKey: string;
+  contentType: string;
+  accessKeyId: string;
+  accessKeySecret: string;
+  subResource?: string;
+  expiresSec?: number;
+}): Promise<{ signedUrl: string; plainUrl: string }> {
+  const expires = params.expiresSec ?? Math.floor(Date.now() / 1000) + 3600;
+  const endpointHost = params.endpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  const sub = params.subResource ? `?${params.subResource}` : '';
+  const canonicalResource = `/${params.bucket}/${params.objectKey}${sub}`;
+  const stringToSign = `${params.method}\n\n${params.contentType}\n${expires}\n${canonicalResource}`;
+  const signature = await hmacSha1Base64(params.accessKeySecret, stringToSign);
+
+  const plainUrl = `https://${params.bucket}.${endpointHost}/${params.objectKey}`;
+  const querySep = params.subResource ? `&` : `?`;
+  const signedUrl =
+    `${plainUrl}${sub}${querySep}OSSAccessKeyId=${encodeURIComponent(params.accessKeyId)}` +
+    `&Expires=${expires}&Signature=${encodeURIComponent(signature)}`;
+
+  return { signedUrl, plainUrl };
+}
+
 export async function buildOssPresignedPutUrl(params: {
   endpoint: string;
   bucket: string;
@@ -37,15 +117,53 @@ export async function buildOssPresignedPutUrl(params: {
   accessKeySecret: string;
   expiresSec?: number;
 }): Promise<{ putUrl: string; plainUrl: string }> {
-  const expires = params.expiresSec ?? Math.floor(Date.now() / 1000) + 600;
-  const endpointHost = params.endpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-  const stringToSign = `PUT\n\n${params.contentType}\n${expires}\n/${params.bucket}/${params.objectKey}`;
-  const signature = await hmacSha1Base64(params.accessKeySecret, stringToSign);
-  const plainUrl = `https://${params.bucket}.${endpointHost}/${params.objectKey}`;
-  const putUrl =
-    `${plainUrl}?OSSAccessKeyId=${encodeURIComponent(params.accessKeyId)}` +
-    `&Expires=${expires}&Signature=${encodeURIComponent(signature)}`;
-  return { putUrl, plainUrl };
+  const { signedUrl, plainUrl } = await buildOssPresignedUrl({
+    ...params,
+    method: 'PUT',
+  });
+  return { putUrl: signedUrl, plainUrl };
+}
+
+function loadAllCheckpoints(): Record<string, UploadCheckpoint> {
+  try {
+    const raw = globalThis.localStorage?.getItem(CHECKPOINT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, UploadCheckpoint>;
+    const now = Date.now();
+    const fresh: Record<string, UploadCheckpoint> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && now - v.updatedAt <= CHECKPOINT_TTL_MS) {
+        fresh[k] = v;
+      }
+    }
+    return fresh;
+  } catch {
+    return {};
+  }
+}
+
+function saveCheckpoint(fingerprint: string, checkpoint: UploadCheckpoint): void {
+  try {
+    const all = loadAllCheckpoints();
+    all[fingerprint] = { ...checkpoint, updatedAt: Date.now() };
+    globalThis.localStorage?.setItem(CHECKPOINT_STORAGE_KEY, JSON.stringify(all));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function removeCheckpoint(fingerprint: string): void {
+  try {
+    const all = loadAllCheckpoints();
+    delete all[fingerprint];
+    globalThis.localStorage?.setItem(CHECKPOINT_STORAGE_KEY, JSON.stringify(all));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function getFileFingerprint(bucket: string, file: File): string {
+  return `${bucket}|${file.name}|${file.size}|${file.lastModified}`;
 }
 
 function readImageDimensions(file: File): Promise<{ w: number; h: number } | null> {
@@ -106,20 +224,196 @@ function randomHex12(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('上传已取消', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('上传已取消', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+interface XhrUploadResult {
+  status: number;
+  etag: string | null;
+  responseText: string;
+}
+
+function xhrPutBlob(params: {
+  url: string;
+  body: Blob;
+  contentType: string;
+  signal?: AbortSignal;
+  onProgress?: (loaded: number) => void;
+}): Promise<XhrUploadResult> {
+  return new Promise((resolve, reject) => {
+    if (params.signal?.aborted) {
+      reject(new DOMException('上传已取消', 'AbortError'));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', params.url, true);
+    xhr.setRequestHeader('Content-Type', params.contentType);
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new DOMException('上传已取消', 'AbortError'));
+    };
+    params.signal?.addEventListener('abort', onAbort, { once: true });
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        params.onProgress?.(ev.loaded);
+      }
+    };
+
+    xhr.onload = () => {
+      params.signal?.removeEventListener('abort', onAbort);
+      resolve({
+        status: xhr.status,
+        etag: xhr.getResponseHeader('ETag') || xhr.getResponseHeader('etag'),
+        responseText: xhr.responseText ?? '',
+      });
+    };
+
+    xhr.onerror = () => {
+      params.signal?.removeEventListener('abort', onAbort);
+      reject(new Error('网络连接中断，可重新选择同一文件断点续传'));
+    };
+
+    xhr.onabort = () => {
+      params.signal?.removeEventListener('abort', onAbort);
+      reject(new DOMException('上传已取消', 'AbortError'));
+    };
+
+    xhr.send(params.body);
+  });
+}
+
+async function abortRemoteMultipart(
+  config: CloudConfig,
+  objectKey: string,
+  uploadId: string,
+): Promise<void> {
+  try {
+    const { signedUrl } = await buildOssPresignedUrl({
+      method: 'DELETE',
+      endpoint: config.ossEndpoint,
+      bucket: config.ossBucket,
+      objectKey,
+      contentType: '',
+      accessKeyId: config.ossAccessKeyId,
+      accessKeySecret: config.ossAccessKeySecret,
+      subResource: `uploadId=${uploadId}`,
+    });
+    await fetch(signedUrl, { method: 'DELETE' });
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+async function initiateMultipart(
+  config: CloudConfig,
+  objectKey: string,
+  mime: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const { signedUrl } = await buildOssPresignedUrl({
+    method: 'POST',
+    endpoint: config.ossEndpoint,
+    bucket: config.ossBucket,
+    objectKey,
+    contentType: mime,
+    accessKeyId: config.ossAccessKeyId,
+    accessKeySecret: config.ossAccessKeySecret,
+    subResource: 'uploads',
+  });
+
+  const resp = await fetch(signedUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': mime },
+    signal,
+  });
+  if (!resp.ok) {
+    throw new Error(`初始化上传失败 (${resp.status})`);
+  }
+  const xml = await resp.text();
+  const uploadId = extractUploadIdFromXml(xml);
+  if (!uploadId) {
+    throw new Error('初始化分片上传失败');
+  }
+  return uploadId;
+}
+
+async function completeMultipart(
+  config: CloudConfig,
+  objectKey: string,
+  uploadId: string,
+  completedParts: Record<number, string>,
+  signal?: AbortSignal,
+): Promise<void> {
+  const xmlBody = buildCompleteMultipartXml(
+    Object.entries(completedParts).map(([num, etag]) => ({
+      partNumber: Number(num),
+      etag,
+    })),
+  );
+  const { signedUrl } = await buildOssPresignedUrl({
+    method: 'POST',
+    endpoint: config.ossEndpoint,
+    bucket: config.ossBucket,
+    objectKey,
+    contentType: 'application/xml',
+    accessKeyId: config.ossAccessKeyId,
+    accessKeySecret: config.ossAccessKeySecret,
+    subResource: `uploadId=${uploadId}`,
+  });
+
+  const resp = await fetch(signedUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/xml' },
+    body: xmlBody,
+    signal,
+  });
+  if (!resp.ok) {
+    throw new Error(`合并分片失败 (${resp.status})`);
+  }
+}
+
+export interface UploadFileOptions {
+  signal?: AbortSignal;
+  onProgress?: (progress: UploadProgress) => void;
+}
+
 /**
- * 浏览器直传阿里云 OSS（V1 Presigned PUT + Web Crypto HMAC-SHA1），
- * 上传后返回跨端统一 FileBody 元数据供 DataChannel 广播。
+ * 浏览器 / Electron 直传阿里云 OSS：
+ * - < 10 MB：单次流式 PUT（带实时字节进度与取消）
+ * - >= 10 MB：自动切换 OSS 分片上传（5 MB 切片、3 并发、单片失败重试、localStorage 24h 断点续传）
  */
-export async function uploadFileToOss(config: CloudConfig, file: File): Promise<FileBody> {
+export async function uploadFileToOss(
+  config: CloudConfig,
+  file: File,
+  options: UploadFileOptions = {},
+): Promise<FileBody> {
   if (!isOssConfigured(config)) {
     throw new Error('暂未启用文件上传功能');
   }
 
+  const { signal, onProgress } = options;
   const mime = file.type || 'application/octet-stream';
   const kind = resolveFileKind(mime, file.name);
   const ext = file.name.includes('.') ? file.name.split('.').pop()!.toLowerCase() : '';
   const suffix = ext && ext.length <= 8 ? `.${ext}` : '';
-  const objectKey = `gua/${formatUtcDay(new Date())}/${randomHex12()}${suffix}`;
 
   let w: number | null = null;
   let h: number | null = null;
@@ -140,32 +434,260 @@ export async function uploadFileToOss(config: CloudConfig, file: File): Promise<
     }
   }
 
-  const { putUrl, plainUrl } = await buildOssPresignedPutUrl({
-    endpoint: config.ossEndpoint,
-    bucket: config.ossBucket,
-    objectKey,
-    contentType: mime,
-    accessKeyId: config.ossAccessKeyId,
-    accessKeySecret: config.ossAccessKeySecret,
-  });
+  const endpointHost = config.ossEndpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  const makePublicUrl = (key: string) =>
+    config.ossPublicBaseUrl
+      ? `${config.ossPublicBaseUrl.replace(/\/+$/, '')}/${key}`
+      : `https://${config.ossBucket}.${endpointHost}/${key}`;
 
-  const resp = await fetch(putUrl, {
-    method: 'PUT',
-    headers: { 'Content-Type': mime },
-    body: file,
-  });
+  // 1) 小文件（< 10 MB）：单次直传 PUT
+  if (file.size < MULTIPART_THRESHOLD_BYTES) {
+    const objectKey = `gua/${formatUtcDay(new Date())}/${randomHex12()}${suffix}`;
+    const { putUrl } = await buildOssPresignedPutUrl({
+      endpoint: config.ossEndpoint,
+      bucket: config.ossBucket,
+      objectKey,
+      contentType: mime,
+      accessKeyId: config.ossAccessKeyId,
+      accessKeySecret: config.ossAccessKeySecret,
+    });
 
-  if (!resp.ok) {
-    throw new Error(`上传失败 (${resp.status})`);
+    onProgress?.({
+      fileName: file.name,
+      uploadedBytes: 0,
+      totalBytes: file.size,
+      percent: 0,
+      resumed: false,
+    });
+
+    const res = await xhrPutBlob({
+      url: putUrl,
+      body: file,
+      contentType: mime,
+      signal,
+      onProgress: (loaded) => {
+        onProgress?.({
+          fileName: file.name,
+          uploadedBytes: loaded,
+          totalBytes: file.size,
+          percent: file.size > 0 ? Math.min(99, Math.floor((loaded / file.size) * 100)) : 100,
+          resumed: false,
+        });
+      },
+    });
+
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`上传失败 (${res.status})`);
+    }
+
+    onProgress?.({
+      fileName: file.name,
+      uploadedBytes: file.size,
+      totalBytes: file.size,
+      percent: 100,
+      resumed: false,
+    });
+
+    return {
+      kind,
+      url: makePublicUrl(objectKey),
+      fileName: file.name,
+      mime,
+      size: file.size,
+      w,
+      h,
+      dur,
+    };
   }
 
-  const publicUrl = config.ossPublicBaseUrl
-    ? `${config.ossPublicBaseUrl.replace(/\/+$/, '')}/${objectKey}`
-    : plainUrl;
+  // 2) 超大文件（>= 10 MB）：分片并发上传 + 断点续传
+  const fingerprint = getFileFingerprint(config.ossBucket, file);
+  const existing = loadAllCheckpoints()[fingerprint];
+  let resumed = false;
+  let checkpoint: UploadCheckpoint;
+
+  if (existing && existing.uploadId && existing.objectKey && existing.chunkSize > 0) {
+    checkpoint = existing;
+    resumed = Object.keys(existing.completedParts).length > 0;
+  } else {
+    const objectKey = `gua/${formatUtcDay(new Date())}/${randomHex12()}${suffix}`;
+    const chunkSize = computeChunkSize(file.size);
+    const uploadId = await initiateMultipart(config, objectKey, mime, signal);
+    checkpoint = {
+      objectKey,
+      uploadId,
+      chunkSize,
+      completedParts: {},
+      updatedAt: Date.now(),
+    };
+    saveCheckpoint(fingerprint, checkpoint);
+  }
+
+  const runMultipart = async (cp: UploadCheckpoint, isResumed: boolean): Promise<string> => {
+    const totalParts = Math.ceil(file.size / cp.chunkSize);
+    const inFlightBytes = new Map<number, number>();
+
+    const partSizeOf = (partNumber: number) => {
+      const start = (partNumber - 1) * cp.chunkSize;
+      return Math.min(cp.chunkSize, file.size - start);
+    };
+
+    const emitProgress = () => {
+      let uploaded = 0;
+      for (const partNumStr of Object.keys(cp.completedParts)) {
+        uploaded += partSizeOf(Number(partNumStr));
+      }
+      for (const loaded of inFlightBytes.values()) {
+        uploaded += loaded;
+      }
+      const clamped = Math.min(file.size, uploaded);
+      onProgress?.({
+        fileName: file.name,
+        uploadedBytes: clamped,
+        totalBytes: file.size,
+        percent: file.size > 0 ? Math.min(99, Math.floor((clamped / file.size) * 100)) : 100,
+        resumed: isResumed,
+      });
+    };
+
+    emitProgress();
+
+    const pendingParts: number[] = [];
+    for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
+      if (!cp.completedParts[partNumber]) {
+        pendingParts.push(partNumber);
+      }
+    }
+
+    let cursor = 0;
+    let uploadExpired = false;
+
+    const worker = async () => {
+      while (cursor < pendingParts.length) {
+        if (signal?.aborted) {
+          throw new DOMException('上传已取消', 'AbortError');
+        }
+        const partNumber = pendingParts[cursor++];
+        const start = (partNumber - 1) * cp.chunkSize;
+        const end = Math.min(file.size, start + cp.chunkSize);
+        const blob = file.slice(start, end);
+
+        let lastErr: Error | null = null;
+        for (let attempt = 1; attempt <= PART_MAX_RETRIES; attempt++) {
+          try {
+            const { signedUrl } = await buildOssPresignedUrl({
+              method: 'PUT',
+              endpoint: config.ossEndpoint,
+              bucket: config.ossBucket,
+              objectKey: cp.objectKey,
+              contentType: 'application/octet-stream',
+              accessKeyId: config.ossAccessKeyId,
+              accessKeySecret: config.ossAccessKeySecret,
+              subResource: `partNumber=${partNumber}&uploadId=${cp.uploadId}`,
+            });
+
+            const res = await xhrPutBlob({
+              url: signedUrl,
+              body: blob,
+              contentType: 'application/octet-stream',
+              signal,
+              onProgress: (loaded) => {
+                inFlightBytes.set(partNumber, loaded);
+                emitProgress();
+              },
+            });
+
+            inFlightBytes.delete(partNumber);
+
+            if (res.status === 404 && res.responseText.includes('NoSuchUpload')) {
+              uploadExpired = true;
+              throw new Error('NO_SUCH_UPLOAD');
+            }
+            if (res.status < 200 || res.status >= 300) {
+              throw new Error(`分片 #${partNumber} 上传失败 (${res.status})`);
+            }
+            if (!res.etag) {
+              throw new Error('未能读取分片校验信息，请检查存储桶跨域 ExposeHeaders 是否包含 ETag');
+            }
+
+            cp.completedParts[partNumber] = res.etag;
+            saveCheckpoint(fingerprint, cp);
+            emitProgress();
+            lastErr = null;
+            break;
+          } catch (err) {
+            inFlightBytes.delete(partNumber);
+            if (err instanceof DOMException && err.name === 'AbortError') {
+              throw err;
+            }
+            if (uploadExpired) {
+              throw err;
+            }
+            lastErr = err instanceof Error ? err : new Error('分片上传出错');
+            if (attempt < PART_MAX_RETRIES) {
+              await sleep(attempt * 1000, signal);
+            }
+          }
+        }
+        if (lastErr) {
+          throw lastErr;
+        }
+      }
+    };
+
+    try {
+      const workers = Array.from(
+        { length: Math.min(UPLOAD_CONCURRENCY, Math.max(1, pendingParts.length)) },
+        () => worker(),
+      );
+      await Promise.all(workers);
+      await completeMultipart(config, cp.objectKey, cp.uploadId, cp.completedParts, signal);
+      removeCheckpoint(fingerprint);
+      onProgress?.({
+        fileName: file.name,
+        uploadedBytes: file.size,
+        totalBytes: file.size,
+        percent: 100,
+        resumed: isResumed,
+      });
+      return cp.objectKey;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        // 主动取消上传：清理远端碎片与本地断点
+        removeCheckpoint(fingerprint);
+        void abortRemoteMultipart(config, cp.objectKey, cp.uploadId);
+      }
+      throw err;
+    }
+  };
+
+  let finalObjectKey: string;
+  try {
+    finalObjectKey = await runMultipart(checkpoint, resumed);
+  } catch (err) {
+    // 若旧断点已在云端被生命周期回收（NoSuchUpload），自动清断点后重新开传一次
+    if (err instanceof Error && err.message === 'NO_SUCH_UPLOAD') {
+      removeCheckpoint(fingerprint);
+      const freshKey = `gua/${formatUtcDay(new Date())}/${randomHex12()}${suffix}`;
+      const chunkSize = computeChunkSize(file.size);
+      const uploadId = await initiateMultipart(config, freshKey, mime, signal);
+      const freshCp: UploadCheckpoint = {
+        objectKey: freshKey,
+        uploadId,
+        chunkSize,
+        completedParts: {},
+        updatedAt: Date.now(),
+      };
+      saveCheckpoint(fingerprint, freshCp);
+      finalObjectKey = await runMultipart(freshCp, false);
+    } else {
+      throw err;
+    }
+  }
 
   return {
     kind,
-    url: publicUrl,
+    url: makePublicUrl(finalObjectKey),
     fileName: file.name,
     mime,
     size: file.size,

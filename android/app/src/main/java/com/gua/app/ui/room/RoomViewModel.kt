@@ -8,6 +8,7 @@ import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.gua.app.GuaApplication
+import com.gua.app.core.media.UploadProgress
 import com.gua.app.core.protocol.ChatItem
 import com.gua.app.core.protocol.ChatTypes
 import com.gua.app.core.protocol.DataChannelSender
@@ -32,6 +33,7 @@ import com.gua.app.rtc.RtcVoiceEngine
 import com.gua.app.rtc.RtcVoiceListener
 import com.gua.app.service.VoiceKeepAliveService
 import com.gua.app.ui.components.VoiceMemberUi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -66,6 +68,7 @@ data class GuaUiState(
     val danmakuQueue: List<ChatItem> = emptyList(),
     val whipPushUrl: String? = null,
     val uploadingFile: Boolean = false,
+    val uploadProgress: UploadProgress? = null,
     val toastMessage: String? = null
 )
 
@@ -88,6 +91,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     private var messagesJob: Job? = null
     private var peersJob: Job? = null
+    private var uploadJob: Job? = null
     private var joinedAtMs: Long = 0L
     private var currentSurface: Surface? = null
 
@@ -260,6 +264,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         livePlayer = null
         messagesJob?.cancel()
         peersJob?.cancel()
+        uploadJob?.cancel()
+        uploadJob = null
         VoiceKeepAliveService.stop(app)
 
         _uiState.update {
@@ -269,6 +275,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 watchingStream = null,
                 watchingHostName = "",
                 isLandscapeFullscreen = false,
+                uploadingFile = false,
+                uploadProgress = null,
                 members = emptyList(),
                 messages = emptyList(),
                 danmakuQueue = emptyList()
@@ -415,32 +423,48 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
+    fun cancelUpload() {
+        uploadJob?.cancel()
+    }
+
     fun sendFileFromUri(uri: Uri) {
         val roomCode = _uiState.value.currentRoomCode ?: return
         if (!config.isOssConfigured) {
-            _uiState.update { it.copy(toastMessage = "当前构建未配置图片与文件上传") }
+            _uiState.update { it.copy(toastMessage = "暂未启用图片与文件上传") }
+            return
+        }
+        if (uploadJob?.isActive == true) {
+            _uiState.update { it.copy(toastMessage = "当前有文件正在上传，请稍候或先取消") }
             return
         }
 
-        viewModelScope.launch {
+        uploadJob = viewModelScope.launch {
             _uiState.update { it.copy(uploadingFile = true) }
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
+            try {
+                val fileBody = withContext(Dispatchers.IO) {
                     val cr = app.contentResolver
                     val mime = cr.getType(uri)
-                    val fileName = queryDisplayName(cr, uri) ?: "file_${System.currentTimeMillis()}"
-                    val bytes = cr.openInputStream(uri)?.use { it.readBytes() }
-                        ?: error("无法读取所选文件")
-                    ossUploader.uploadBytes(bytes = bytes, fileName = fileName, mimeType = mime)
-                        .getOrThrow()
+                    val (fileName, fileSize) = queryFileMeta(cr, uri)
+                    ossUploader.uploadUri(
+                        contentResolver = cr,
+                        uri = uri,
+                        fileName = fileName,
+                        mimeType = mime,
+                        fileSize = fileSize,
+                        fingerprintToken = uri.toString(),
+                        onProgress = { progress ->
+                            _uiState.update { it.copy(uploadProgress = progress) }
+                        }
+                    ).getOrThrow()
                 }
-            }
-            _uiState.update { it.copy(uploadingFile = false) }
-
-            result.onSuccess { fileBody ->
                 broadcastFileMessage(roomCode, fileBody)
-            }.onFailure { err ->
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(toastMessage = "已取消上传") }
+            } catch (err: Throwable) {
                 _uiState.update { it.copy(toastMessage = err.message ?: "发送失败") }
+            } finally {
+                _uiState.update { it.copy(uploadingFile = false, uploadProgress = null) }
+                uploadJob = null
             }
         }
     }
@@ -545,11 +569,24 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun queryDisplayName(cr: ContentResolver, uri: Uri): String? =
-        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+    private fun queryFileMeta(cr: ContentResolver, uri: Uri): Pair<String, Long> {
+        var name: String? = null
+        var size = -1L
+        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0) name = cursor.getString(nameIdx)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+            }
         }
+        if (size <= 0L) {
+            size = runCatching {
+                cr.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+            }.getOrDefault(-1L)
+        }
+        return (name?.takeIf { it.isNotBlank() } ?: "file_${System.currentTimeMillis()}") to size
+    }
 
     override fun onCleared() {
         leaveRoom()

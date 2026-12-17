@@ -1,15 +1,34 @@
 package com.gua.app.core.media
 
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
 import com.gua.app.config.CloudConfig
 import com.gua.app.core.protocol.FileBody
 import com.gua.app.core.protocol.FileKinds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
+import java.io.FileInputStream
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Base64
@@ -17,16 +36,91 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.coroutineContext
+import kotlin.math.ceil
+import kotlin.math.min
+
+data class UploadProgress(
+    val fileName: String,
+    val uploadedBytes: Long,
+    val totalBytes: Long,
+    val percent: Int,
+    val resumed: Boolean
+)
+
+@Serializable
+data class UploadCheckpoint(
+    val objectKey: String,
+    val uploadId: String,
+    val chunkSize: Long,
+    val completedParts: Map<Int, String>,
+    val updatedAt: Long
+)
+
+interface UploadCheckpointStore {
+    fun get(key: String): UploadCheckpoint?
+    fun put(key: String, checkpoint: UploadCheckpoint)
+    fun remove(key: String)
+}
+
+class InMemoryCheckpointStore : UploadCheckpointStore {
+    private val map = ConcurrentHashMap<String, UploadCheckpoint>()
+    override fun get(key: String): UploadCheckpoint? = map[key]
+    override fun put(key: String, checkpoint: UploadCheckpoint) {
+        map[key] = checkpoint
+    }
+    override fun remove(key: String) {
+        map.remove(key)
+    }
+}
+
+class SharedPrefsCheckpointStore(context: Context) : UploadCheckpointStore {
+    private val prefs = context.applicationContext.getSharedPreferences(
+        "gua_oss_upload_checkpoints",
+        Context.MODE_PRIVATE
+    )
+    private val json = Json { ignoreUnknownKeys = true }
+
+    override fun get(key: String): UploadCheckpoint? {
+        val raw = prefs.getString(key, null) ?: return null
+        val cp = runCatching { json.decodeFromString<UploadCheckpoint>(raw) }.getOrNull() ?: return null
+        if (System.currentTimeMillis() - cp.updatedAt > CHECKPOINT_TTL_MS) {
+            remove(key)
+            return null
+        }
+        return cp
+    }
+
+    override fun put(key: String, checkpoint: UploadCheckpoint) {
+        prefs.edit().putString(key, json.encodeToString(checkpoint)).apply()
+    }
+
+    override fun remove(key: String) {
+        prefs.edit().remove(key).apply()
+    }
+
+    companion object {
+        private const val CHECKPOINT_TTL_MS = 24L * 60L * 60L * 1000L
+    }
+}
 
 /**
- * 轻量阿里云 OSS 直传封装（标准 PUT Object + HMAC-SHA1 签名），
- * 统一支持图片、动图、视频与普通文件，上传成功后仅返回轻量 FileBody 供 DataChannel 广播。
+ * 阿里云 OSS 直传封装（零后端）：
+ * - < 10 MB：单次流式 PUT Object（不整块加载进内存）
+ * - >= 10 MB：自动切换 OSS 分片并发上传（默认 5 MB/片、3 并发、单片重试、24h 本地断点续传、支持取消与云端碎片清理）
  */
 class OssUploader(
     private val config: CloudConfig,
-    private val httpClient: OkHttpClient = OkHttpClient()
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build(),
+    private val checkpointStore: UploadCheckpointStore = InMemoryCheckpointStore()
 ) {
     suspend fun uploadBytes(
         bytes: ByteArray,
@@ -37,30 +131,13 @@ class OssUploader(
         durationMs: Long? = null
     ): Result<FileBody> = withContext(Dispatchers.IO) {
         if (!config.isOssConfigured) {
-            return@withContext Result.failure(IllegalStateException("未配置对象存储参数"))
+            return@withContext Result.failure(IllegalStateException("暂未启用文件上传功能"))
         }
 
         val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val dayPrefix = SimpleDateFormat("yyyyMMdd", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date())
-        val objectKey = buildString {
-            append("gua/")
-            append(dayPrefix)
-            append("/")
-            append(UUID.randomUUID().toString().replace("-", "").take(12))
-            if (ext.isNotBlank() && ext.length <= 8) {
-                append(".")
-                append(ext)
-            }
-        }
-
-        val endpointHost = config.ossEndpoint
-            .removePrefix("https://")
-            .removePrefix("http://")
-            .trimEnd('/')
-        val uploadUrl = "https://${config.ossBucket}.$endpointHost/$objectKey"
+        val objectKey = generateObjectKey(ext)
+        val uploadUrl = buildObjectUrl(objectKey)
         val gmtDate = formatRfc1123Date(Date())
         val authHeader = buildOssV1Authorization(
             accessKeyId = config.ossAccessKeyId,
@@ -86,14 +163,9 @@ class OssUploader(
                     throw IOException("上传失败 (${resp.code})")
                 }
             }
-            val publicUrl = if (config.ossPublicBaseUrl.isNotBlank()) {
-                "${config.ossPublicBaseUrl.trimEnd('/')}/$objectKey"
-            } else {
-                uploadUrl
-            }
             FileBody(
                 kind = resolveFileKind(resolvedMime, ext),
-                url = publicUrl,
+                url = buildPublicUrl(objectKey),
                 fileName = fileName,
                 mime = resolvedMime,
                 size = bytes.size.toLong(),
@@ -104,7 +176,567 @@ class OssUploader(
         }
     }
 
+    /**
+     * 面向超大文件的流式上传入口（恒定内存占用，支持实时进度、取消与 24 小时断点续传）
+     */
+    suspend fun uploadUri(
+        contentResolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+        mimeType: String?,
+        fileSize: Long,
+        fingerprintToken: String,
+        width: Int? = null,
+        height: Int? = null,
+        durationMs: Long? = null,
+        onProgress: (UploadProgress) -> Unit = {}
+    ): Result<FileBody> = withContext(Dispatchers.IO) {
+        if (!config.isOssConfigured) {
+            return@withContext Result.failure(IllegalStateException("暂未启用文件上传功能"))
+        }
+
+        val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+
+        try {
+            val finalKey = if (fileSize in 1 until MULTIPART_THRESHOLD_BYTES) {
+                uploadSingleStream(
+                    contentResolver = contentResolver,
+                    uri = uri,
+                    fileName = fileName,
+                    mime = resolvedMime,
+                    ext = ext,
+                    fileSize = fileSize,
+                    onProgress = onProgress
+                )
+            } else if (fileSize >= MULTIPART_THRESHOLD_BYTES) {
+                uploadMultipartUri(
+                    contentResolver = contentResolver,
+                    uri = uri,
+                    fileName = fileName,
+                    mime = resolvedMime,
+                    ext = ext,
+                    fileSize = fileSize,
+                    fingerprint = "${config.ossBucket}|$fileName|$fileSize|$fingerprintToken",
+                    onProgress = onProgress
+                )
+            } else {
+                // 极少数 ContentProvider 未返回文件大小时回退按流读取
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IOException("无法读取所选文件")
+                return@withContext uploadBytes(bytes, fileName, resolvedMime, width, height, durationMs)
+            }
+
+            Result.success(
+                FileBody(
+                    kind = resolveFileKind(resolvedMime, ext),
+                    url = buildPublicUrl(finalKey),
+                    fileName = fileName,
+                    mime = resolvedMime,
+                    size = fileSize,
+                    w = width,
+                    h = height,
+                    dur = durationMs
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    private suspend fun uploadSingleStream(
+        contentResolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+        mime: String,
+        ext: String,
+        fileSize: Long,
+        onProgress: (UploadProgress) -> Unit
+    ): String {
+        val objectKey = generateObjectKey(ext)
+        val gmtDate = formatRfc1123Date(Date())
+        val auth = buildOssV1Authorization(
+            accessKeyId = config.ossAccessKeyId,
+            accessKeySecret = config.ossAccessKeySecret,
+            method = "PUT",
+            contentType = mime,
+            gmtDate = gmtDate,
+            bucket = config.ossBucket,
+            objectKey = objectKey
+        )
+
+        onProgress(UploadProgress(fileName, 0L, fileSize, 0, resumed = false))
+
+        val body = object : RequestBody() {
+            override fun contentType(): MediaType? = mime.toMediaTypeOrNull()
+            override fun contentLength(): Long = fileSize
+            override fun writeTo(sink: BufferedSink) {
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IOException("无法打开文件")
+                input.use { stream ->
+                    val buf = ByteArray(64 * 1024)
+                    var uploaded = 0L
+                    var lastEmit = 0L
+                    while (true) {
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        sink.write(buf, 0, read)
+                        uploaded += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmit >= 100 || uploaded >= fileSize) {
+                            lastEmit = now
+                            val pct = if (fileSize > 0) min(99, ((uploaded * 100) / fileSize).toInt()) else 100
+                            onProgress(UploadProgress(fileName, uploaded, fileSize, pct, resumed = false))
+                        }
+                    }
+                }
+            }
+        }
+
+        val req = Request.Builder()
+            .url(buildObjectUrl(objectKey))
+            .put(body)
+            .header("Date", gmtDate)
+            .header("Content-Type", mime)
+            .header("Authorization", auth)
+            .build()
+
+        executeCancellable(req) { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("上传失败 (${resp.code})")
+            }
+        }
+        onProgress(UploadProgress(fileName, fileSize, fileSize, 100, resumed = false))
+        return objectKey
+    }
+
+    private suspend fun uploadMultipartUri(
+        contentResolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+        mime: String,
+        ext: String,
+        fileSize: Long,
+        fingerprint: String,
+        onProgress: (UploadProgress) -> Unit
+    ): String {
+        val existing = checkpointStore.get(fingerprint)
+        var resumed = false
+        var checkpoint = if (existing != null && existing.chunkSize > 0) {
+            resumed = existing.completedParts.isNotEmpty()
+            existing
+        } else {
+            val objectKey = generateObjectKey(ext)
+            val chunkSize = computeChunkSize(fileSize)
+            val uploadId = initiateMultipart(objectKey, mime)
+            UploadCheckpoint(
+                objectKey = objectKey,
+                uploadId = uploadId,
+                chunkSize = chunkSize,
+                completedParts = emptyMap(),
+                updatedAt = System.currentTimeMillis()
+            ).also { checkpointStore.put(fingerprint, it) }
+        }
+
+        return try {
+            runMultipartUpload(contentResolver, uri, fileName, fileSize, fingerprint, checkpoint, resumed, onProgress)
+        } catch (stale: NoSuchUploadException) {
+            checkpointStore.remove(fingerprint)
+            val freshKey = generateObjectKey(ext)
+            val chunkSize = computeChunkSize(fileSize)
+            val uploadId = initiateMultipart(freshKey, mime)
+            checkpoint = UploadCheckpoint(
+                objectKey = freshKey,
+                uploadId = uploadId,
+                chunkSize = chunkSize,
+                completedParts = emptyMap(),
+                updatedAt = System.currentTimeMillis()
+            ).also { checkpointStore.put(fingerprint, it) }
+            runMultipartUpload(contentResolver, uri, fileName, fileSize, fingerprint, checkpoint, resumed = false, onProgress)
+        }
+    }
+
+    private suspend fun runMultipartUpload(
+        contentResolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+        fileSize: Long,
+        fingerprint: String,
+        initialCheckpoint: UploadCheckpoint,
+        resumed: Boolean,
+        onProgress: (UploadProgress) -> Unit
+    ): String {
+        val objectKey = initialCheckpoint.objectKey
+        val uploadId = initialCheckpoint.uploadId
+        val chunkSize = initialCheckpoint.chunkSize
+        val totalParts = ceil(fileSize.toDouble() / chunkSize.toDouble()).toInt()
+        val completedParts = ConcurrentHashMap(initialCheckpoint.completedParts)
+        val inFlightBytes = ConcurrentHashMap<Int, Long>()
+
+        fun partLength(partNumber: Int): Long {
+            val start = (partNumber - 1).toLong() * chunkSize
+            return min(chunkSize, fileSize - start)
+        }
+
+        fun emitProgress() {
+            var uploaded = 0L
+            for (partNum in completedParts.keys) {
+                uploaded += partLength(partNum)
+            }
+            for (loaded in inFlightBytes.values) {
+                uploaded += loaded
+            }
+            val clamped = min(fileSize, uploaded)
+            val pct = if (fileSize > 0) min(99, ((clamped * 100) / fileSize).toInt()) else 100
+            onProgress(UploadProgress(fileName, clamped, fileSize, pct, resumed = resumed))
+        }
+
+        emitProgress()
+
+        val pendingParts = (1..totalParts).filter { !completedParts.containsKey(it) }
+
+        try {
+            val pfd = runCatching { contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+            if (pfd != null) {
+                pfd.use { descriptor ->
+                    FileInputStream(descriptor.fileDescriptor).use { fis ->
+                        val channel = fis.channel
+                        val semaphore = Semaphore(UPLOAD_CONCURRENCY)
+                        coroutineScope {
+                            pendingParts.map { partNumber ->
+                                async(Dispatchers.IO) {
+                                    semaphore.withPermit {
+                                        coroutineContext.ensureActive()
+                                        val offset = (partNumber - 1).toLong() * chunkSize
+                                        val len = partLength(partNumber).toInt()
+                                        val chunkBytes = ByteArray(len)
+                                        readFullyAt(channel, offset, chunkBytes)
+
+                                        val etag = uploadPartWithRetry(
+                                            objectKey = objectKey,
+                                            uploadId = uploadId,
+                                            partNumber = partNumber,
+                                            bytes = chunkBytes,
+                                            onPartProgress = { loaded ->
+                                                inFlightBytes[partNumber] = loaded
+                                                emitProgress()
+                                            }
+                                        )
+                                        inFlightBytes.remove(partNumber)
+                                        completedParts[partNumber] = etag
+                                        checkpointStore.put(
+                                            fingerprint,
+                                            UploadCheckpoint(
+                                                objectKey = objectKey,
+                                                uploadId = uploadId,
+                                                chunkSize = chunkSize,
+                                                completedParts = completedParts.toMap(),
+                                                updatedAt = System.currentTimeMillis()
+                                            )
+                                        )
+                                        emitProgress()
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                    }
+                }
+            } else {
+                // 回退：顺序流式分片读取（适用于不支持随机定位的 SAF 文档提供方）
+                val input = contentResolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
+                input.use { stream ->
+                    for (partNumber in 1..totalParts) {
+                        coroutineContext.ensureActive()
+                        val len = partLength(partNumber).toInt()
+                        if (completedParts.containsKey(partNumber)) {
+                            skipFully(stream, len.toLong())
+                            continue
+                        }
+                        val chunkBytes = readStreamExact(stream, len)
+                        val etag = uploadPartWithRetry(
+                            objectKey = objectKey,
+                            uploadId = uploadId,
+                            partNumber = partNumber,
+                            bytes = chunkBytes,
+                            onPartProgress = { loaded ->
+                                inFlightBytes[partNumber] = loaded
+                                emitProgress()
+                            }
+                        )
+                        inFlightBytes.remove(partNumber)
+                        completedParts[partNumber] = etag
+                        checkpointStore.put(
+                            fingerprint,
+                            UploadCheckpoint(
+                                objectKey = objectKey,
+                                uploadId = uploadId,
+                                chunkSize = chunkSize,
+                                completedParts = completedParts.toMap(),
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        )
+                        emitProgress()
+                    }
+                }
+            }
+
+            completeMultipart(objectKey, uploadId, completedParts.toMap())
+            checkpointStore.remove(fingerprint)
+            onProgress(UploadProgress(fileName, fileSize, fileSize, 100, resumed = resumed))
+            return objectKey
+        } catch (ce: CancellationException) {
+            // 主动取消上传时清理本地断点并中止云端碎片
+            checkpointStore.remove(fingerprint)
+            runCatching { abortMultipart(objectKey, uploadId) }
+            throw ce
+        }
+    }
+
+    private suspend fun uploadPartWithRetry(
+        objectKey: String,
+        uploadId: String,
+        partNumber: Int,
+        bytes: ByteArray,
+        onPartProgress: (Long) -> Unit
+    ): String {
+        var lastError: Throwable? = null
+        for (attempt in 1..PART_MAX_RETRIES) {
+            coroutineContext.ensureActive()
+            try {
+                val subResource = "partNumber=$partNumber&uploadId=$uploadId"
+                val gmtDate = formatRfc1123Date(Date())
+                val contentType = "application/octet-stream"
+                val auth = buildOssV1Authorization(
+                    accessKeyId = config.ossAccessKeyId,
+                    accessKeySecret = config.ossAccessKeySecret,
+                    method = "PUT",
+                    contentType = contentType,
+                    gmtDate = gmtDate,
+                    bucket = config.ossBucket,
+                    objectKey = objectKey,
+                    subResource = subResource
+                )
+
+                val body = object : RequestBody() {
+                    override fun contentType(): MediaType? = contentType.toMediaTypeOrNull()
+                    override fun contentLength(): Long = bytes.size.toLong()
+                    override fun writeTo(sink: BufferedSink) {
+                        var offset = 0
+                        val step = 64 * 1024
+                        var lastEmit = 0L
+                        while (offset < bytes.size) {
+                            val count = min(step, bytes.size - offset)
+                            sink.write(bytes, offset, count)
+                            offset += count
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit >= 120 || offset >= bytes.size) {
+                                lastEmit = now
+                                onPartProgress(offset.toLong())
+                            }
+                        }
+                    }
+                }
+
+                val req = Request.Builder()
+                    .url("${buildObjectUrl(objectKey)}?$subResource")
+                    .put(body)
+                    .header("Date", gmtDate)
+                    .header("Content-Type", contentType)
+                    .header("Authorization", auth)
+                    .build()
+
+                return executeCancellable(req) { resp ->
+                    val respBody = resp.body?.string().orEmpty()
+                    if (resp.code == 404 && respBody.contains("NoSuchUpload")) {
+                        throw NoSuchUploadException()
+                    }
+                    if (!resp.isSuccessful) {
+                        throw IOException("分片 #$partNumber 上传失败 (${resp.code})")
+                    }
+                    resp.header("ETag") ?: throw IOException("缺少分片校验信息")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (stale: NoSuchUploadException) {
+                throw stale
+            } catch (t: Throwable) {
+                lastError = t
+                if (attempt < PART_MAX_RETRIES) {
+                    delay(attempt * 1000L)
+                }
+            }
+        }
+        throw lastError ?: IOException("分片 #$partNumber 上传失败")
+    }
+
+    private suspend fun initiateMultipart(objectKey: String, mime: String): String {
+        val subResource = "uploads"
+        val gmtDate = formatRfc1123Date(Date())
+        val auth = buildOssV1Authorization(
+            accessKeyId = config.ossAccessKeyId,
+            accessKeySecret = config.ossAccessKeySecret,
+            method = "POST",
+            contentType = mime,
+            gmtDate = gmtDate,
+            bucket = config.ossBucket,
+            objectKey = objectKey,
+            subResource = subResource
+        )
+        val req = Request.Builder()
+            .url("${buildObjectUrl(objectKey)}?$subResource")
+            .post(ByteArray(0).toRequestBody(mime.toMediaTypeOrNull()))
+            .header("Date", gmtDate)
+            .header("Content-Type", mime)
+            .header("Authorization", auth)
+            .build()
+
+        return executeCancellable(req) { resp ->
+            val xml = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("初始化上传失败 (${resp.code})")
+            }
+            extractUploadIdFromXml(xml) ?: throw IOException("初始化分片上传失败")
+        }
+    }
+
+    private suspend fun completeMultipart(
+        objectKey: String,
+        uploadId: String,
+        completedParts: Map<Int, String>
+    ) {
+        val subResource = "uploadId=$uploadId"
+        val xmlBody = buildCompleteMultipartXml(completedParts)
+        val contentType = "application/xml"
+        val gmtDate = formatRfc1123Date(Date())
+        val auth = buildOssV1Authorization(
+            accessKeyId = config.ossAccessKeyId,
+            accessKeySecret = config.ossAccessKeySecret,
+            method = "POST",
+            contentType = contentType,
+            gmtDate = gmtDate,
+            bucket = config.ossBucket,
+            objectKey = objectKey,
+            subResource = subResource
+        )
+        val req = Request.Builder()
+            .url("${buildObjectUrl(objectKey)}?$subResource")
+            .post(xmlBody.toRequestBody(contentType.toMediaTypeOrNull()))
+            .header("Date", gmtDate)
+            .header("Content-Type", contentType)
+            .header("Authorization", auth)
+            .build()
+
+        executeCancellable(req) { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("合并文件失败 (${resp.code})")
+            }
+        }
+    }
+
+    private fun abortMultipart(objectKey: String, uploadId: String) {
+        val subResource = "uploadId=$uploadId"
+        val gmtDate = formatRfc1123Date(Date())
+        val auth = buildOssV1Authorization(
+            accessKeyId = config.ossAccessKeyId,
+            accessKeySecret = config.ossAccessKeySecret,
+            method = "DELETE",
+            contentType = "",
+            gmtDate = gmtDate,
+            bucket = config.ossBucket,
+            objectKey = objectKey,
+            subResource = subResource
+        )
+        val req = Request.Builder()
+            .url("${buildObjectUrl(objectKey)}?$subResource")
+            .delete()
+            .header("Date", gmtDate)
+            .header("Authorization", auth)
+            .build()
+        httpClient.newCall(req).execute().close()
+    }
+
+    private suspend fun <T> executeCancellable(
+        request: Request,
+        handle: (okhttp3.Response) -> T
+    ): T {
+        val call = httpClient.newCall(request)
+        val job = coroutineContext[kotlinx.coroutines.Job]
+        val disposable = job?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            return call.execute().use(handle)
+        } finally {
+            disposable?.dispose()
+        }
+    }
+
+    private fun generateObjectKey(ext: String): String {
+        val dayPrefix = SimpleDateFormat("yyyyMMdd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date())
+        return buildString {
+            append("gua/")
+            append(dayPrefix)
+            append("/")
+            append(UUID.randomUUID().toString().replace("-", "").take(12))
+            if (ext.isNotBlank() && ext.length <= 8) {
+                append(".")
+                append(ext)
+            }
+        }
+    }
+
+    private fun buildObjectUrl(objectKey: String): String {
+        val endpointHost = config.ossEndpoint
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .trimEnd('/')
+        return "https://${config.ossBucket}.$endpointHost/$objectKey"
+    }
+
+    private fun buildPublicUrl(objectKey: String): String =
+        if (config.ossPublicBaseUrl.isNotBlank()) {
+            "${config.ossPublicBaseUrl.trimEnd('/')}/$objectKey"
+        } else {
+            buildObjectUrl(objectKey)
+        }
+
+    private class NoSuchUploadException : IOException("NoSuchUpload")
+
     companion object {
+        const val MULTIPART_THRESHOLD_BYTES: Long = 10L * 1024L * 1024L
+        const val DEFAULT_CHUNK_SIZE_BYTES: Long = 5L * 1024L * 1024L
+        private const val MAX_OSS_PARTS: Long = 10_000L
+        private const val UPLOAD_CONCURRENCY: Int = 3
+        private const val PART_MAX_RETRIES: Int = 3
+
+        fun computeChunkSize(totalBytes: Long): Long {
+            if (totalBytes <= DEFAULT_CHUNK_SIZE_BYTES * MAX_OSS_PARTS) {
+                return DEFAULT_CHUNK_SIZE_BYTES
+            }
+            val minRequired = (totalBytes + MAX_OSS_PARTS - 1) / MAX_OSS_PARTS
+            val mb = 1024L * 1024L
+            return ((minRequired + mb - 1) / mb) * mb
+        }
+
+        fun extractUploadIdFromXml(xml: String): String? {
+            val match = Regex("<UploadId>([^<]+)</UploadId>").find(xml)
+            return match?.groupValues?.getOrNull(1)?.trim()
+        }
+
+        fun buildCompleteMultipartXml(completedParts: Map<Int, String>): String {
+            val partsXml = completedParts.entries
+                .sortedBy { it.key }
+                .joinToString(separator = "") { (partNum, etag) ->
+                    val normalized = if (etag.startsWith("\"")) etag else "\"$etag\""
+                    "<Part><PartNumber>$partNum</PartNumber><ETag>$normalized</ETag></Part>"
+                }
+            return "<CompleteMultipartUpload>$partsXml</CompleteMultipartUpload>"
+        }
+
         fun resolveFileKind(mime: String, ext: String): String = when {
             mime.equals("image/gif", ignoreCase = true) || ext == "gif" -> FileKinds.GIF
             mime.startsWith("image/", ignoreCase = true) -> FileKinds.IMAGE
@@ -119,9 +751,11 @@ class OssUploader(
             contentType: String,
             gmtDate: String,
             bucket: String,
-            objectKey: String
+            objectKey: String,
+            subResource: String? = null
         ): String {
-            val stringToSign = "$method\n\n$contentType\n$gmtDate\n/$bucket/$objectKey"
+            val suffix = if (subResource.isNullOrBlank()) "" else "?$subResource"
+            val stringToSign = "$method\n\n$contentType\n$gmtDate\n/$bucket/$objectKey$suffix"
             val mac = Mac.getInstance("HmacSHA1")
             mac.init(SecretKeySpec(accessKeySecret.toByteArray(StandardCharsets.UTF_8), "HmacSHA1"))
             val signature = Base64.getEncoder()
@@ -133,5 +767,45 @@ class OssUploader(
             SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).apply {
                 timeZone = TimeZone.getTimeZone("GMT")
             }.format(date)
+
+        private fun readFullyAt(
+            channel: java.nio.channels.FileChannel,
+            offset: Long,
+            target: ByteArray
+        ) {
+            val buf = ByteBuffer.wrap(target)
+            var pos = offset
+            while (buf.hasRemaining()) {
+                val read = channel.read(buf, pos)
+                if (read <= 0) throw IOException("读取文件分片失败")
+                pos += read
+            }
+        }
+
+        private fun readStreamExact(stream: java.io.InputStream, len: Int): ByteArray {
+            val out = ByteArray(len)
+            var pos = 0
+            while (pos < len) {
+                val read = stream.read(out, pos, len - pos)
+                if (read <= 0) throw IOException("读取文件流失败")
+                pos += read
+            }
+            return out
+        }
+
+        private fun skipFully(stream: java.io.InputStream, bytesToSkip: Long) {
+            var remaining = bytesToSkip
+            val scratch = ByteArray(64 * 1024)
+            while (remaining > 0) {
+                val skipped = stream.skip(remaining)
+                if (skipped > 0) {
+                    remaining -= skipped
+                } else {
+                    val read = stream.read(scratch, 0, min(scratch.size.toLong(), remaining).toInt())
+                    if (read <= 0) throw IOException("跳过已传分片失败")
+                    remaining -= read
+                }
+            }
+        }
     }
 }

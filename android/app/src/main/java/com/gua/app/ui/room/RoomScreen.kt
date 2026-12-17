@@ -114,6 +114,7 @@ fun RoomScreen(
     onToggleDanmaku: () -> Unit,
     onSendText: (String) -> Boolean,
     onPickFile: (android.net.Uri) -> Unit,
+    onCancelUpload: () -> Unit,
     onToggleBroadcast: () -> Unit
 ) {
     if (state.isLandscapeFullscreen && state.watchingStream != null) {
@@ -293,6 +294,91 @@ fun RoomScreen(
         // 底部输入条
         val byteLen = remember(inputText) { MessageValidator.utf8ByteLength(inputText) }
         val overLimit = byteLen > MessageValidator.MAX_TEXT_UTF8_BYTES
+
+        // 上传进度条（大文件自动分片并发上传并支持断点续传）
+        state.uploadProgress?.let { progress ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(GuaColors.Surface)
+                    .border(0.5.dp, GuaColors.Border)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = progress.fileName,
+                            color = GuaColors.TextPrimary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (progress.resumed) {
+                            Text(
+                                text = "续传中",
+                                color = GuaColors.Speaking,
+                                fontSize = 10.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(GuaColors.Speaking.copy(alpha = 0.16f))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "${formatFileSize(progress.uploadedBytes)} / ${formatFileSize(progress.totalBytes)} · ${progress.percent}%",
+                            color = GuaColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .clickable { onCancelUpload() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "取消上传",
+                                tint = GuaColors.TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White.copy(alpha = 0.10f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth((progress.percent / 100f).coerceIn(0f, 1f))
+                            .background(
+                                Brush.horizontalGradient(listOf(GuaColors.Accent, GuaColors.AccentEnd))
+                            )
+                    )
+                }
+            }
+        }
 
         Row(
             modifier = Modifier
@@ -1115,6 +1201,7 @@ private fun LiveSurfaceView(
 }
 
 private fun formatFileSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
     bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
     bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
     else -> "$bytes B"
