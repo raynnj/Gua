@@ -267,7 +267,7 @@ export function useRoomController() {
     [appendUniqueMessages, codec, config, messageStore, pushDanmaku, showToast, updateProfile],
   );
 
-  // 关闭标签页或组件卸载时彻底退房，避免后台空跑计费
+  // 关闭标签页、桌面端窗口或组件卸载时彻底退房，避免后台空跑计费
   useEffect(() => {
     const handleBeforeUnload = () => {
       syncRef.current?.stop();
@@ -276,11 +276,19 @@ export function useRoomController() {
       void rtcRef.current?.release();
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
+
+    const disposeDesktopClose = window.guaDesktop?.onPrepareClose(() => {
+      void leaveRoom().finally(() => {
+        window.guaDesktop?.confirmClose();
+      });
+    });
+
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      disposeDesktopClose?.();
       handleBeforeUnload();
     };
-  }, []);
+  }, [leaveRoom]);
 
   // 监测正在观看的主播下播时自动关闭画面
   useEffect(() => {

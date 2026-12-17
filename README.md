@@ -37,6 +37,7 @@ Gua/
 ├── shared/                 # 跨端共享预设头像、自定义表情与测试样例
 ├── android/                # [一期] Android 原生客户端 (Kotlin + Jetpack Compose)
 ├── web/                    # [二期] 网页端客户端 (Vite + React + TypeScript)
+├── desktop/                # [二期] 桌面端客户端 (Electron · Windows / macOS，复用 web/)
 └── ios/                    # [规划中] iOS 原生客户端 (Swift + SwiftUI)
 ```
 

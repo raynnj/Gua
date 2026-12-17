@@ -1,0 +1,58 @@
+appId: com.gua.desktop
+productName: Gua
+copyright: Copyright © 2026 Gua
+asar: true
+
+directories:
+  output: dist
+  buildResources: build
+
+files:
+  - main.cjs
+  - preload.cjs
+  - package.json
+
+extraResources:
+  - from: ../web/dist
+    to: web-dist
+    filter:
+      - '**/*'
+
+win:
+  icon: build/icon.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Gua
+  artifactName: Gua-v${version}-win-${arch}-setup.${ext}
+
+portable:
+  artifactName: Gua-v${version}-win-${arch}-portable.${ext}
+
+mac:
+  category: public.app-category.social-networking
+  icon: build/icon.png
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    NSMicrophoneUsageDescription: Gua 需要访问麦克风以进行房内实时语音聊天。
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+
+dmg:
+  artifactName: Gua-v${version}-mac-${arch}.${ext}

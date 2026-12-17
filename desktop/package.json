@@ -1,0 +1,19 @@
+{
+  "name": "gua-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Gua 私有语音开黑与超低延时游戏直播桌面客户端",
+  "main": "main.cjs",
+  "scripts": {
+    "build:web": "npm --prefix ../web run build",
+    "start": "electron .",
+    "dev": "GUA_DEV_URL=http://localhost:5173 electron .",
+    "pack:win": "npm run build:web && electron-builder --win --config electron-builder.yml --publish never",
+    "pack:mac": "npm run build:web && electron-builder --mac --arm64 --x64 --config electron-builder.yml --publish never",
+    "pack:dir": "npm run build:web && electron-builder --dir --config electron-builder.yml --publish never"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12"
+  }
+}

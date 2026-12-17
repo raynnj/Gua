@@ -1,0 +1,206 @@
+name: Desktop App Build (Windows & macOS)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'web/**'
+      - 'desktop/**'
+      - 'shared/**'
+      - '.github/workflows/desktop-app.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'web/**'
+      - 'desktop/**'
+      - 'shared/**'
+  workflow_dispatch:
+    inputs:
+      publish_prerelease:
+        description: '是否自动发布 GitHub Pre-release'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      allow_publish: ${{ steps.safety.outputs.allow_publish }}
+      should_release: ${{ steps.release.outputs.should_release }}
+      release_tag: ${{ steps.release.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${#GITHUB_SHA}" -eq 64 ]; then
+            OBJ_FMT="sha256"
+          else
+            OBJ_FMT="sha1"
+          fi
+          git init --object-format="$OBJ_FMT" .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Verify Web TypeCheck & Unit Tests
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test
+
+      - name: Check secret safety before publishing Desktop App
+        id: safety
+        env:
+          K_ARTC: ${{ secrets.GUA_ARTC_APP_KEY }}
+          K_LIVE: ${{ secrets.GUA_LIVE_AUTH_KEY }}
+          K_OSS: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$IS_PRIVATE" != "true" ] && [ -n "${K_ARTC}${K_LIVE}${K_OSS}" ]; then
+            echo "::warning::仓库当前为 Public，已自动阻止发布含真实阿里云密钥的桌面安装包。请先将仓库改为 Private 后再自动出包！"
+            echo "allow_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "allow_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Pre-release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_PUBLISH: ${{ steps.safety.outputs.allow_publish }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_PUBLISH: ${{ inputs.publish_prerelease }}
+        run: |
+          VERSION=$(node -p "require('./desktop/package.json').version")
+          TAG="desktop-v${VERSION}-pre.${GITHUB_RUN_NUMBER}"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "$ALLOW_PUBLISH" = "true" ] && { [ "$EVENT_NAME" = "push" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_PUBLISH" = "true" ]; }; }; then
+            SHORT_SHA="${GITHUB_SHA:0:7}"
+            NOTES_FILE="$RUNNER_TEMP/desktop-release-notes.md"
+            printf '%s\n\n- %s\n- %s\n- %s\n' \
+              "Gua 桌面端自动构建预发布版本（Electron · commit \`${SHORT_SHA}\`）。" \
+              "Windows：提供安装版（\`*-win-x64-setup.exe\`）与免安装便携版（\`*-win-x64-portable.exe\`）。" \
+              "macOS：提供 Apple Silicon（\`*-mac-arm64.dmg\`）与 Intel（\`*-mac-x64.dmg\`）双架构镜像。" \
+              "macOS 首次打开如遇未公证提示，右键点击应用选「打开」或终端运行 \`xattr -cr /Applications/Gua.app\` 即可。" > "$NOTES_FILE"
+
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "Gua Desktop ${TAG}" \
+              --notes-file "$NOTES_FILE"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-desktop:
+    needs: prepare-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+          - os: macos-latest
+            platform: mac
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${#GITHUB_SHA}" -eq 64 ]; then
+            OBJ_FMT="sha256"
+          else
+            OBJ_FMT="sha1"
+          fi
+          git init --object-format="$OBJ_FMT" .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            web/package-lock.json
+            desktop/package-lock.json
+
+      - name: Install Web & Desktop dependencies
+        shell: bash
+        run: |
+          npm --prefix web ci
+          npm --prefix desktop ci
+
+      - name: Build Web bundle with build-time cloud secrets
+        shell: bash
+        working-directory: web
+        env:
+          VITE_GUA_ARTC_APP_ID: ${{ secrets.GUA_ARTC_APP_ID }}
+          VITE_GUA_ARTC_APP_KEY: ${{ secrets.GUA_ARTC_APP_KEY }}
+          VITE_GUA_LIVE_PUSH_DOMAIN: ${{ secrets.GUA_LIVE_PUSH_DOMAIN }}
+          VITE_GUA_LIVE_PLAY_DOMAIN: ${{ secrets.GUA_LIVE_PLAY_DOMAIN }}
+          VITE_GUA_LIVE_APP_NAME: ${{ secrets.GUA_LIVE_APP_NAME }}
+          VITE_GUA_LIVE_AUTH_KEY: ${{ secrets.GUA_LIVE_AUTH_KEY }}
+          VITE_GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
+          VITE_GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
+          VITE_GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
+          VITE_GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
+          VITE_GUA_OSS_PUBLIC_BASE_URL: ${{ secrets.GUA_OSS_PUBLIC_BASE_URL }}
+        run: npm run build
+
+      - name: Package Electron Desktop App (${{ matrix.platform }})
+        shell: bash
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          if [ "${{ matrix.platform }}" = "win" ]; then
+            npx electron-builder --win --config electron-builder.yml --publish never
+          else
+            npx electron-builder --mac --arm64 --x64 --config electron-builder.yml --publish never
+          fi
+          ls -lh dist/
+
+      - name: Upload Desktop Installers to GitHub Pre-release
+        if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
+        shell: bash
+        working-directory: desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
+        run: |
+          shopt -s nullglob
+          if [ "${{ matrix.platform }}" = "win" ]; then
+            FILES=(dist/*.exe)
+          else
+            FILES=(dist/*.dmg)
+          fi
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No installer files found in desktop/dist/" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" "${FILES[@]}" --clobber --repo "$GITHUB_REPOSITORY"
