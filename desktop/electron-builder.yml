@@ -24,9 +24,6 @@ win:
     - target: nsis
       arch:
         - x64
-    - target: portable
-      arch:
-        - x64
 
 nsis:
   oneClick: false
@@ -35,9 +32,6 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: Gua
   artifactName: Gua-v${version}-win-${arch}-setup.${ext}
-
-portable:
-  artifactName: Gua-v${version}-win-${arch}-portable.${ext}
 
 mac:
   category: public.app-category.social-networking
@@ -52,7 +46,6 @@ mac:
     - target: dmg
       arch:
         - arm64
-        - x64
 
 dmg:
   artifactName: Gua-v${version}-mac-${arch}.${ext}

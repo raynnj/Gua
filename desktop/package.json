@@ -9,7 +9,7 @@
     "start": "electron .",
     "dev": "GUA_DEV_URL=http://localhost:5173 electron .",
     "pack:win": "npm run build:web && electron-builder --win --config electron-builder.yml --publish never",
-    "pack:mac": "npm run build:web && electron-builder --mac --arm64 --x64 --config electron-builder.yml --publish never",
+    "pack:mac": "npm run build:web && electron-builder --mac --arm64 --config electron-builder.yml --publish never",
     "pack:dir": "npm run build:web && electron-builder --dir --config electron-builder.yml --publish never"
   },
   "devDependencies": {

@@ -96,8 +96,8 @@ jobs:
             NOTES_FILE="$RUNNER_TEMP/desktop-release-notes.md"
             printf '%s\n\n- %s\n- %s\n- %s\n' \
               "Gua 桌面端自动构建预发布版本（Electron · commit \`${SHORT_SHA}\`）。" \
-              "Windows：提供安装版（\`*-win-x64-setup.exe\`）与免安装便携版（\`*-win-x64-portable.exe\`）。" \
-              "macOS：提供 Apple Silicon（\`*-mac-arm64.dmg\`）与 Intel（\`*-mac-x64.dmg\`）双架构镜像。" \
+              "Windows：安装版（\`*-win-x64-setup.exe\`）。" \
+              "macOS：Apple Silicon 镜像（\`*-mac-arm64.dmg\`）。" \
               "macOS 首次打开如遇未公证提示，右键点击应用选「打开」或终端运行 \`xattr -cr /Applications/Gua.app\` 即可。" > "$NOTES_FILE"
 
             gh release create "$TAG" \
@@ -181,7 +181,7 @@ jobs:
           if [ "${{ matrix.platform }}" = "win" ]; then
             npx electron-builder --win --config electron-builder.yml --publish never
           else
-            npx electron-builder --mac --arm64 --x64 --config electron-builder.yml --publish never
+            npx electron-builder --mac --arm64 --config electron-builder.yml --publish never
           fi
           ls -lh dist/
 
