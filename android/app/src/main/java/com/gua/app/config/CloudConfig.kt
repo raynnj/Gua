@@ -9,7 +9,10 @@ data class CloudConfig(
     val livePlayDomain: String = BuildConfig.GUA_LIVE_PLAY_DOMAIN,
     val liveAppName: String = BuildConfig.GUA_LIVE_APP_NAME.ifBlank { "gua" },
     val liveAuthKey: String = BuildConfig.GUA_LIVE_AUTH_KEY,
+    val ossProvider: String = BuildConfig.GUA_OSS_PROVIDER.ifBlank { "aliyun" }.lowercase(),
     val ossEndpoint: String = BuildConfig.GUA_OSS_ENDPOINT,
+    val ossSigningHost: String = BuildConfig.GUA_OSS_SIGNING_HOST,
+    val ossRegion: String = BuildConfig.GUA_OSS_REGION.ifBlank { "auto" },
     val ossBucket: String = BuildConfig.GUA_OSS_BUCKET,
     val ossAccessKeyId: String = BuildConfig.GUA_OSS_ACCESS_KEY_ID,
     val ossAccessKeySecret: String = BuildConfig.GUA_OSS_ACCESS_KEY_SECRET,
@@ -24,4 +27,7 @@ data class CloudConfig(
     val isOssConfigured: Boolean
         get() = ossEndpoint.isNotBlank() && ossBucket.isNotBlank() &&
             ossAccessKeyId.isNotBlank() && ossAccessKeySecret.isNotBlank()
+
+    val isS3Compatible: Boolean
+        get() = ossProvider == "r2" || ossProvider == "s3"
 }

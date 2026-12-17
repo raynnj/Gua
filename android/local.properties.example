@@ -11,9 +11,16 @@ GUA_LIVE_PLAY_DOMAIN=
 GUA_LIVE_APP_NAME=gua
 GUA_LIVE_AUTH_KEY=
 
-# 阿里云 OSS（用于发送图片 / 动图 / 视频 / 文件，可选）
+# 对象存储（可选，同时支持阿里云 OSS 与 Cloudflare R2 / S3，兼容阿里云 ESA 透传）
+# aliyun = 阿里云 OSS（默认） | r2 = Cloudflare R2 | s3 = 标准 S3
+GUA_OSS_PROVIDER=aliyun
 GUA_OSS_ENDPOINT=
+# 可选：若经阿里云 ESA 透传 R2，ENDPOINT 填 ESA 域名（如 https://upload.raynnj.top），此处填 R2 源站域名（<account_id>.r2.cloudflarestorage.com）
+GUA_OSS_SIGNING_HOST=
+# 仅 r2 / s3 使用（R2 固定填 auto）
+GUA_OSS_REGION=auto
 GUA_OSS_BUCKET=
 GUA_OSS_ACCESS_KEY_ID=
 GUA_OSS_ACCESS_KEY_SECRET=
 GUA_OSS_PUBLIC_BASE_URL=
+
