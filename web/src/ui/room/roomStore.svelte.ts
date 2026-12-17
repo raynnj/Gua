@@ -1,0 +1,514 @@
+import {
+  isArtcConfigured,
+  isLiveConfigured,
+  loadCloudConfig,
+} from '../../config/cloudConfig';
+import { uploadFileToOss } from '../../core/media/ossUploader';
+import { DataChannelSender, SendPriority } from '../../core/protocol/dataChannelSender';
+import { validateTextMessage } from '../../core/protocol/messageValidator';
+import {
+  ChatData,
+  ChatItem,
+  ChatTypes,
+  DcPacket,
+  JsonPacketCodec,
+  PROTOCOL_VERSION,
+  PacketKinds,
+  isTextChat,
+} from '../../core/protocol/protocolModels';
+import { PeerPresence, RoomSyncEngine } from '../../core/protocol/roomSyncEngine';
+import {
+  buildArtcBase64Token,
+  buildRtsPlayUrl,
+  buildWhipPushUrl,
+} from '../../core/signing/aliyunSigner';
+import { IndexedDbMessageStore } from '../../core/storage/indexedDbMessages';
+import {
+  UserProfile,
+  loadUserProfile,
+  saveUserProfile,
+} from '../../core/storage/localStoragePrefs';
+import { AliRtsWebLivePlayer } from '../../live/liveStreamPlayer';
+import {
+  AliRtcWebVoiceEngine,
+  NoOpRtcVoiceEngine,
+  RtcVoiceEngine,
+} from '../../rtc/rtcVoiceEngine';
+
+export interface VoiceMemberUi {
+  uid: string;
+  name: string;
+  avatarId: number;
+  isMe: boolean;
+  isSpeaking: boolean;
+  liveStream: string | null;
+}
+
+export interface DanmakuEntry {
+  key: string;
+  item: ChatItem;
+  topPercent: number;
+  durationSec: number;
+}
+
+function generateMessageId(): string {
+  const tsPart = Date.now().toString(36).toUpperCase().padStart(9, '0');
+  const randBytes = new Uint8Array(5);
+  globalThis.crypto.getRandomValues(randBytes);
+  const randPart = Array.from(randBytes, (b) => b.toString(16).padStart(2, '0'))
+    .join('')
+    .toUpperCase();
+  return `${tsPart}${randPart}`;
+}
+
+/**
+ * Svelte 5 Runes 响应式房间状态引擎：
+ * 直接驱动 ARTC 语音、DataChannel 同步、IndexedDB 端侧存储、RTS 2.0 直播与 OSS 上传，
+ * 无需任何 React useRef 闭包同步样板代码。
+ */
+export class GuaRoomStore {
+  readonly config = loadCloudConfig();
+  private readonly codec = new JsonPacketCodec();
+  private readonly messageStore = new IndexedDbMessageStore();
+
+  profile = $state<UserProfile>(loadUserProfile());
+  currentRoomCode = $state<string | null>(null);
+  micEnabled = $state(true);
+  deafened = $state(false);
+  localSpeaking = $state(false);
+  speakingUids = $state<Set<string>>(new Set());
+  peers = $state<PeerPresence[]>([]);
+  messages = $state<ChatItem[]>([]);
+  isBroadcastingLive = $state(false);
+  watchingStream = $state<string | null>(null);
+  watchingHostName = $state('');
+  livePlayError = $state<string | null>(null);
+  liveMuted = $state(false);
+  fullscreenStage = $state(false);
+  danmakuEnabled = $state(true);
+  danmakuEntries = $state<DanmakuEntry[]>([]);
+  uploadingFile = $state(false);
+  toast = $state<string | null>(null);
+
+  private rtc: RtcVoiceEngine | null = null;
+  private sender: DataChannelSender | null = null;
+  private sync: RoomSyncEngine | null = null;
+  private livePlayer: AliRtsWebLivePlayer | null = null;
+  private videoEl: HTMLVideoElement | null = null;
+  private joinedAtMs = 0;
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private playSeq = 0;
+
+  members = $derived.by<VoiceMemberUi[]>(() => {
+    const me: VoiceMemberUi = {
+      uid: this.profile.uid,
+      name: this.profile.nickname.trim() || '好友',
+      avatarId: this.profile.avatarId,
+      isMe: true,
+      isSpeaking: this.localSpeaking && this.micEnabled,
+      liveStream: this.isBroadcastingLive ? this.profile.uid : null,
+    };
+    const remote: VoiceMemberUi[] = this.peers.map((p) => ({
+      uid: p.uid,
+      name: p.name,
+      avatarId: p.avatar,
+      isMe: false,
+      isSpeaking: this.speakingUids.has(p.uid),
+      liveStream: p.liveStream,
+    }));
+    return [me, ...remote];
+  });
+
+  whipPushUrl = $derived.by<string | null>(() => {
+    if (!isLiveConfigured(this.config)) return null;
+    return buildWhipPushUrl({
+      pushDomain: this.config.livePushDomain,
+      appName: this.config.liveAppName,
+      streamName: this.profile.uid,
+      authKey: this.config.liveAuthKey,
+    });
+  });
+
+  showToast(msg: string): void {
+    this.toast = msg;
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      this.toast = null;
+    }, 2400);
+  }
+
+  updateProfile(patch: Partial<UserProfile>): void {
+    this.profile = { ...this.profile, ...patch };
+    saveUserProfile(this.profile);
+  }
+
+  attachVideoElement(el: HTMLVideoElement | null): void {
+    this.videoEl = el;
+    if (!el) {
+      this.livePlayer?.stop();
+      return;
+    }
+    if (this.watchingStream) {
+      void this.startLivePlayback(this.watchingStream, el);
+    }
+  }
+
+  private async startLivePlayback(streamName: string, videoEl: HTMLVideoElement): Promise<void> {
+    const seq = ++this.playSeq;
+    if (!isLiveConfigured(this.config)) {
+      this.livePlayError = '当前版本尚未启用直播拉流服务';
+      return;
+    }
+
+    const player = this.livePlayer ?? new AliRtsWebLivePlayer();
+    this.livePlayer = player;
+    player.setVolume(this.profile.liveVolume);
+    player.setMuted(this.liveMuted);
+    this.livePlayError = null;
+
+    const url = buildRtsPlayUrl({
+      playDomain: this.config.livePlayDomain,
+      appName: this.config.liveAppName,
+      streamName,
+      authKey: this.config.liveAuthKey,
+    });
+
+    try {
+      await player.play(url, videoEl);
+    } catch {
+      if (this.playSeq === seq && this.watchingStream === streamName) {
+        this.livePlayError = '画面连接中，请确认主播已在 OBS 开始推流';
+      }
+    }
+  }
+
+  private pushDanmaku(item: ChatItem): void {
+    // 全屏弹幕层严格过滤非文字消息，仅消费 type === 'text'
+    if (!isTextChat(item)) return;
+    if (!this.fullscreenStage || !this.danmakuEnabled) return;
+
+    const entry: DanmakuEntry = {
+      key: `${item.id}_${Math.random().toString(36).slice(2, 6)}`,
+      item,
+      topPercent: 12 + Math.floor(Math.random() * 58),
+      durationSec: 6.5 + Math.random() * 2.5,
+    };
+    this.danmakuEntries = [...this.danmakuEntries.slice(-24), entry];
+    setTimeout(() => {
+      this.danmakuEntries = this.danmakuEntries.filter((e) => e.key !== entry.key);
+    }, Math.ceil((entry.durationSec + 0.5) * 1000));
+  }
+
+  private appendUniqueMessages(incoming: ChatItem[]): void {
+    if (incoming.length === 0) return;
+    const seen = new Set(this.messages.map((m) => m.id));
+    let added = false;
+    const merged = [...this.messages];
+    for (const item of incoming) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        merged.push(item);
+        added = true;
+      }
+    }
+    if (!added) return;
+    merged.sort((a, b) => a.ts - b.ts);
+    this.messages = merged;
+  }
+
+  private reconcileWatchingHost(): void {
+    if (!this.watchingStream) return;
+    if (this.watchingStream === this.profile.uid) {
+      if (!this.isBroadcastingLive) {
+        this.stopWatching();
+      }
+      return;
+    }
+    const host = this.peers.find((p) => p.liveStream === this.watchingStream);
+    if (!host) {
+      this.stopWatching();
+      this.showToast('主播已结束直播');
+    } else if (host.name !== this.watchingHostName) {
+      this.watchingHostName = host.name;
+    }
+  }
+
+  async enterRoom(roomCode: string): Promise<void> {
+    const cleanRoom = roomCode.trim();
+    if (!cleanRoom) return;
+
+    const cleanName = this.profile.nickname.trim() || '好友';
+    if (cleanName !== this.profile.nickname) {
+      this.updateProfile({ nickname: cleanName });
+    }
+
+    this.joinedAtMs = Date.now();
+    this.currentRoomCode = cleanRoom;
+    this.micEnabled = this.profile.joinMicEnabled;
+    this.deafened = false;
+    this.isBroadcastingLive = false;
+    this.peers = [];
+    this.messages = await this.messageStore.loadRoomMessages(cleanRoom);
+
+    const engine: RtcVoiceEngine = isArtcConfigured(this.config)
+      ? new AliRtcWebVoiceEngine()
+      : new NoOpRtcVoiceEngine();
+    this.rtc = engine;
+
+    const sender = new DataChannelSender(this.codec, (bytes) =>
+      engine.sendDataChannelMessage(bytes),
+    );
+    sender.start();
+    this.sender = sender;
+
+    const sync = new RoomSyncEngine(this.profile.uid, sender, this.codec, {
+      getSelfPresence: () => ({
+        name: this.profile.nickname.trim() || '好友',
+        avatar: this.profile.avatarId,
+        joinedAt: this.joinedAtMs,
+        liveStream: this.isBroadcastingLive ? this.profile.uid : null,
+      }),
+      queryLocalHistory: (sinceTs, limit) =>
+        this.messageStore.queryRecent(cleanRoom, sinceTs, limit),
+      getLatestLocalTs: () => this.messageStore.getLatestTimestamp(cleanRoom),
+      onIncomingChat: async (item) => {
+        await this.messageStore.saveMessages(cleanRoom, [item]);
+        this.appendUniqueMessages([item]);
+        this.pushDanmaku(item);
+      },
+      onSyncedMessages: async (items) => {
+        await this.messageStore.saveMessages(cleanRoom, items);
+        this.appendUniqueMessages(items);
+      },
+      onPeersChanged: (nextPeers) => {
+        this.peers = nextPeers;
+        this.reconcileWatchingHost();
+      },
+    });
+    this.sync = sync;
+
+    const token = isArtcConfigured(this.config)
+      ? await buildArtcBase64Token({
+          appId: this.config.artcAppId,
+          appKey: this.config.artcAppKey,
+          channelId: cleanRoom,
+          userId: this.profile.uid,
+        })
+      : 'local-preview-token';
+
+    await engine.joinRoom({
+      base64Token: token,
+      displayName: cleanName,
+      initialMicEnabled: this.profile.joinMicEnabled,
+      initialVoiceVolume: this.profile.voiceVolume,
+      listener: {
+        onJoinResult: (success, msg) => {
+          if (success) {
+            sync.start();
+          } else {
+            this.showToast(msg || '进入房间失败');
+          }
+        },
+        onRemoteUserOffline: (uid) => {
+          sync.onRemoteUserOffline(uid);
+        },
+        onDataChannelMessage: (_uid, bytes) => {
+          void sync.onRawPacket(bytes);
+        },
+        onSpeakingUsersChanged: (uids, local) => {
+          this.speakingUids = uids;
+          this.localSpeaking = local;
+        },
+      },
+    });
+  }
+
+  stopWatching(): void {
+    this.playSeq++;
+    this.livePlayer?.stop();
+    this.watchingStream = null;
+    this.watchingHostName = '';
+    this.livePlayError = null;
+    this.fullscreenStage = false;
+  }
+
+  async leaveRoom(): Promise<void> {
+    this.stopWatching();
+    this.sync?.stop();
+    this.sync = null;
+    this.sender?.stop();
+    this.sender = null;
+
+    const rtc = this.rtc;
+    this.rtc = null;
+    if (rtc) {
+      await rtc.leaveRoom();
+    }
+
+    this.currentRoomCode = null;
+    this.peers = [];
+    this.speakingUids = new Set();
+    this.localSpeaking = false;
+    this.isBroadcastingLive = false;
+    this.messages = [];
+    this.danmakuEntries = [];
+  }
+
+  dispose(): void {
+    this.sync?.stop();
+    this.sender?.stop();
+    this.livePlayer?.release();
+    void this.rtc?.release();
+  }
+
+  toggleMic(): void {
+    this.micEnabled = !this.micEnabled;
+    this.rtc?.setMicMuted(!this.micEnabled);
+    this.showToast(this.micEnabled ? '已开麦' : '已闭麦');
+  }
+
+  toggleDeafen(): void {
+    this.deafened = !this.deafened;
+    this.rtc?.setDeafened(this.deafened);
+    this.showToast(this.deafened ? '已闭耳' : '已恢复语音');
+  }
+
+  setLiveVolume(vol: number): void {
+    const clamped = Math.max(0, Math.min(1, vol));
+    this.updateProfile({ liveVolume: clamped });
+    this.livePlayer?.setVolume(clamped);
+  }
+
+  setVoiceVolume(vol: number): void {
+    const clamped = Math.max(0, Math.min(100, Math.round(vol)));
+    this.updateProfile({ voiceVolume: clamped });
+    this.rtc?.setPlayoutVolume(clamped);
+  }
+
+  toggleLiveMute(): void {
+    this.liveMuted = !this.liveMuted;
+    this.livePlayer?.setMuted(this.liveMuted);
+  }
+
+  toggleFullscreen(): void {
+    this.fullscreenStage = !this.fullscreenStage;
+  }
+
+  toggleDanmaku(): void {
+    this.danmakuEnabled = !this.danmakuEnabled;
+  }
+
+  toggleBroadcast(): void {
+    this.isBroadcastingLive = !this.isBroadcastingLive;
+    this.reconcileWatchingHost();
+    this.showToast(
+      this.isBroadcastingLive ? '已标记开播，好友可点击你的头像观看' : '已结束直播',
+    );
+  }
+
+  watchMember(member: VoiceMemberUi): void {
+    if (!member.liveStream) {
+      this.showToast(`${member.name} 正在语音中`);
+      return;
+    }
+    const switched = this.watchingStream !== member.liveStream;
+    this.watchingStream = member.liveStream;
+    this.watchingHostName = member.name;
+    this.livePlayError = null;
+    if (switched && this.videoEl) {
+      void this.startLivePlayback(member.liveStream, this.videoEl);
+    }
+  }
+
+  async sendTextMessage(text: string): Promise<boolean> {
+    const room = this.currentRoomCode;
+    if (!room) return false;
+
+    const validation = validateTextMessage(text);
+    if (!validation.ok) {
+      if (validation.reason === 'too_long') {
+        this.showToast('消息过长，请精简后发送');
+      }
+      return false;
+    }
+
+    const now = Date.now();
+    const id = generateMessageId();
+    const senderName = this.profile.nickname.trim() || '好友';
+    const item: ChatItem = {
+      id,
+      uid: this.profile.uid,
+      ts: now,
+      name: senderName,
+      avatar: this.profile.avatarId,
+      type: ChatTypes.TEXT,
+      body: { text },
+    };
+
+    const packet: DcPacket<ChatData> = {
+      v: PROTOCOL_VERSION,
+      k: PacketKinds.CHAT,
+      uid: this.profile.uid,
+      ts: now,
+      d: {
+        id,
+        name: senderName,
+        avatar: this.profile.avatarId,
+        type: ChatTypes.TEXT,
+        body: { text },
+      },
+    };
+
+    const queued = this.sender?.enqueue(packet, SendPriority.HIGH) ?? false;
+    if (!queued) {
+      this.showToast('消息体积超出限制');
+      return false;
+    }
+
+    await this.messageStore.saveMessages(room, [item]);
+    this.appendUniqueMessages([item]);
+    this.pushDanmaku(item);
+    return true;
+  }
+
+  async sendFile(file: File): Promise<void> {
+    const room = this.currentRoomCode;
+    if (!room) return;
+    this.uploadingFile = true;
+    try {
+      const body = await uploadFileToOss(this.config, file);
+      const now = Date.now();
+      const id = generateMessageId();
+      const senderName = this.profile.nickname.trim() || '好友';
+      const item: ChatItem = {
+        id,
+        uid: this.profile.uid,
+        ts: now,
+        name: senderName,
+        avatar: this.profile.avatarId,
+        type: ChatTypes.FILE,
+        body,
+      };
+      const packet: DcPacket<ChatData> = {
+        v: PROTOCOL_VERSION,
+        k: PacketKinds.CHAT,
+        uid: this.profile.uid,
+        ts: now,
+        d: {
+          id,
+          name: senderName,
+          avatar: this.profile.avatarId,
+          type: ChatTypes.FILE,
+          body,
+        },
+      };
+      this.sender?.enqueue(packet, SendPriority.HIGH);
+      await this.messageStore.saveMessages(room, [item]);
+      this.appendUniqueMessages([item]);
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : '文件发送失败');
+    } finally {
+      this.uploadingFile = false;
+    }
+  }
+}

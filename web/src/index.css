@@ -1,12 +1,34 @@
 @import "tailwindcss";
 
+@theme {
+  --color-background: #0d0f16;
+  --color-foreground: #eef1f8;
+  --color-card: #141722;
+  --color-card-foreground: #eef1f8;
+  --color-popover: #181c2a;
+  --color-popover-foreground: #eef1f8;
+  --color-primary: #5865f2;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #1c2030;
+  --color-secondary-foreground: #e2e8f0;
+  --color-muted: #1c2030;
+  --color-muted-foreground: #94a3b8;
+  --color-accent: #252b40;
+  --color-accent-foreground: #ffffff;
+  --color-destructive: #ef4444;
+  --color-destructive-foreground: #ffffff;
+  --color-border: rgba(255, 255, 255, 0.08);
+  --color-input: rgba(255, 255, 255, 0.1);
+  --color-ring: #7c5cff;
+}
+
 * {
   box-sizing: border-box;
 }
 
 html,
 body,
-#root {
+#app {
   margin: 0;
   padding: 0;
   width: 100%;
@@ -79,22 +101,6 @@ body,
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-input[type="range"].gua-slider {
-  -webkit-appearance: none;
-  appearance: none;
-  height: 5px;
-  border-radius: 999px;
-  background: rgba(148, 163, 184, 0.25);
-  outline: none;
-}
-
-input[type="range"].gua-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: #7c5cff;
-  cursor: pointer;
-  border: 2px solid #eef1f8;
+.gua-gradient-btn {
+  background: linear-gradient(135deg, #5865f2 0%, #7c5cff 100%);
 }
