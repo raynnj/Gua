@@ -1,5 +1,3 @@
-export type StorageProvider = 'aliyun' | 'r2' | 's3';
-
 export interface CloudConfig {
   artcAppId: string;
   artcAppKey: string;
@@ -7,21 +5,11 @@ export interface CloudConfig {
   livePlayDomain: string;
   liveAppName: string;
   liveAuthKey: string;
-  ossProvider: StorageProvider;
   ossEndpoint: string;
-  ossSigningHost: string;
-  ossRegion: string;
   ossBucket: string;
   ossAccessKeyId: string;
   ossAccessKeySecret: string;
   ossPublicBaseUrl: string;
-}
-
-function normalizeProvider(raw: string | undefined): StorageProvider {
-  const v = (raw ?? '').trim().toLowerCase();
-  if (v === 'r2') return 'r2';
-  if (v === 's3') return 's3';
-  return 'aliyun';
 }
 
 export function loadCloudConfig(): CloudConfig {
@@ -33,10 +21,7 @@ export function loadCloudConfig(): CloudConfig {
     livePlayDomain: (env.VITE_GUA_LIVE_PLAY_DOMAIN ?? '').trim(),
     liveAppName: (env.VITE_GUA_LIVE_APP_NAME ?? '').trim() || 'gua',
     liveAuthKey: (env.VITE_GUA_LIVE_AUTH_KEY ?? '').trim(),
-    ossProvider: normalizeProvider(env.VITE_GUA_OSS_PROVIDER),
     ossEndpoint: (env.VITE_GUA_OSS_ENDPOINT ?? '').trim(),
-    ossSigningHost: (env.VITE_GUA_OSS_SIGNING_HOST ?? '').trim(),
-    ossRegion: (env.VITE_GUA_OSS_REGION ?? '').trim() || 'auto',
     ossBucket: (env.VITE_GUA_OSS_BUCKET ?? '').trim(),
     ossAccessKeyId: (env.VITE_GUA_OSS_ACCESS_KEY_ID ?? '').trim(),
     ossAccessKeySecret: (env.VITE_GUA_OSS_ACCESS_KEY_SECRET ?? '').trim(),

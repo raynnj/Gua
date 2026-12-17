@@ -165,10 +165,7 @@ jobs:
           VITE_GUA_LIVE_PLAY_DOMAIN: ${{ secrets.GUA_LIVE_PLAY_DOMAIN }}
           VITE_GUA_LIVE_APP_NAME: ${{ secrets.GUA_LIVE_APP_NAME }}
           VITE_GUA_LIVE_AUTH_KEY: ${{ secrets.GUA_LIVE_AUTH_KEY }}
-          VITE_GUA_OSS_PROVIDER: ${{ secrets.GUA_OSS_PROVIDER }}
           VITE_GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
-          VITE_GUA_OSS_SIGNING_HOST: ${{ secrets.GUA_OSS_SIGNING_HOST }}
-          VITE_GUA_OSS_REGION: ${{ secrets.GUA_OSS_REGION }}
           VITE_GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
           VITE_GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
           VITE_GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}

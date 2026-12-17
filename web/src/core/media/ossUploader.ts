@@ -2,7 +2,7 @@ import { CloudConfig, isOssConfigured } from '../../config/cloudConfig';
 import { FileBody, FileKind, FileKinds } from '../protocol/protocolModels';
 
 export const MULTIPART_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB 以上自动启用分片上传与断点续传
-export const DEFAULT_CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB / 片（最多 10,000 片 = 50 GB，单包兼容 ESA 透传）
+export const DEFAULT_CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB / 片（最多 10,000 片 = 50 GB）
 const MAX_OSS_PARTS = 10_000;
 const UPLOAD_CONCURRENCY = 3;
 const PART_MAX_RETRIES = 3;
@@ -59,29 +59,6 @@ export function extractUploadIdFromXml(xml: string): string | null {
   return match ? match[1].trim() : null;
 }
 
-function toHex(bytes: Uint8Array): string {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-async function sha256Hex(message: string): Promise<string> {
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(message));
-  return toHex(new Uint8Array(digest));
-}
-
-async function hmacSha256Raw(keyBytes: Uint8Array, message: string): Promise<Uint8Array> {
-  const rawKey = new Uint8Array(keyBytes.byteLength);
-  rawKey.set(keyBytes);
-  const key = await globalThis.crypto.subtle.importKey(
-    'raw',
-    rawKey,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  const sig = await globalThis.crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
-  return new Uint8Array(sig);
-}
-
 async function hmacSha1Base64(secret: string, message: string): Promise<string> {
   const enc = new TextEncoder();
   const key = await globalThis.crypto.subtle.importKey(
@@ -100,37 +77,9 @@ async function hmacSha1Base64(secret: string, message: string): Promise<string> 
   return btoa(binary);
 }
 
-function encodeRfc3986(value: string): string {
-  return encodeURIComponent(value).replace(
-    /[!'()*]/g,
-    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-}
-
-function encodeS3Path(path: string): string {
-  return path
-    .split('/')
-    .map((seg) => encodeRfc3986(seg))
-    .join('/');
-}
-
-function formatAmzDate(date: Date): { amzDate: string; dateStamp: string } {
-  const y = date.getUTCFullYear();
-  const mo = String(date.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(date.getUTCDate()).padStart(2, '0');
-  const h = String(date.getUTCHours()).padStart(2, '0');
-  const mi = String(date.getUTCMinutes()).padStart(2, '0');
-  const s = String(date.getUTCSeconds()).padStart(2, '0');
-  const dateStamp = `${y}${mo}${d}`;
-  return { amzDate: `${dateStamp}T${h}${mi}${s}Z`, dateStamp };
-}
-
-function stripHost(endpoint: string): string {
-  return endpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-}
-
 /**
- * 阿里云 OSS V1 预签名请求地址（HMAC-SHA1，支持直接上传或 ESA 透传）
+ * 生成标准阿里云 OSS V1 预签名请求地址（兼容浏览器、Electron 与原生端，避免 Forbidden Date Header）
+ * 注意：subResource 若含多个参数必须按字典序排列（如 partNumber=1&uploadId=xxx）
  */
 export async function buildOssPresignedUrl(params: {
   method: 'PUT' | 'POST' | 'DELETE';
@@ -141,145 +90,22 @@ export async function buildOssPresignedUrl(params: {
   accessKeyId: string;
   accessKeySecret: string;
   subResource?: string;
-  signingHost?: string;
   expiresSec?: number;
 }): Promise<{ signedUrl: string; plainUrl: string }> {
   const expires = params.expiresSec ?? Math.floor(Date.now() / 1000) + 3600;
-  const endpointHost = stripHost(params.endpoint);
+  const endpointHost = params.endpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '');
   const sub = params.subResource ? `?${params.subResource}` : '';
   const canonicalResource = `/${params.bucket}/${params.objectKey}${sub}`;
   const stringToSign = `${params.method}\n\n${params.contentType}\n${expires}\n${canonicalResource}`;
   const signature = await hmacSha1Base64(params.accessKeySecret, stringToSign);
 
-  // 若配置了 ESA 自定义加速域名（signingHost 非空时说明 endpoint 本身已是回源该 Bucket 的透传域名），直接走 endpointHost
-  const requestBaseHost = params.signingHost?.trim()
-    ? endpointHost
-    : `${params.bucket}.${endpointHost}`;
-  const plainUrl = `https://${requestBaseHost}/${params.objectKey}`;
-  const querySep = params.subResource ? '&' : '?';
+  const plainUrl = `https://${params.bucket}.${endpointHost}/${params.objectKey}`;
+  const querySep = params.subResource ? `&` : `?`;
   const signedUrl =
     `${plainUrl}${sub}${querySep}OSSAccessKeyId=${encodeURIComponent(params.accessKeyId)}` +
     `&Expires=${expires}&Signature=${encodeURIComponent(signature)}`;
 
   return { signedUrl, plainUrl };
-}
-
-/**
- * 标准 AWS S3 / Cloudflare R2 SigV4 预签名请求地址（AWS4-HMAC-SHA256 + UNSIGNED-PAYLOAD）：
- * - 支持直接请求 R2（endpoint = <account_id>.r2.cloudflarestorage.com）
- * - 支持阿里云 ESA 透传 R2：endpoint 填 ESA 域名（如 upload.raynnj.top），
- *   signingHost 填 R2 源站域名（<account_id>.r2.cloudflarestorage.com），
- *   ESA 回源时改写 Host 为 R2 源站域名即可 100% 验签通过。
- */
-export async function buildS3SigV4PresignedUrl(params: {
-  method: 'PUT' | 'POST' | 'DELETE';
-  endpoint: string;
-  bucket: string;
-  objectKey: string;
-  accessKeyId: string;
-  accessKeySecret: string;
-  region?: string;
-  signingHost?: string;
-  subResource?: string;
-  expiresInSec?: number;
-  now?: Date;
-}): Promise<{ signedUrl: string; plainUrl: string }> {
-  const requestHost = stripHost(params.endpoint);
-  const signHost = stripHost(params.signingHost?.trim() || requestHost).toLowerCase();
-  const region = (params.region ?? 'auto').trim() || 'auto';
-  const expiresIn = params.expiresInSec ?? 3600;
-  const { amzDate, dateStamp } = formatAmzDate(params.now ?? new Date());
-  const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
-
-  const canonicalUri = `/${encodeS3Path(params.bucket)}/${encodeS3Path(params.objectKey)}`;
-
-  const queryPairs: Array<[string, string]> = [
-    ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
-    ['X-Amz-Credential', `${params.accessKeyId}/${credentialScope}`],
-    ['X-Amz-Date', amzDate],
-    ['X-Amz-Expires', String(expiresIn)],
-    ['X-Amz-SignedHeaders', 'host'],
-  ];
-
-  if (params.subResource) {
-    for (const part of params.subResource.split('&')) {
-      if (!part) continue;
-      const eqIdx = part.indexOf('=');
-      if (eqIdx === -1) {
-        queryPairs.push([part, '']);
-      } else {
-        queryPairs.push([part.slice(0, eqIdx), part.slice(eqIdx + 1)]);
-      }
-    }
-  }
-
-  const encodedSortedQuery = queryPairs
-    .map(([k, v]) => [encodeRfc3986(k), encodeRfc3986(v)] as const)
-    .sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : a[0] < b[0] ? -1 : 1))
-    .map(([k, v]) => `${k}=${v}`)
-    .join('&');
-
-  const canonicalHeaders = `host:${signHost}\n`;
-  const canonicalRequest = [
-    params.method,
-    canonicalUri,
-    encodedSortedQuery,
-    canonicalHeaders,
-    'host',
-    'UNSIGNED-PAYLOAD',
-  ].join('\n');
-
-  const hashedCanonicalRequest = await sha256Hex(canonicalRequest);
-  const stringToSign = [
-    'AWS4-HMAC-SHA256',
-    amzDate,
-    credentialScope,
-    hashedCanonicalRequest,
-  ].join('\n');
-
-  const enc = new TextEncoder();
-  const kDate = await hmacSha256Raw(enc.encode(`AWS4${params.accessKeySecret}`), dateStamp);
-  const kRegion = await hmacSha256Raw(kDate, region);
-  const kService = await hmacSha256Raw(kRegion, 's3');
-  const kSigning = await hmacSha256Raw(kService, 'aws4_request');
-  const signature = toHex(await hmacSha256Raw(kSigning, stringToSign));
-
-  const plainUrl = `https://${requestHost}${canonicalUri}`;
-  const signedUrl = `${plainUrl}?${encodedSortedQuery}&X-Amz-Signature=${signature}`;
-  return { signedUrl, plainUrl };
-}
-
-async function buildSignedStorageUrl(
-  config: CloudConfig,
-  method: 'PUT' | 'POST' | 'DELETE',
-  objectKey: string,
-  contentType: string,
-  subResource?: string,
-): Promise<{ signedUrl: string; plainUrl: string }> {
-  if (config.ossProvider === 'r2' || config.ossProvider === 's3') {
-    return buildS3SigV4PresignedUrl({
-      method,
-      endpoint: config.ossEndpoint,
-      bucket: config.ossBucket,
-      objectKey,
-      accessKeyId: config.ossAccessKeyId,
-      accessKeySecret: config.ossAccessKeySecret,
-      region: config.ossRegion,
-      signingHost: config.ossSigningHost,
-      subResource,
-    });
-  }
-  return buildOssPresignedUrl({
-    method,
-    endpoint: config.ossEndpoint,
-    bucket: config.ossBucket,
-    objectKey,
-    contentType,
-    accessKeyId: config.ossAccessKeyId,
-    accessKeySecret: config.ossAccessKeySecret,
-    signingHost: config.ossSigningHost,
-    subResource,
-  });
 }
 
 export async function buildOssPresignedPutUrl(params: {
@@ -336,8 +162,8 @@ function removeCheckpoint(fingerprint: string): void {
   }
 }
 
-function getFileFingerprint(config: CloudConfig, file: File): string {
-  return `${config.ossProvider}|${config.ossBucket}|${file.name}|${file.size}|${file.lastModified}`;
+function getFileFingerprint(bucket: string, file: File): string {
+  return `${bucket}|${file.name}|${file.size}|${file.lastModified}`;
 }
 
 function readImageDimensions(file: File): Promise<{ w: number; h: number } | null> {
@@ -480,13 +306,16 @@ async function abortRemoteMultipart(
   uploadId: string,
 ): Promise<void> {
   try {
-    const { signedUrl } = await buildSignedStorageUrl(
-      config,
-      'DELETE',
+    const { signedUrl } = await buildOssPresignedUrl({
+      method: 'DELETE',
+      endpoint: config.ossEndpoint,
+      bucket: config.ossBucket,
       objectKey,
-      '',
-      `uploadId=${uploadId}`,
-    );
+      contentType: '',
+      accessKeyId: config.ossAccessKeyId,
+      accessKeySecret: config.ossAccessKeySecret,
+      subResource: `uploadId=${uploadId}`,
+    });
     await fetch(signedUrl, { method: 'DELETE' });
   } catch {
     // ignore cleanup errors
@@ -499,7 +328,16 @@ async function initiateMultipart(
   mime: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const { signedUrl } = await buildSignedStorageUrl(config, 'POST', objectKey, mime, 'uploads');
+  const { signedUrl } = await buildOssPresignedUrl({
+    method: 'POST',
+    endpoint: config.ossEndpoint,
+    bucket: config.ossBucket,
+    objectKey,
+    contentType: mime,
+    accessKeyId: config.ossAccessKeyId,
+    accessKeySecret: config.ossAccessKeySecret,
+    subResource: 'uploads',
+  });
 
   const resp = await fetch(signedUrl, {
     method: 'POST',
@@ -530,13 +368,16 @@ async function completeMultipart(
       etag,
     })),
   );
-  const { signedUrl } = await buildSignedStorageUrl(
-    config,
-    'POST',
+  const { signedUrl } = await buildOssPresignedUrl({
+    method: 'POST',
+    endpoint: config.ossEndpoint,
+    bucket: config.ossBucket,
     objectKey,
-    'application/xml',
-    `uploadId=${uploadId}`,
-  );
+    contentType: 'application/xml',
+    accessKeyId: config.ossAccessKeyId,
+    accessKeySecret: config.ossAccessKeySecret,
+    subResource: `uploadId=${uploadId}`,
+  });
 
   const resp = await fetch(signedUrl, {
     method: 'POST',
@@ -555,9 +396,9 @@ export interface UploadFileOptions {
 }
 
 /**
- * 浏览器 / Electron 通用对象存储直传（同时支持阿里云 OSS 与 Cloudflare R2 / S3，兼容 ESA 透传）：
+ * 浏览器 / Electron 直传阿里云 OSS：
  * - < 10 MB：单次流式 PUT（带实时字节进度与取消）
- * - >= 10 MB：自动切换分片并发上传（5 MB 切片、3 并发、单片重试、24h 断点续传）
+ * - >= 10 MB：自动切换 OSS 分片上传（5 MB 切片、3 并发、单片失败重试、localStorage 24h 断点续传）
  */
 export async function uploadFileToOss(
   config: CloudConfig,
@@ -593,15 +434,23 @@ export async function uploadFileToOss(
     }
   }
 
-  const makePublicUrl = (key: string, fallbackPlainUrl: string) =>
+  const endpointHost = config.ossEndpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  const makePublicUrl = (key: string) =>
     config.ossPublicBaseUrl
       ? `${config.ossPublicBaseUrl.replace(/\/+$/, '')}/${key}`
-      : fallbackPlainUrl;
+      : `https://${config.ossBucket}.${endpointHost}/${key}`;
 
   // 1) 小文件（< 10 MB）：单次直传 PUT
   if (file.size < MULTIPART_THRESHOLD_BYTES) {
     const objectKey = `gua/${formatUtcDay(new Date())}/${randomHex12()}${suffix}`;
-    const { signedUrl, plainUrl } = await buildSignedStorageUrl(config, 'PUT', objectKey, mime);
+    const { putUrl } = await buildOssPresignedPutUrl({
+      endpoint: config.ossEndpoint,
+      bucket: config.ossBucket,
+      objectKey,
+      contentType: mime,
+      accessKeyId: config.ossAccessKeyId,
+      accessKeySecret: config.ossAccessKeySecret,
+    });
 
     onProgress?.({
       fileName: file.name,
@@ -612,7 +461,7 @@ export async function uploadFileToOss(
     });
 
     const res = await xhrPutBlob({
-      url: signedUrl,
+      url: putUrl,
       body: file,
       contentType: mime,
       signal,
@@ -641,7 +490,7 @@ export async function uploadFileToOss(
 
     return {
       kind,
-      url: makePublicUrl(objectKey, plainUrl),
+      url: makePublicUrl(objectKey),
       fileName: file.name,
       mime,
       size: file.size,
@@ -652,7 +501,7 @@ export async function uploadFileToOss(
   }
 
   // 2) 超大文件（>= 10 MB）：分片并发上传 + 断点续传
-  const fingerprint = getFileFingerprint(config, file);
+  const fingerprint = getFileFingerprint(config.ossBucket, file);
   const existing = loadAllCheckpoints()[fingerprint];
   let resumed = false;
   let checkpoint: UploadCheckpoint;
@@ -726,13 +575,16 @@ export async function uploadFileToOss(
         let lastErr: Error | null = null;
         for (let attempt = 1; attempt <= PART_MAX_RETRIES; attempt++) {
           try {
-            const { signedUrl } = await buildSignedStorageUrl(
-              config,
-              'PUT',
-              cp.objectKey,
-              'application/octet-stream',
-              `partNumber=${partNumber}&uploadId=${cp.uploadId}`,
-            );
+            const { signedUrl } = await buildOssPresignedUrl({
+              method: 'PUT',
+              endpoint: config.ossEndpoint,
+              bucket: config.ossBucket,
+              objectKey: cp.objectKey,
+              contentType: 'application/octet-stream',
+              accessKeyId: config.ossAccessKeyId,
+              accessKeySecret: config.ossAccessKeySecret,
+              subResource: `partNumber=${partNumber}&uploadId=${cp.uploadId}`,
+            });
 
             const res = await xhrPutBlob({
               url: signedUrl,
@@ -755,7 +607,7 @@ export async function uploadFileToOss(
               throw new Error(`分片 #${partNumber} 上传失败 (${res.status})`);
             }
             if (!res.etag) {
-              throw new Error('未能读取分片校验信息，请检查跨域 ExposeHeaders 是否包含 ETag');
+              throw new Error('未能读取分片校验信息，请检查存储桶跨域 ExposeHeaders 是否包含 ETag');
             }
 
             cp.completedParts[partNumber] = res.etag;
@@ -801,6 +653,7 @@ export async function uploadFileToOss(
       return cp.objectKey;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
+        // 主动取消上传：清理远端碎片与本地断点
         removeCheckpoint(fingerprint);
         void abortRemoteMultipart(config, cp.objectKey, cp.uploadId);
       }
@@ -812,6 +665,7 @@ export async function uploadFileToOss(
   try {
     finalObjectKey = await runMultipart(checkpoint, resumed);
   } catch (err) {
+    // 若旧断点已在云端被生命周期回收（NoSuchUpload），自动清断点后重新开传一次
     if (err instanceof Error && err.message === 'NO_SUCH_UPLOAD') {
       removeCheckpoint(fingerprint);
       const freshKey = `gua/${formatUtcDay(new Date())}/${randomHex12()}${suffix}`;
@@ -831,10 +685,9 @@ export async function uploadFileToOss(
     }
   }
 
-  const { plainUrl } = await buildSignedStorageUrl(config, 'PUT', finalObjectKey, mime);
   return {
     kind,
-    url: makePublicUrl(finalObjectKey, plainUrl),
+    url: makePublicUrl(finalObjectKey),
     fileName: file.name,
     mime,
     size: file.size,

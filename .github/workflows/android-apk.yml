@@ -76,10 +76,7 @@ jobs:
           GUA_LIVE_PLAY_DOMAIN: ${{ secrets.GUA_LIVE_PLAY_DOMAIN }}
           GUA_LIVE_APP_NAME: ${{ secrets.GUA_LIVE_APP_NAME }}
           GUA_LIVE_AUTH_KEY: ${{ secrets.GUA_LIVE_AUTH_KEY }}
-          GUA_OSS_PROVIDER: ${{ secrets.GUA_OSS_PROVIDER }}
           GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
-          GUA_OSS_SIGNING_HOST: ${{ secrets.GUA_OSS_SIGNING_HOST }}
-          GUA_OSS_REGION: ${{ secrets.GUA_OSS_REGION }}
           GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
           GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
           GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}

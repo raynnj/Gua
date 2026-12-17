@@ -30,7 +30,6 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Date
@@ -110,10 +109,9 @@ class SharedPrefsCheckpointStore(context: Context) : UploadCheckpointStore {
 }
 
 /**
- * 通用对象存储直传封装（零后端，同时支持阿里云 OSS 与 Cloudflare R2 / S3，兼容阿里云 ESA 透传）：
- * - provider = "aliyun"：阿里云 OSS V1 签名
- * - provider = "r2" / "s3"：AWS S3 SigV4（AWS4-HMAC-SHA256 + UNSIGNED-PAYLOAD），支持 signingHost 配合 ESA 透传改写回源 Host
- * - < 10 MB：单次流式 PUT；>= 10 MB：自动切换 5 MB 分片并发上传 + 24h 断点续传 + 取消清理
+ * 阿里云 OSS 直传封装（零后端）：
+ * - < 10 MB：单次流式 PUT Object（不整块加载进内存）
+ * - >= 10 MB：自动切换 OSS 分片并发上传（默认 5 MB/片、3 并发、单片重试、24h 本地断点续传、支持取消与云端碎片清理）
  */
 class OssUploader(
     private val config: CloudConfig,
@@ -139,15 +137,28 @@ class OssUploader(
         val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         val objectKey = generateObjectKey(ext)
-        val req = buildSignedRequest(
+        val uploadUrl = buildObjectUrl(objectKey)
+        val gmtDate = formatRfc1123Date(Date())
+        val authHeader = buildOssV1Authorization(
+            accessKeyId = config.ossAccessKeyId,
+            accessKeySecret = config.ossAccessKeySecret,
             method = "PUT",
-            objectKey = objectKey,
             contentType = resolvedMime,
-            body = bytes.toRequestBody(resolvedMime.toMediaTypeOrNull())
+            gmtDate = gmtDate,
+            bucket = config.ossBucket,
+            objectKey = objectKey
         )
 
+        val request = Request.Builder()
+            .url(uploadUrl)
+            .put(bytes.toRequestBody(resolvedMime.toMediaTypeOrNull()))
+            .header("Date", gmtDate)
+            .header("Content-Type", resolvedMime)
+            .header("Authorization", authHeader)
+            .build()
+
         runCatching {
-            httpClient.newCall(req).execute().use { resp ->
+            httpClient.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException("上传失败 (${resp.code})")
                 }
@@ -206,10 +217,11 @@ class OssUploader(
                     mime = resolvedMime,
                     ext = ext,
                     fileSize = fileSize,
-                    fingerprint = "${config.ossProvider}|${config.ossBucket}|$fileName|$fileSize|$fingerprintToken",
+                    fingerprint = "${config.ossBucket}|$fileName|$fileSize|$fingerprintToken",
                     onProgress = onProgress
                 )
             } else {
+                // 极少数 ContentProvider 未返回文件大小时回退按流读取
                 val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: throw IOException("无法读取所选文件")
                 return@withContext uploadBytes(bytes, fileName, resolvedMime, width, height, durationMs)
@@ -244,6 +256,17 @@ class OssUploader(
         onProgress: (UploadProgress) -> Unit
     ): String {
         val objectKey = generateObjectKey(ext)
+        val gmtDate = formatRfc1123Date(Date())
+        val auth = buildOssV1Authorization(
+            accessKeyId = config.ossAccessKeyId,
+            accessKeySecret = config.ossAccessKeySecret,
+            method = "PUT",
+            contentType = mime,
+            gmtDate = gmtDate,
+            bucket = config.ossBucket,
+            objectKey = objectKey
+        )
+
         onProgress(UploadProgress(fileName, 0L, fileSize, 0, resumed = false))
 
         val body = object : RequestBody() {
@@ -272,12 +295,13 @@ class OssUploader(
             }
         }
 
-        val req = buildSignedRequest(
-            method = "PUT",
-            objectKey = objectKey,
-            contentType = mime,
-            body = body
-        )
+        val req = Request.Builder()
+            .url(buildObjectUrl(objectKey))
+            .put(body)
+            .header("Date", gmtDate)
+            .header("Content-Type", mime)
+            .header("Authorization", auth)
+            .build()
 
         executeCancellable(req) { resp ->
             if (!resp.isSuccessful) {
@@ -420,6 +444,7 @@ class OssUploader(
                     }
                 }
             } else {
+                // 回退：顺序流式分片读取（适用于不支持随机定位的 SAF 文档提供方）
                 val input = contentResolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
                 input.use { stream ->
                     for (partNumber in 1..totalParts) {
@@ -462,6 +487,7 @@ class OssUploader(
             onProgress(UploadProgress(fileName, fileSize, fileSize, 100, resumed = resumed))
             return objectKey
         } catch (ce: CancellationException) {
+            // 主动取消上传时清理本地断点并中止云端碎片
             checkpointStore.remove(fingerprint)
             runCatching { abortMultipart(objectKey, uploadId) }
             throw ce
@@ -480,7 +506,19 @@ class OssUploader(
             coroutineContext.ensureActive()
             try {
                 val subResource = "partNumber=$partNumber&uploadId=$uploadId"
+                val gmtDate = formatRfc1123Date(Date())
                 val contentType = "application/octet-stream"
+                val auth = buildOssV1Authorization(
+                    accessKeyId = config.ossAccessKeyId,
+                    accessKeySecret = config.ossAccessKeySecret,
+                    method = "PUT",
+                    contentType = contentType,
+                    gmtDate = gmtDate,
+                    bucket = config.ossBucket,
+                    objectKey = objectKey,
+                    subResource = subResource
+                )
+
                 val body = object : RequestBody() {
                     override fun contentType(): MediaType? = contentType.toMediaTypeOrNull()
                     override fun contentLength(): Long = bytes.size.toLong()
@@ -501,13 +539,13 @@ class OssUploader(
                     }
                 }
 
-                val req = buildSignedRequest(
-                    method = "PUT",
-                    objectKey = objectKey,
-                    contentType = contentType,
-                    subResource = subResource,
-                    body = body
-                )
+                val req = Request.Builder()
+                    .url("${buildObjectUrl(objectKey)}?$subResource")
+                    .put(body)
+                    .header("Date", gmtDate)
+                    .header("Content-Type", contentType)
+                    .header("Authorization", auth)
+                    .build()
 
                 return executeCancellable(req) { resp ->
                     val respBody = resp.body?.string().orEmpty()
@@ -534,13 +572,26 @@ class OssUploader(
     }
 
     private suspend fun initiateMultipart(objectKey: String, mime: String): String {
-        val req = buildSignedRequest(
+        val subResource = "uploads"
+        val gmtDate = formatRfc1123Date(Date())
+        val auth = buildOssV1Authorization(
+            accessKeyId = config.ossAccessKeyId,
+            accessKeySecret = config.ossAccessKeySecret,
             method = "POST",
-            objectKey = objectKey,
             contentType = mime,
-            subResource = "uploads",
-            body = ByteArray(0).toRequestBody(mime.toMediaTypeOrNull())
+            gmtDate = gmtDate,
+            bucket = config.ossBucket,
+            objectKey = objectKey,
+            subResource = subResource
         )
+        val req = Request.Builder()
+            .url("${buildObjectUrl(objectKey)}?$subResource")
+            .post(ByteArray(0).toRequestBody(mime.toMediaTypeOrNull()))
+            .header("Date", gmtDate)
+            .header("Content-Type", mime)
+            .header("Authorization", auth)
+            .build()
+
         return executeCancellable(req) { resp ->
             val xml = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
@@ -555,15 +606,28 @@ class OssUploader(
         uploadId: String,
         completedParts: Map<Int, String>
     ) {
+        val subResource = "uploadId=$uploadId"
         val xmlBody = buildCompleteMultipartXml(completedParts)
         val contentType = "application/xml"
-        val req = buildSignedRequest(
+        val gmtDate = formatRfc1123Date(Date())
+        val auth = buildOssV1Authorization(
+            accessKeyId = config.ossAccessKeyId,
+            accessKeySecret = config.ossAccessKeySecret,
             method = "POST",
-            objectKey = objectKey,
             contentType = contentType,
-            subResource = "uploadId=$uploadId",
-            body = xmlBody.toRequestBody(contentType.toMediaTypeOrNull())
+            gmtDate = gmtDate,
+            bucket = config.ossBucket,
+            objectKey = objectKey,
+            subResource = subResource
         )
+        val req = Request.Builder()
+            .url("${buildObjectUrl(objectKey)}?$subResource")
+            .post(xmlBody.toRequestBody(contentType.toMediaTypeOrNull()))
+            .header("Date", gmtDate)
+            .header("Content-Type", contentType)
+            .header("Authorization", auth)
+            .build()
+
         executeCancellable(req) { resp ->
             if (!resp.isSuccessful) {
                 throw IOException("合并文件失败 (${resp.code})")
@@ -572,73 +636,25 @@ class OssUploader(
     }
 
     private fun abortMultipart(objectKey: String, uploadId: String) {
-        val req = buildSignedRequest(
-            method = "DELETE",
-            objectKey = objectKey,
-            contentType = "",
-            subResource = "uploadId=$uploadId",
-            body = null
-        )
-        httpClient.newCall(req).execute().close()
-    }
-
-    private fun buildSignedRequest(
-        method: String,
-        objectKey: String,
-        contentType: String,
-        subResource: String? = null,
-        body: RequestBody? = null
-    ): Request {
-        if (config.isS3Compatible) {
-            val signedUrl = buildS3SigV4PresignedUrl(
-                method = method,
-                endpoint = config.ossEndpoint,
-                bucket = config.ossBucket,
-                objectKey = objectKey,
-                accessKeyId = config.ossAccessKeyId,
-                accessKeySecret = config.ossAccessKeySecret,
-                region = config.ossRegion,
-                signingHost = config.ossSigningHost,
-                subResource = subResource
-            )
-            val builder = Request.Builder().url(signedUrl)
-            if (contentType.isNotBlank()) {
-                builder.header("Content-Type", contentType)
-            }
-            return when (method) {
-                "PUT" -> builder.put(body ?: ByteArray(0).toRequestBody(null)).build()
-                "POST" -> builder.post(body ?: ByteArray(0).toRequestBody(null)).build()
-                "DELETE" -> builder.delete().build()
-                else -> builder.method(method, body).build()
-            }
-        }
-
-        // 阿里云 OSS V1 Header 签名
+        val subResource = "uploadId=$uploadId"
         val gmtDate = formatRfc1123Date(Date())
         val auth = buildOssV1Authorization(
             accessKeyId = config.ossAccessKeyId,
             accessKeySecret = config.ossAccessKeySecret,
-            method = method,
-            contentType = contentType,
+            method = "DELETE",
+            contentType = "",
             gmtDate = gmtDate,
             bucket = config.ossBucket,
             objectKey = objectKey,
             subResource = subResource
         )
-        val suffix = if (subResource.isNullOrBlank()) "" else "?$subResource"
-        val builder = Request.Builder()
-            .url("${buildAliyunObjectUrl(objectKey)}$suffix")
+        val req = Request.Builder()
+            .url("${buildObjectUrl(objectKey)}?$subResource")
+            .delete()
             .header("Date", gmtDate)
             .header("Authorization", auth)
-        if (contentType.isNotBlank()) {
-            builder.header("Content-Type", contentType)
-        }
-        return when (method) {
-            "PUT" -> builder.put(body ?: ByteArray(0).toRequestBody(null)).build()
-            "POST" -> builder.post(body ?: ByteArray(0).toRequestBody(null)).build()
-            "DELETE" -> builder.delete().build()
-            else -> builder.method(method, body).build()
-        }
+            .build()
+        httpClient.newCall(req).execute().close()
     }
 
     private suspend fun <T> executeCancellable(
@@ -673,26 +689,20 @@ class OssUploader(
         }
     }
 
-    private fun buildAliyunObjectUrl(objectKey: String): String {
-        val endpointHost = stripHost(config.ossEndpoint)
-        val requestHost = if (config.ossSigningHost.isNotBlank()) {
-            endpointHost
-        } else {
-            "${config.ossBucket}.$endpointHost"
-        }
-        return "https://$requestHost/$objectKey"
+    private fun buildObjectUrl(objectKey: String): String {
+        val endpointHost = config.ossEndpoint
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .trimEnd('/')
+        return "https://${config.ossBucket}.$endpointHost/$objectKey"
     }
 
-    private fun buildPublicUrl(objectKey: String): String {
+    private fun buildPublicUrl(objectKey: String): String =
         if (config.ossPublicBaseUrl.isNotBlank()) {
-            return "${config.ossPublicBaseUrl.trimEnd('/')}/$objectKey"
-        }
-        return if (config.isS3Compatible) {
-            "https://${stripHost(config.ossEndpoint)}/${config.ossBucket}/$objectKey"
+            "${config.ossPublicBaseUrl.trimEnd('/')}/$objectKey"
         } else {
-            buildAliyunObjectUrl(objectKey)
+            buildObjectUrl(objectKey)
         }
-    }
 
     private class NoSuchUploadException : IOException("NoSuchUpload")
 
@@ -752,124 +762,6 @@ class OssUploader(
                 .encodeToString(mac.doFinal(stringToSign.toByteArray(StandardCharsets.UTF_8)))
             return "OSS $accessKeyId:$signature"
         }
-
-        /**
-         * 标准 AWS S3 / Cloudflare R2 SigV4 预签名 URL（支持 ESA 透传改写回源 Host）
-         */
-        internal fun buildS3SigV4PresignedUrl(
-            method: String,
-            endpoint: String,
-            bucket: String,
-            objectKey: String,
-            accessKeyId: String,
-            accessKeySecret: String,
-            region: String = "auto",
-            signingHost: String = "",
-            subResource: String? = null,
-            expiresInSec: Long = 3600L,
-            now: Date = Date()
-        ): String {
-            val requestHost = stripHost(endpoint)
-            val signHost = stripHost(signingHost.ifBlank { requestHost }).lowercase(Locale.US)
-            val resolvedRegion = region.ifBlank { "auto" }
-
-            val dateStamp = SimpleDateFormat("yyyyMMdd", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }.format(now)
-            val amzDate = SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }.format(now)
-            val credentialScope = "$dateStamp/$resolvedRegion/s3/aws4_request"
-
-            val canonicalUri = "/${encodeS3Path(bucket)}/${encodeS3Path(objectKey)}"
-
-            val queryPairs = mutableListOf(
-                "X-Amz-Algorithm" to "AWS4-HMAC-SHA256",
-                "X-Amz-Credential" to "$accessKeyId/$credentialScope",
-                "X-Amz-Date" to amzDate,
-                "X-Amz-Expires" to expiresInSec.toString(),
-                "X-Amz-SignedHeaders" to "host"
-            )
-            if (!subResource.isNullOrBlank()) {
-                for (part in subResource.split('&')) {
-                    if (part.isEmpty()) continue
-                    val eqIdx = part.indexOf('=')
-                    if (eqIdx == -1) {
-                        queryPairs += part to ""
-                    } else {
-                        queryPairs += part.substring(0, eqIdx) to part.substring(eqIdx + 1)
-                    }
-                }
-            }
-
-            val canonicalQuery = queryPairs
-                .map { (k, v) -> encodeRfc3986(k) to encodeRfc3986(v) }
-                .sortedWith(compareBy<Pair<String, String>> { it.first }.thenBy { it.second })
-                .joinToString("&") { (k, v) -> "$k=$v" }
-
-            val canonicalHeaders = "host:$signHost\n"
-            val canonicalRequest = listOf(
-                method,
-                canonicalUri,
-                canonicalQuery,
-                canonicalHeaders,
-                "host",
-                "UNSIGNED-PAYLOAD"
-            ).joinToString("\n")
-
-            val hashedRequest = sha256Hex(canonicalRequest)
-            val stringToSign = listOf(
-                "AWS4-HMAC-SHA256",
-                amzDate,
-                credentialScope,
-                hashedRequest
-            ).joinToString("\n")
-
-            val kDate = hmacSha256("AWS4$accessKeySecret".toByteArray(StandardCharsets.UTF_8), dateStamp)
-            val kRegion = hmacSha256(kDate, resolvedRegion)
-            val kService = hmacSha256(kRegion, "s3")
-            val kSigning = hmacSha256(kService, "aws4_request")
-            val signature = toHex(hmacSha256(kSigning, stringToSign))
-
-            return "https://$requestHost$canonicalUri?$canonicalQuery&X-Amz-Signature=$signature"
-        }
-
-        private fun stripHost(endpoint: String): String =
-            endpoint.removePrefix("https://").removePrefix("http://").trimEnd('/')
-
-        private fun encodeRfc3986(value: String): String {
-            val bytes = value.toByteArray(StandardCharsets.UTF_8)
-            val out = StringBuilder(bytes.size)
-            for (b in bytes) {
-                val c = b.toInt() and 0xFF
-                val isUnreserved = (c in 'A'.code..'Z'.code) ||
-                    (c in 'a'.code..'z'.code) ||
-                    (c in '0'.code..'9'.code) ||
-                    c == '-'.code || c == '_'.code || c == '.'.code || c == '~'.code
-                if (isUnreserved) {
-                    out.append(c.toChar())
-                } else {
-                    out.append('%')
-                    out.append(String.format(Locale.US, "%02X", c))
-                }
-            }
-            return out.toString()
-        }
-
-        private fun encodeS3Path(path: String): String =
-            path.split('/').joinToString("/") { encodeRfc3986(it) }
-
-        private fun sha256Hex(input: String): String =
-            toHex(MessageDigest.getInstance("SHA-256").digest(input.toByteArray(StandardCharsets.UTF_8)))
-
-        private fun hmacSha256(key: ByteArray, data: String): ByteArray {
-            val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(key, "HmacSHA256"))
-            return mac.doFinal(data.toByteArray(StandardCharsets.UTF_8))
-        }
-
-        private fun toHex(bytes: ByteArray): String =
-            bytes.joinToString("") { String.format(Locale.US, "%02x", it) }
 
         private fun formatRfc1123Date(date: Date): String =
             SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).apply {
