@@ -89,7 +89,8 @@ class MainActivity : ComponentActivity() {
                         onSendText = viewModel::sendTextMessage,
                         onPickFile = viewModel::sendFileFromUri,
                         onCancelUpload = viewModel::cancelUpload,
-                        onToggleBroadcast = viewModel::toggleMyLiveBroadcast
+                        onToggleBroadcast = viewModel::toggleMyLiveBroadcast,
+                        resolveMediaUrl = viewModel::resolveMediaUrl
                     )
                 }
             }

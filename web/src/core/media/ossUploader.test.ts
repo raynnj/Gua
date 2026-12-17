@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import type { CloudConfig } from '../../config/cloudConfig';
 import {
   DEFAULT_CHUNK_SIZE_BYTES,
   buildCompleteMultipartXml,
@@ -7,6 +8,7 @@ import {
   computeChunkSize,
   extractUploadIdFromXml,
   resolveFileKind,
+  resolveSignedOssGetUrl,
 } from './ossUploader';
 
 describe('ossUploader multipart helpers & OSS V1 signatures', () => {
@@ -93,5 +95,44 @@ describe('ossUploader multipart helpers & OSS V1 signatures', () => {
     expect(resolveFileKind('image/webp', 'a.webp')).toBe('image');
     expect(resolveFileKind('video/mp4', 'clip.mp4')).toBe('video');
     expect(resolveFileKind('application/zip', 'modpack.zip')).toBe('file');
+  });
+
+  it('signs private OSS bucket GET URLs with 30-min quantized expiry and ignores external URLs', async () => {
+    const cfg: CloudConfig = {
+      artcAppId: '',
+      artcAppKey: '',
+      livePushDomain: '',
+      livePlayDomain: '',
+      liveAppName: 'gua',
+      liveAuthKey: '',
+      ossEndpoint: 'https://oss-cn-shanghai.aliyuncs.com',
+      ossBucket: 'misc-raynnj',
+      ossAccessKeyId: 'AK_TEST',
+      ossAccessKeySecret: 'SK_SECRET_123',
+      ossPublicBaseUrl: 'https://files.raynnj.top',
+    };
+    const nowSec = 1765980000;
+    const expectedExpires = (Math.floor(nowSec / 1800) + 2) * 1800;
+    const expectedSig = createHmac('sha1', 'SK_SECRET_123')
+      .update(`GET\n\n\n${expectedExpires}\n/misc-raynnj/gua/20261217/pic.png`, 'utf8')
+      .digest('base64');
+
+    const rawDefault = 'https://misc-raynnj.oss-cn-shanghai.aliyuncs.com/gua/20261217/pic.png';
+    const signedDefault = await resolveSignedOssGetUrl(cfg, rawDefault, { nowSec });
+    expect(signedDefault).toBe(
+      `${rawDefault}?OSSAccessKeyId=AK_TEST&Expires=${expectedExpires}&Signature=${encodeURIComponent(expectedSig)}`,
+    );
+
+    const rawCustom = 'https://files.raynnj.top/gua/20261217/pic.png';
+    const signedCustom = await resolveSignedOssGetUrl(cfg, rawCustom, { nowSec });
+    expect(signedCustom).toBe(
+      `${rawCustom}?OSSAccessKeyId=AK_TEST&Expires=${expectedExpires}&Signature=${encodeURIComponent(expectedSig)}`,
+    );
+
+    // Already signed or external URLs stay untouched
+    expect(await resolveSignedOssGetUrl(cfg, signedDefault, { nowSec })).toBe(signedDefault);
+    expect(await resolveSignedOssGetUrl(cfg, 'https://example.com/other.png', { nowSec })).toBe(
+      'https://example.com/other.png',
+    );
   });
 });

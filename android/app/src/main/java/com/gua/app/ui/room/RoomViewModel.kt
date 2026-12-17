@@ -423,6 +423,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
+    fun resolveMediaUrl(rawUrl: String): String = ossUploader.resolveSignedGetUrl(rawUrl)
+
     fun cancelUpload() {
         uploadJob?.cancel()
     }

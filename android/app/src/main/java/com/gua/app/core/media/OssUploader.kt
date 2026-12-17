@@ -704,11 +704,57 @@ class OssUploader(
             buildObjectUrl(objectKey)
         }
 
+    /**
+     * 为私有 Bucket 中的 OSS 文件自动生成带时效签名的 GET 链接（30~60 分钟有效，窗口内稳定以命中 Coil 缓存）。
+     * 外部非本 Bucket 链接或已带签名的链接原样返回。
+     */
+    fun resolveSignedGetUrl(
+        rawUrl: String,
+        nowSec: Long = System.currentTimeMillis() / 1000L
+    ): String {
+        if (rawUrl.isBlank() || !config.isOssConfigured || rawUrl.contains("Signature=")) {
+            return rawUrl
+        }
+        val target = extractOssObjectTarget(rawUrl) ?: return rawUrl
+        val expiresSec = ((nowSec / SIGNED_GET_WINDOW_SEC) + 2L) * SIGNED_GET_WINDOW_SEC
+        return buildOssPresignedGetUrl(
+            baseUrl = target.first,
+            bucket = config.ossBucket,
+            objectKey = target.second,
+            accessKeyId = config.ossAccessKeyId,
+            accessKeySecret = config.ossAccessKeySecret,
+            expiresSec = expiresSec
+        )
+    }
+
+    private fun extractOssObjectTarget(rawUrl: String): Pair<String, String>? {
+        val publicBase = config.ossPublicBaseUrl.trimEnd('/')
+        if (publicBase.isNotBlank() && rawUrl.startsWith("$publicBase/")) {
+            val key = rawUrl.removePrefix("$publicBase/").substringBefore('?').substringBefore('#')
+            if (key.isNotBlank()) return publicBase to key
+        }
+        val endpointHost = config.ossEndpoint
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .trimEnd('/')
+        val bucketHost = "${config.ossBucket}.$endpointHost".lowercase(Locale.US)
+        val parsed = runCatching { java.net.URI(rawUrl) }.getOrNull() ?: return null
+        if (parsed.host?.lowercase(Locale.US) == bucketHost) {
+            val key = parsed.rawPath?.trimStart('/').orEmpty()
+            if (key.isNotBlank()) {
+                val scheme = parsed.scheme ?: "https"
+                return "$scheme://${parsed.host}" to key
+            }
+        }
+        return null
+    }
+
     private class NoSuchUploadException : IOException("NoSuchUpload")
 
     companion object {
         const val MULTIPART_THRESHOLD_BYTES: Long = 10L * 1024L * 1024L
         const val DEFAULT_CHUNK_SIZE_BYTES: Long = 5L * 1024L * 1024L
+        private const val SIGNED_GET_WINDOW_SEC: Long = 1800L
         private const val MAX_OSS_PARTS: Long = 10_000L
         private const val UPLOAD_CONCURRENCY: Int = 3
         private const val PART_MAX_RETRIES: Int = 3
@@ -761,6 +807,25 @@ class OssUploader(
             val signature = Base64.getEncoder()
                 .encodeToString(mac.doFinal(stringToSign.toByteArray(StandardCharsets.UTF_8)))
             return "OSS $accessKeyId:$signature"
+        }
+
+        internal fun buildOssPresignedGetUrl(
+            baseUrl: String,
+            bucket: String,
+            objectKey: String,
+            accessKeyId: String,
+            accessKeySecret: String,
+            expiresSec: Long
+        ): String {
+            val stringToSign = "GET\n\n\n$expiresSec\n/$bucket/$objectKey"
+            val mac = Mac.getInstance("HmacSHA1")
+            mac.init(SecretKeySpec(accessKeySecret.toByteArray(StandardCharsets.UTF_8), "HmacSHA1"))
+            val signature = Base64.getEncoder()
+                .encodeToString(mac.doFinal(stringToSign.toByteArray(StandardCharsets.UTF_8)))
+            val cleanBase = baseUrl.trimEnd('/')
+            val encAk = java.net.URLEncoder.encode(accessKeyId, "UTF-8").replace("+", "%20")
+            val encSig = java.net.URLEncoder.encode(signature, "UTF-8").replace("+", "%20")
+            return "$cleanBase/$objectKey?OSSAccessKeyId=$encAk&Expires=$expiresSec&Signature=$encSig"
         }
 
         private fun formatRfc1123Date(date: Date): String =

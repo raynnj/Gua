@@ -69,4 +69,49 @@ class OssUploaderTest {
             completeXml
         )
     }
+
+    @Test
+    fun `resolveSignedGetUrl signs private bucket URLs with 30-min quantized expiry and ignores external URLs`() {
+        val cfg = com.gua.app.config.CloudConfig(
+            artcAppId = "",
+            artcAppKey = "",
+            livePushDomain = "",
+            livePlayDomain = "",
+            liveAppName = "gua",
+            liveAuthKey = "",
+            ossEndpoint = "https://oss-cn-shanghai.aliyuncs.com",
+            ossBucket = "misc-raynnj",
+            ossAccessKeyId = "AK_TEST",
+            ossAccessKeySecret = "SK_SECRET_123",
+            ossPublicBaseUrl = "https://files.raynnj.top"
+        )
+        val uploader = OssUploader(cfg)
+        val nowSec = 1765980000L
+        val expectedExpires = ((nowSec / 1800L) + 2L) * 1800L
+
+        val rawDefault = "https://misc-raynnj.oss-cn-shanghai.aliyuncs.com/gua/20261217/pic.png"
+        val signedDefault = uploader.resolveSignedGetUrl(rawDefault, nowSec)
+        val mac = Mac.getInstance("HmacSHA1")
+        mac.init(SecretKeySpec("SK_SECRET_123".toByteArray(StandardCharsets.UTF_8), "HmacSHA1"))
+        val expectedSig = Base64.getEncoder()
+            .encodeToString(
+                mac.doFinal("GET\n\n\n$expectedExpires\n/misc-raynnj/gua/20261217/pic.png".toByteArray(StandardCharsets.UTF_8))
+            )
+        val encSig = java.net.URLEncoder.encode(expectedSig, "UTF-8").replace("+", "%20")
+
+        assertEquals(
+            "$rawDefault?OSSAccessKeyId=AK_TEST&Expires=$expectedExpires&Signature=$encSig",
+            signedDefault
+        )
+        // Custom public base domain preserves host while signing canonical bucket/objectKey
+        val rawCustom = "https://files.raynnj.top/gua/20261217/pic.png"
+        val signedCustom = uploader.resolveSignedGetUrl(rawCustom, nowSec)
+        assertEquals(
+            "$rawCustom?OSSAccessKeyId=AK_TEST&Expires=$expectedExpires&Signature=$encSig",
+            signedCustom
+        )
+        // Already signed or external URLs stay untouched
+        assertEquals(signedDefault, uploader.resolveSignedGetUrl(signedDefault, nowSec))
+        assertEquals("https://example.com/other.png", uploader.resolveSignedGetUrl("https://example.com/other.png", nowSec))
+    }
 }

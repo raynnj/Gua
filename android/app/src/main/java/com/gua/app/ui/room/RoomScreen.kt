@@ -1,5 +1,7 @@
 package com.gua.app.ui.room
 
+import android.content.Intent
+import android.net.Uri
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -68,6 +70,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -115,7 +118,8 @@ fun RoomScreen(
     onSendText: (String) -> Boolean,
     onPickFile: (android.net.Uri) -> Unit,
     onCancelUpload: () -> Unit,
-    onToggleBroadcast: () -> Unit
+    onToggleBroadcast: () -> Unit,
+    resolveMediaUrl: (String) -> String = { it }
 ) {
     if (state.isLandscapeFullscreen && state.watchingStream != null) {
         LandscapeLiveOverlay(
@@ -274,7 +278,8 @@ fun RoomScreen(
                 items(state.messages, key = { it.id }) { item ->
                     LeftAlignedMessageRow(
                         item = item,
-                        isSelf = item.uid == state.profile.uid
+                        isSelf = item.uid == state.profile.uid,
+                        resolveMediaUrl = resolveMediaUrl
                     )
                 }
             }
@@ -659,7 +664,8 @@ private fun PlusActionTile(
 @Composable
 private fun LeftAlignedMessageRow(
     item: ChatItem,
-    isSelf: Boolean
+    isSelf: Boolean,
+    resolveMediaUrl: (String) -> String
 ) {
     val timeText = remember(item.ts) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.ts))
@@ -716,7 +722,10 @@ private fun LeftAlignedMessageRow(
                         }.getOrNull()
                     }
                     if (file != null) {
-                        FileAttachmentCard(file = file)
+                        FileAttachmentCard(
+                            file = file,
+                            resolveMediaUrl = resolveMediaUrl
+                        )
                     }
                 }
                 else -> {
@@ -732,7 +741,23 @@ private fun LeftAlignedMessageRow(
 }
 
 @Composable
-private fun FileAttachmentCard(file: FileBody) {
+private fun FileAttachmentCard(
+    file: FileBody,
+    resolveMediaUrl: (String) -> String
+) {
+    val context = LocalContext.current
+    val signedUrl = remember(file.url) { resolveMediaUrl(file.url) }
+    val openExternally = {
+        val freshUrl = resolveMediaUrl(file.url)
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(freshUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+        Unit
+    }
+
     if (file.kind == FileKinds.IMAGE || file.kind == FileKinds.GIF) {
         val aspect = if ((file.w ?: 0) > 0 && (file.h ?: 0) > 0) {
             (file.w!!.toFloat() / file.h!!.toFloat()).coerceIn(0.6f, 2.2f)
@@ -740,7 +765,7 @@ private fun FileAttachmentCard(file: FileBody) {
             16f / 9f
         }
         AsyncImage(
-            model = file.url,
+            model = signedUrl,
             contentDescription = file.fileName,
             contentScale = ContentScale.Crop,
             modifier = Modifier
@@ -751,6 +776,7 @@ private fun FileAttachmentCard(file: FileBody) {
                 .clip(RoundedCornerShape(14.dp))
                 .background(GuaColors.Surface)
                 .border(1.dp, GuaColors.Border, RoundedCornerShape(14.dp))
+                .clickable(onClick = openExternally)
         )
     } else {
         Row(
@@ -760,6 +786,7 @@ private fun FileAttachmentCard(file: FileBody) {
                 .clip(RoundedCornerShape(14.dp))
                 .background(GuaColors.Surface)
                 .border(1.dp, GuaColors.Border, RoundedCornerShape(14.dp))
+                .clickable(onClick = openExternally)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)

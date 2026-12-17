@@ -1,7 +1,6 @@
 <script lang="ts">
   import {
     ArrowLeft,
-    Download,
     FileText,
     HeadphoneOff,
     Headphones,
@@ -18,11 +17,12 @@
   import Button from '$lib/components/ui/button.svelte';
   import Input from '$lib/components/ui/input.svelte';
   import { MAX_TEXT_UTF8_BYTES, utf8ByteLength } from '../../core/protocol/messageValidator';
-  import { FileKinds, isFileChat, isTextChat } from '../../core/protocol/protocolModels';
+  import { isFileChat, isTextChat } from '../../core/protocol/protocolModels';
   import { CUSTOM_EMOJIS, getAvatarSrc } from '../assets/sharedAssets';
   import EmojiRichText from '../components/EmojiRichText.svelte';
   import FloatingVoiceRail from '../components/FloatingVoiceRail.svelte';
   import LiveStage from '../components/LiveStage.svelte';
+  import MediaAttachment from '../components/MediaAttachment.svelte';
   import ObsStreamModal from '../components/ObsStreamModal.svelte';
   import type { GuaRoomStore } from './roomStore.svelte';
 
@@ -236,47 +236,11 @@
                       {#if isTextChat(item)}
                         <EmojiRichText text={item.body.text} />
                       {:else if isFileChat(item)}
-                        {#if item.body.kind === FileKinds.IMAGE || item.body.kind === FileKinds.GIF}
-                          <button
-                            type="button"
-                            onclick={() => (lightboxUrl = item.body.url)}
-                            class="mt-1 block rounded-xl overflow-hidden border border-white/10 bg-card hover:opacity-95 transition max-w-xs cursor-pointer"
-                          >
-                            <img
-                              src={item.body.url}
-                              alt={item.body.fileName}
-                              loading="lazy"
-                              class="max-h-64 max-w-full object-cover"
-                            />
-                          </button>
-                        {:else if item.body.kind === FileKinds.VIDEO}
-                          <!-- svelte-ignore a11y_media_has_caption -->
-                          <video
-                            src={item.body.url}
-                            controls
-                            preload="metadata"
-                            class="mt-1 max-w-xs max-h-64 rounded-xl border border-white/10 bg-black"
-                          ></video>
-                        {:else}
-                          <a
-                            href={item.body.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            download={item.body.fileName}
-                            class="mt-1 inline-flex items-center gap-2.5 px-3 py-2 rounded-xl bg-card hover:bg-secondary border border-white/10 transition max-w-xs"
-                          >
-                            <FileText class="w-5 h-5 text-amber-400 shrink-0" />
-                            <div class="min-w-0 flex-1">
-                              <div class="text-xs font-medium text-slate-200 truncate">
-                                {item.body.fileName}
-                              </div>
-                              <div class="text-[11px] text-slate-400">
-                                {formatFileSize(item.body.size)}
-                              </div>
-                            </div>
-                            <Download class="w-4 h-4 text-slate-400 shrink-0" />
-                          </a>
-                        {/if}
+                        <MediaAttachment
+                          body={item.body}
+                          config={store.config}
+                          onOpenLightbox={(url) => (lightboxUrl = url)}
+                        />
                       {/if}
                     </div>
                   </div>

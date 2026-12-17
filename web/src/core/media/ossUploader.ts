@@ -82,7 +82,7 @@ async function hmacSha1Base64(secret: string, message: string): Promise<string> 
  * 注意：subResource 若含多个参数必须按字典序排列（如 partNumber=1&uploadId=xxx）
  */
 export async function buildOssPresignedUrl(params: {
-  method: 'PUT' | 'POST' | 'DELETE';
+  method: 'GET' | 'PUT' | 'POST' | 'DELETE';
   endpoint: string;
   bucket: string;
   objectKey: string;
@@ -91,6 +91,7 @@ export async function buildOssPresignedUrl(params: {
   accessKeySecret: string;
   subResource?: string;
   expiresSec?: number;
+  baseUrlOverride?: string;
 }): Promise<{ signedUrl: string; plainUrl: string }> {
   const expires = params.expiresSec ?? Math.floor(Date.now() / 1000) + 3600;
   const endpointHost = params.endpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '');
@@ -99,7 +100,10 @@ export async function buildOssPresignedUrl(params: {
   const stringToSign = `${params.method}\n\n${params.contentType}\n${expires}\n${canonicalResource}`;
   const signature = await hmacSha1Base64(params.accessKeySecret, stringToSign);
 
-  const plainUrl = `https://${params.bucket}.${endpointHost}/${params.objectKey}`;
+  const base = params.baseUrlOverride
+    ? params.baseUrlOverride.replace(/\/+$/, '')
+    : `https://${params.bucket}.${endpointHost}`;
+  const plainUrl = `${base}/${params.objectKey}`;
   const querySep = params.subResource ? `&` : `?`;
   const signedUrl =
     `${plainUrl}${sub}${querySep}OSSAccessKeyId=${encodeURIComponent(params.accessKeyId)}` +
@@ -122,6 +126,80 @@ export async function buildOssPresignedPutUrl(params: {
     method: 'PUT',
   });
   return { putUrl: signedUrl, plainUrl };
+}
+
+const SIGNED_GET_WINDOW_SEC = 1800; // 30 分钟对齐窗口，确保同一窗口内 URL 稳定以命中浏览器缓存
+const signedGetCache = new Map<string, string>();
+
+export function extractOssObjectTarget(
+  config: CloudConfig,
+  rawUrl: string,
+): { objectKey: string; baseUrl: string } | null {
+  if (!rawUrl || !isOssConfigured(config)) return null;
+  if (rawUrl.includes('Signature=')) return null;
+
+  const trimmedPublic = config.ossPublicBaseUrl.replace(/\/+$/, '');
+  if (trimmedPublic && rawUrl.startsWith(`${trimmedPublic}/`)) {
+    const rest = rawUrl.slice(trimmedPublic.length + 1).split(/[?#]/)[0];
+    if (rest) {
+      return { objectKey: rest, baseUrl: trimmedPublic };
+    }
+  }
+
+  try {
+    const parsed = new URL(rawUrl);
+    const endpointHost = config.ossEndpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    const bucketHost = `${config.ossBucket}.${endpointHost}`.toLowerCase();
+    if (parsed.host.toLowerCase() === bucketHost) {
+      const objectKey = parsed.pathname.replace(/^\/+/, '');
+      if (objectKey) {
+        return { objectKey, baseUrl: `${parsed.protocol}//${parsed.host}` };
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * 为私有 Bucket 中的 OSS 文件自动生成带时效签名的 GET 链接（30~60 分钟有效）。
+ * 外部非本 Bucket 链接或已带签名的链接会原样返回。
+ */
+export async function resolveSignedOssGetUrl(
+  config: CloudConfig,
+  rawUrl: string,
+  options?: { nowSec?: number; expiresSec?: number },
+): Promise<string> {
+  const target = extractOssObjectTarget(config, rawUrl);
+  if (!target) return rawUrl;
+
+  const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
+  const expiresSec =
+    options?.expiresSec ?? (Math.floor(nowSec / SIGNED_GET_WINDOW_SEC) + 2) * SIGNED_GET_WINDOW_SEC;
+  const cacheKey = `${target.baseUrl}/${target.objectKey}@${expiresSec}`;
+
+  const cached = signedGetCache.get(cacheKey);
+  if (cached) return cached;
+
+  const { signedUrl } = await buildOssPresignedUrl({
+    method: 'GET',
+    endpoint: config.ossEndpoint,
+    bucket: config.ossBucket,
+    objectKey: target.objectKey,
+    contentType: '',
+    accessKeyId: config.ossAccessKeyId,
+    accessKeySecret: config.ossAccessKeySecret,
+    expiresSec,
+    baseUrlOverride: target.baseUrl,
+  });
+
+  if (signedGetCache.size > 500) {
+    signedGetCache.clear();
+  }
+  signedGetCache.set(cacheKey, signedUrl);
+  return signedUrl;
 }
 
 function loadAllCheckpoints(): Record<string, UploadCheckpoint> {
