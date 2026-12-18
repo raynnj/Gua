@@ -19,4 +19,7 @@ contextBridge.exposeInMainWorld('guaDesktop', {
   openMicPrivacySettings() {
     return ipcRenderer.invoke('gua:open-mic-settings');
   },
+  copyText(text) {
+    return ipcRenderer.invoke('gua:copy-text', String(text ?? ''));
+  },
 });

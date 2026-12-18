@@ -19,6 +19,7 @@ export interface GuaDesktopBridge {
   getMicPermissionStatus(): Promise<MicPermissionStatus>;
   requestMicPermission(): Promise<boolean>;
   openMicPrivacySettings(): Promise<boolean>;
+  copyText(text: string): Promise<boolean>;
 }
 
 declare global {

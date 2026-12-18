@@ -19,26 +19,73 @@
 
   let whipUrl = $state<string | null>(null);
   let copied = $state(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
   $effect(() => {
     if (open) {
       whipUrl = getFreshWhipUrl();
       copied = false;
+    } else if (copiedTimer) {
+      clearTimeout(copiedTimer);
+      copiedTimer = null;
     }
   });
 
+  async function writeToClipboard(text: string): Promise<boolean> {
+    // 桌面端优先使用 Electron 原生剪贴板，避免自定义协议或弹窗焦点导致 Web Clipboard API 静默失败
+    if (typeof window !== 'undefined' && window.guaDesktop?.copyText) {
+      try {
+        const ok = await window.guaDesktop.copyText(text);
+        if (ok) return true;
+      } catch {
+        // fall through to browser clipboard APIs
+      }
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // fall through to execCommand fallback
+      }
+    }
+
+    if (typeof document !== 'undefined') {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      textarea.style.pointerEvents = 'none';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        return document.execCommand('copy');
+      } catch {
+        return false;
+      } finally {
+        textarea.remove();
+      }
+    }
+
+    return false;
+  }
+
   async function handleCopy() {
-    const fresh = getFreshWhipUrl();
-    if (!fresh) return;
-    whipUrl = fresh;
-    try {
-      await navigator.clipboard.writeText(fresh);
+    const target = whipUrl || getFreshWhipUrl();
+    if (!target) return;
+    if (!whipUrl) {
+      whipUrl = target;
+    }
+    const ok = await writeToClipboard(target);
+    if (ok) {
       copied = true;
-      setTimeout(() => {
+      if (copiedTimer) clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => {
         copied = false;
+        copiedTimer = null;
       }, 1800);
-    } catch {
-      // ignore clipboard errors
     }
   }
 </script>

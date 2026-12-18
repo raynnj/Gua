@@ -4,6 +4,7 @@ const { pathToFileURL } = require('node:url');
 const {
   app,
   BrowserWindow,
+  clipboard,
   Menu,
   ipcMain,
   net,
@@ -93,6 +94,7 @@ function setupPermissions() {
     'speaker-selection',
     'mediaKeySystem',
     'clipboard-read',
+    'clipboard-write',
     'clipboard-sanitized-write',
     'fullscreen',
   ]);
@@ -188,6 +190,15 @@ function setupMicPermissionIpc() {
       return true;
     }
     return false;
+  });
+
+  ipcMain.handle('gua:copy-text', (_event, text) => {
+    try {
+      clipboard.writeText(String(text ?? ''));
+      return true;
+    } catch {
+      return false;
+    }
   });
 }
 
