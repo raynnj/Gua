@@ -7,6 +7,7 @@ on:
       - 'desktop/**'
       - 'shared/**'
       - '.github/workflows/desktop-app.yml'
+      - '.github/scripts/upload-to-oss.mjs'
   pull_request:
     branches: [ main ]
     paths:
@@ -208,3 +209,25 @@ jobs:
           fi
 
           gh release upload "$TAG" "${FILES[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Upload Desktop Installers to Aliyun OSS (downloads/)
+        if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
+        shell: bash
+        working-directory: desktop
+        env:
+          GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
+          GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
+          GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
+          GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
+        run: |
+          shopt -s nullglob
+          if [ "${{ matrix.platform }}" = "win" ]; then
+            FILES=(dist/*.exe)
+          else
+            FILES=(dist/*.dmg)
+          fi
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No installer files found in desktop/dist/" >&2
+            exit 1
+          fi
+          node ../.github/scripts/upload-to-oss.mjs downloads "${FILES[@]}"

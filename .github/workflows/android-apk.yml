@@ -7,6 +7,7 @@ on:
       - 'android/**'
       - 'shared/**'
       - '.github/workflows/android-apk.yml'
+      - '.github/scripts/upload-to-oss.mjs'
   pull_request:
     branches: [ main ]
     paths:
@@ -157,3 +158,16 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "Gua ${TAG}" \
             --notes-file "$NOTES_FILE"
+
+      - name: Upload Android APKs to Aliyun OSS (downloads/)
+        if: >-
+          steps.safety.outputs.allow_publish == 'true' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease))
+        env:
+          OUT_DIR: ${{ steps.build_apk.outputs.out_dir }}
+          GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
+          GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
+          GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
+          GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
+        run: |
+          node .github/scripts/upload-to-oss.mjs downloads "$OUT_DIR"/*.apk "$OUT_DIR/SHA256SUMS.txt"
