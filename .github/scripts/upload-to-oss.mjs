@@ -22,6 +22,8 @@ function getContentType(fileName) {
   switch (ext) {
     case '.apk':
       return 'application/vnd.android.package-archive';
+    case '.zip':
+      return 'application/zip';
     case '.exe':
       return 'application/vnd.microsoft.portable-executable';
     case '.dmg':

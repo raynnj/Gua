@@ -36,7 +36,8 @@ nsis:
 mac:
   category: public.app-category.social-networking
   icon: build/icon.png
-  hardenedRuntime: true
+  identity: '-'
+  hardenedRuntime: false
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist

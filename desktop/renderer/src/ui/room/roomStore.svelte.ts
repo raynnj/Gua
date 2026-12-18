@@ -35,10 +35,20 @@ import {
 } from '../../core/storage/localStoragePrefs';
 import { AliRtsWebLivePlayer } from '../../live/liveStreamPlayer';
 import {
+  playSpeakerTestTone,
+  setAudioOutputDevice,
+} from '../../rtc/audioOutputRouter';
+import {
   AliRtcWebVoiceEngine,
   NoOpRtcVoiceEngine,
   RtcVoiceEngine,
 } from '../../rtc/rtcVoiceEngine';
+import type { MicPermissionStatus } from '../../vite-env.d';
+
+export interface AudioDeviceOption {
+  deviceId: string;
+  label: string;
+}
 
 export interface VoiceMemberUi {
   uid: string;
@@ -95,6 +105,11 @@ export class GuaRoomStore {
   uploadingFile = $state(false);
   uploadProgress = $state<UploadProgress | null>(null);
   toast = $state<string | null>(null);
+  microphones = $state<AudioDeviceOption[]>([]);
+  speakers = $state<AudioDeviceOption[]>([]);
+  micReady = $state(true);
+  micErrorMessage = $state<string | null>(null);
+  micPermissionStatus = $state<MicPermissionStatus>('granted');
 
   private rtc: RtcVoiceEngine | null = null;
   private sender: DataChannelSender | null = null;
@@ -106,6 +121,16 @@ export class GuaRoomStore {
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private playSeq = 0;
   private roomSessionSeq = 0;
+  private readonly onMediaDevicesChanged = () => {
+    void this.refreshAudioDevices();
+  };
+
+  constructor() {
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', this.onMediaDevicesChanged);
+    }
+    void this.refreshAudioDevices();
+  }
 
   members = $derived.by<VoiceMemberUi[]>(() => {
     const me: VoiceMemberUi = {
@@ -323,17 +348,23 @@ export class GuaRoomStore {
       return;
     }
 
+    this.micReady = true;
+    this.micErrorMessage = null;
+    void setAudioOutputDevice(this.profile.outputDeviceId);
+
     await engine.joinRoom({
       base64Token: token,
       refreshToken: buildFreshToken,
       displayName: cleanName,
       initialMicEnabled: this.profile.joinMicEnabled,
       initialVoiceVolume: this.profile.voiceVolume,
+      initialMicDeviceId: this.profile.inputDeviceId,
       listener: {
         onJoinResult: (success, msg) => {
           if (this.roomSessionSeq !== sessionSeq) return;
           if (success) {
             sync.start();
+            void this.refreshAudioDevices();
           } else {
             this.showToast(msg || '进入房间失败');
           }
@@ -345,6 +376,14 @@ export class GuaRoomStore {
           }
           if (state === 'reconnected') {
             sync.start();
+          }
+        },
+        onMicStateChanged: (ready, msg) => {
+          if (this.roomSessionSeq !== sessionSeq) return;
+          this.micReady = ready;
+          this.micErrorMessage = ready ? null : (msg || null);
+          if (ready) {
+            void this.refreshAudioDevices();
           }
         },
         onRemoteUserOffline: (uid) => {
@@ -398,15 +437,132 @@ export class GuaRoomStore {
     this.isBroadcastingLive = false;
     this.messages = [];
     this.danmakuEntries = [];
+    this.micReady = true;
+    this.micErrorMessage = null;
   }
 
   dispose(): void {
     this.roomSessionSeq++;
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.removeEventListener) {
+      navigator.mediaDevices.removeEventListener('devicechange', this.onMediaDevicesChanged);
+    }
     this.uploadAbortController?.abort();
     this.sync?.stop();
     this.sender?.stop();
     this.livePlayer?.release();
     void this.rtc?.release();
+  }
+
+  async refreshAudioDevices(): Promise<void> {
+    if (typeof window !== 'undefined' && window.guaDesktop?.getMicPermissionStatus) {
+      try {
+        this.micPermissionStatus = await window.guaDesktop.getMicPermissionStatus();
+      } catch {
+        // ignore IPC error
+      }
+    }
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+      return;
+    }
+
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics: AudioDeviceOption[] = [];
+      const spks: AudioDeviceOption[] = [];
+      const seenMic = new Set<string>();
+      const seenSpk = new Set<string>();
+
+      for (const d of devices) {
+        if (!d.deviceId || d.deviceId === 'default' || d.deviceId === 'communications') {
+          continue;
+        }
+        if (d.kind === 'audioinput' && !seenMic.has(d.deviceId)) {
+          seenMic.add(d.deviceId);
+          mics.push({
+            deviceId: d.deviceId,
+            label: d.label.trim() || `麦克风 ${mics.length + 1}`,
+          });
+        } else if (d.kind === 'audiooutput' && !seenSpk.has(d.deviceId)) {
+          seenSpk.add(d.deviceId);
+          spks.push({
+            deviceId: d.deviceId,
+            label: d.label.trim() || `扬声器 ${spks.length + 1}`,
+          });
+        }
+      }
+
+      this.microphones = mics;
+      this.speakers = spks;
+
+      if (this.profile.inputDeviceId && !seenMic.has(this.profile.inputDeviceId)) {
+        this.updateProfile({ inputDeviceId: '' });
+      }
+      if (this.profile.outputDeviceId && !seenSpk.has(this.profile.outputDeviceId)) {
+        this.updateProfile({ outputDeviceId: '' });
+        void setAudioOutputDevice('');
+      }
+    } catch {
+      // ignore enumerateDevices errors
+    }
+  }
+
+  async selectMicrophone(deviceId: string): Promise<void> {
+    const cleanId = deviceId || '';
+    this.updateProfile({ inputDeviceId: cleanId });
+    if (!this.rtc) {
+      this.showToast('已更新麦克风设备');
+      return;
+    }
+    const ok = await this.rtc.switchMicrophone(cleanId);
+    if (ok) {
+      this.micReady = true;
+      this.micErrorMessage = null;
+      await this.refreshAudioDevices();
+      this.showToast('已切换麦克风');
+    } else {
+      this.showToast('切换麦克风失败，请检查设备或权限');
+    }
+  }
+
+  async selectSpeaker(deviceId: string): Promise<void> {
+    const cleanId = deviceId || '';
+    this.updateProfile({ outputDeviceId: cleanId });
+    await setAudioOutputDevice(cleanId);
+    this.showToast('已切换输出设备');
+  }
+
+  async retryMicrophone(): Promise<void> {
+    if (!this.rtc) return;
+    const ok = await this.rtc.retryMicCapture();
+    await this.refreshAudioDevices();
+    if (ok) {
+      this.micReady = true;
+      this.micErrorMessage = null;
+      this.showToast('麦克风已恢复');
+    } else {
+      this.showToast('仍无法访问麦克风，请检查系统权限');
+    }
+  }
+
+  async openMicPrivacySettings(): Promise<void> {
+    try {
+      await window.guaDesktop?.openMicPrivacySettings();
+    } catch {
+      // ignore
+    }
+  }
+
+  async testSpeaker(): Promise<void> {
+    try {
+      await playSpeakerTestTone(this.profile.outputDeviceId);
+    } catch {
+      this.showToast('测试声音播放失败');
+    }
+  }
+
+  async getLocalAudioTrack(): Promise<MediaStreamTrack | null> {
+    return (await this.rtc?.getLocalAudioTrack()) ?? null;
   }
 
   toggleMic(): void {

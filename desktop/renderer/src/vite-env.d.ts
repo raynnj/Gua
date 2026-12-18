@@ -5,10 +5,20 @@ declare module 'aliyun-rts-sdk/dist/aliyun-rts-sdk-without-adapter.js' {
   export { AliRTS };
 }
 
+export type MicPermissionStatus =
+  | 'not-determined'
+  | 'granted'
+  | 'denied'
+  | 'restricted'
+  | 'unknown';
+
 export interface GuaDesktopBridge {
   platform: string;
   onPrepareClose(callback: () => void): () => void;
   confirmClose(): void;
+  getMicPermissionStatus(): Promise<MicPermissionStatus>;
+  requestMicPermission(): Promise<boolean>;
+  openMicPrivacySettings(): Promise<boolean>;
 }
 
 declare global {

@@ -159,7 +159,7 @@ jobs:
             --title "Gua ${TAG}" \
             --notes-file "$NOTES_FILE"
 
-      - name: Upload Android APKs to Aliyun OSS (downloads/)
+      - name: Upload Android APKs to Aliyun OSS (downloads/ as .zip)
         if: >-
           steps.safety.outputs.allow_publish == 'true' &&
           (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease))
@@ -170,4 +170,11 @@ jobs:
           GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
           GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
         run: |
-          node .github/scripts/upload-to-oss.mjs downloads "$OUT_DIR"/*.apk "$OUT_DIR/SHA256SUMS.txt"
+          OSS_STAGE="$RUNNER_TEMP/gua-oss-dist"
+          mkdir -p "$OSS_STAGE"
+          for apk in "$OUT_DIR"/*.apk; do
+            base=$(basename "$apk" .apk)
+            cp "$apk" "$OSS_STAGE/${base}.zip"
+          done
+          cp "$OUT_DIR/SHA256SUMS.txt" "$OSS_STAGE/SHA256SUMS.txt"
+          node .github/scripts/upload-to-oss.mjs downloads "$OSS_STAGE"/*.zip "$OSS_STAGE/SHA256SUMS.txt"

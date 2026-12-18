@@ -19,6 +19,7 @@
   import { MAX_TEXT_UTF8_BYTES, utf8ByteLength } from '../../core/protocol/messageValidator';
   import { isFileChat, isTextChat } from '../../core/protocol/protocolModels';
   import { CUSTOM_EMOJIS, getAvatarSrc } from '../assets/sharedAssets';
+  import AudioDevicePopover from '../components/AudioDevicePopover.svelte';
   import EmojiRichText from '../components/EmojiRichText.svelte';
   import FloatingVoiceRail from '../components/FloatingVoiceRail.svelte';
   import LiveStage from '../components/LiveStage.svelte';
@@ -152,7 +153,7 @@
       </div>
     </div>
 
-    <div class="flex items-center gap-2 shrink-0">
+    <div class="flex items-center gap-1.5 shrink-0">
       <Button
         variant="ghost"
         size="icon"
@@ -183,6 +184,7 @@
           <Headphones class="w-4 h-4" />
         {/if}
       </Button>
+      <AudioDevicePopover {store} />
     </div>
   </header>
 

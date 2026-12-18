@@ -10,4 +10,13 @@ contextBridge.exposeInMainWorld('guaDesktop', {
   confirmClose() {
     ipcRenderer.send('gua:ready-to-close');
   },
+  getMicPermissionStatus() {
+    return ipcRenderer.invoke('gua:get-mic-permission');
+  },
+  requestMicPermission() {
+    return ipcRenderer.invoke('gua:request-mic-permission');
+  },
+  openMicPrivacySettings() {
+    return ipcRenderer.invoke('gua:open-mic-settings');
+  },
 });

@@ -91,23 +91,27 @@ function setupPermissions() {
     'audioCapture',
     'microphone',
     'speaker-selection',
+    'mediaKeySystem',
     'clipboard-read',
     'clipboard-sanitized-write',
     'fullscreen',
   ]);
 
   // 注意：Node.js 对自定义协议（如 gua://）的 new URL(...).origin 会返回字符串 "null"，
-  // 必须使用 protocol + '//' + host 提取真实源，否则麦克风权限会被一律误拒！
+  // 且 Chromium 部分权限检查会传入字面量 "null" 或空字符串；必须安全提取 protocol + '//' + host，
+  // 无效时返回空串以便正确回退到 webContents.getURL()，否则麦克风/扬声器权限会被一律误拒！
   const normalizeOrigin = (value) => {
     if (!value || typeof value !== 'string') return '';
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'null') return '';
     try {
-      const parsed = new URL(value);
+      const parsed = new URL(trimmed);
       if (parsed.protocol && parsed.host) {
         return `${parsed.protocol}//${parsed.host}`.toLowerCase();
       }
       return '';
     } catch {
-      return value.replace(/\/+$/, '').toLowerCase();
+      return '';
     }
   };
 
@@ -128,9 +132,13 @@ function setupPermissions() {
     if ((permission === 'media' || permission === 'audioCapture' || permission === 'microphone') && process.platform === 'darwin') {
       try {
         const status = systemPreferences.getMediaAccessStatus('microphone');
-        if (status !== 'granted') {
+        if (status === 'not-determined') {
           const granted = await systemPreferences.askForMediaAccess('microphone');
           callback(granted);
+          return;
+        }
+        if (status === 'denied' || status === 'restricted') {
+          callback(false);
           return;
         }
       } catch {
@@ -139,6 +147,47 @@ function setupPermissions() {
     }
 
     callback(true);
+  });
+}
+
+function setupMicPermissionIpc() {
+  ipcMain.handle('gua:get-mic-permission', () => {
+    if (process.platform === 'darwin') {
+      try {
+        return systemPreferences.getMediaAccessStatus('microphone');
+      } catch {
+        return 'unknown';
+      }
+    }
+    return 'granted';
+  });
+
+  ipcMain.handle('gua:request-mic-permission', async () => {
+    if (process.platform === 'darwin') {
+      try {
+        const status = systemPreferences.getMediaAccessStatus('microphone');
+        if (status === 'granted') return true;
+        if (status === 'not-determined') {
+          return await systemPreferences.askForMediaAccess('microphone');
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  ipcMain.handle('gua:open-mic-settings', async () => {
+    if (process.platform === 'darwin') {
+      await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone');
+      return true;
+    }
+    if (process.platform === 'win32') {
+      await shell.openExternal('ms-settings:privacy-microphone');
+      return true;
+    }
+    return false;
   });
 }
 
@@ -297,6 +346,7 @@ if (gotSingleLock) {
   app.whenReady().then(() => {
     registerAppProtocol();
     setupPermissions();
+    setupMicPermissionIpc();
     setupAppMenu();
     createMainWindow();
 

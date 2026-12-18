@@ -161,11 +161,9 @@ jobs:
       - name: Package Electron Desktop App (${{ matrix.platform }})
         shell: bash
         working-directory: desktop
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           if [ "${{ matrix.platform }}" = "win" ]; then
-            npx electron-builder --win --config electron-builder.yml --publish never
+            CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --win --config electron-builder.yml --publish never
           else
             npx electron-builder --mac --arm64 --config electron-builder.yml --publish never
           fi

@@ -1,5 +1,9 @@
 import { AliRTS } from 'aliyun-rts-sdk';
 import type { RtsClient } from 'aliyun-rts-sdk/dist/rtsclient';
+import {
+  registerManagedMediaElement,
+  unregisterManagedMediaElement,
+} from '../rtc/audioOutputRouter';
 
 export interface LiveStreamPlayer {
   play(url: string, videoElement: HTMLVideoElement): Promise<void>;
@@ -38,6 +42,7 @@ export class AliRtsWebLivePlayer implements LiveStreamPlayer {
     this.stop();
     const seq = ++this.playSeq;
     this.videoEl = videoElement;
+    registerManagedMediaElement(videoElement);
     videoElement.muted = this.muted;
     videoElement.volume = this.muted ? 0 : this.volume;
 
@@ -70,6 +75,7 @@ export class AliRtsWebLivePlayer implements LiveStreamPlayer {
       this.client = null;
     }
     if (this.videoEl) {
+      unregisterManagedMediaElement(this.videoEl);
       this.videoEl.srcObject = null;
       this.videoEl = null;
     }
