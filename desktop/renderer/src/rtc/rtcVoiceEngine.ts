@@ -1,5 +1,6 @@
 import AliRtcEngine, {
   AliRtcDataChannelMsg,
+  AliRtcDataMsgType,
   AliRtcSdkChannelProfile,
   AliRtcSdkClientRole,
 } from 'aliyun-rtc-sdk';
@@ -77,10 +78,10 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
     this.savedVoiceVolume = Math.max(0, Math.min(100, Math.round(params.initialVoiceVolume)));
     this.deafened = false;
 
-    const support = await AliRtcEngine.isSupported();
-    if (this.joinSeq !== seq) return;
-    if (!support.support) {
-      params.listener.onJoinResult(false, '当前浏览器不支持实时语音，请使用最新版 Chrome / Edge / Safari');
+    // Gua ARTC 仅使用纯音频 (Opus) + DataChannel，不依赖 H.264 视频编解码；
+    // 不能用 AliRtcEngine.isSupported().support 直接拦截（Electron 开源构建不含专有 H.264 会返回 support: false）
+    if (typeof window === 'undefined' || typeof window.RTCPeerConnection !== 'function') {
+      params.listener.onJoinResult(false, '当前环境不支持实时语音通话');
       return;
     }
 
@@ -91,11 +92,13 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
     rtc.setAudioOnlyMode(true);
 
     // 必须在 joinChannel 前开启双向自定义消息通道（DataChannel）
+    // 同时开启 enablePubSubDataWithoutMedia，确保无麦克风或静音状态下消息通道仍可正常建立
     rtc.setParameter(
       JSON.stringify({
         data: {
           enablePubDataChannel: true,
           enableSubDataChannel: true,
+          enablePubSubDataWithoutMedia: true,
         },
       }),
     );
@@ -119,7 +122,8 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
     } catch (err) {
       if (this.joinSeq !== seq) return;
       this.joined = false;
-      const msg = err instanceof Error ? err.message : '进房失败';
+      console.error('[GuaVoice] joinChannel failed:', err);
+      const msg = err instanceof Error ? err.message : '连接房间失败，请检查网络或麦克风权限';
       params.listener.onJoinResult(false, msg);
     }
   }
@@ -160,7 +164,7 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
     try {
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
-      const msg = new AliRtcDataChannelMsg(copy.buffer);
+      const msg = new AliRtcDataChannelMsg(copy.buffer, AliRtcDataMsgType.AliEngineDataMsgCustom);
       this.engine.sendDataChannelMessage(msg);
       return true;
     } catch {

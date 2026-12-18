@@ -91,21 +91,24 @@ function setupPermissions() {
     'fullscreen',
   ]);
 
+  const normalizeOrigin = (value) => {
+    if (!value || typeof value !== 'string') return '';
+    try {
+      return new URL(value).origin;
+    } catch {
+      return value.replace(/\/+$/, '');
+    }
+  };
+
   const defaultSession = session.defaultSession;
-  defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
-    if (!allowedOrigins.has(requestingOrigin)) return false;
+  defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    const origin = normalizeOrigin(requestingOrigin) || normalizeOrigin(webContents?.getURL?.());
+    if (!allowedOrigins.has(origin)) return false;
     return allowedPermissions.has(permission);
   });
 
-  defaultSession.setPermissionRequestHandler(async (_webContents, permission, callback, details) => {
-    let origin = '';
-    if (details.requestingUrl) {
-      try {
-        origin = new URL(details.requestingUrl).origin;
-      } catch {
-        origin = '';
-      }
-    }
+  defaultSession.setPermissionRequestHandler(async (webContents, permission, callback, details) => {
+    const origin = normalizeOrigin(details.requestingUrl) || normalizeOrigin(webContents?.getURL?.());
     if (!allowedOrigins.has(origin) || !allowedPermissions.has(permission)) {
       callback(false);
       return;
