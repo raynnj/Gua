@@ -23,16 +23,14 @@ android/captures/
 android/.cxx/
 android/app/release/
 
-# Web
-web/node_modules/
-web/dist/
-web/.vite/
-*.tsbuildinfo
-
-# Desktop (Electron)
+# Desktop (Electron + Renderer)
 desktop/node_modules/
 desktop/dist/
 desktop/out/
+desktop/renderer/node_modules/
+desktop/renderer/dist/
+desktop/renderer/.vite/
+*.tsbuildinfo
 
 # iOS (future)
 ios/Pods/

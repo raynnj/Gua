@@ -59,6 +59,7 @@ export class RoomSyncEngine {
   private syncResponded = false;
   private triedTargets = new Set<string>();
   private retryCount = 0;
+  private stopped = false;
 
   constructor(
     private readonly myUid: string,
@@ -69,6 +70,8 @@ export class RoomSyncEngine {
   ) {}
 
   start(): void {
+    this.stop();
+    this.stopped = false;
     this.sendPresenceHeartbeat();
     this.presenceTimer = setInterval(() => {
       this.sendPresenceHeartbeat();
@@ -84,6 +87,7 @@ export class RoomSyncEngine {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.presenceTimer) clearInterval(this.presenceTimer);
     if (this.pruneTimer) clearInterval(this.pruneTimer);
     if (this.syncStartTimer) clearTimeout(this.syncStartTimer);
@@ -101,7 +105,13 @@ export class RoomSyncEngine {
 
   getPeersSnapshot(): PeerPresence[] {
     return Array.from(this.peers.values()).sort((a, b) =>
-      a.joinedAt !== b.joinedAt ? a.joinedAt - b.joinedAt : a.uid.localeCompare(b.uid),
+      a.joinedAt !== b.joinedAt
+        ? a.joinedAt - b.joinedAt
+        : a.uid < b.uid
+          ? -1
+          : a.uid > b.uid
+            ? 1
+            : 0,
     );
   }
 
@@ -137,6 +147,7 @@ export class RoomSyncEngine {
   }
 
   async onRawPacket(bytes: Uint8Array): Promise<void> {
+    if (this.stopped) return;
     const packet = this.codec.decode(bytes);
     if (!packet || packet.v !== PROTOCOL_VERSION || packet.uid === this.myUid) {
       return;
@@ -166,6 +177,7 @@ export class RoomSyncEngine {
   }
 
   async triggerHistorySync(): Promise<boolean> {
+    if (this.stopped) return false;
     const target = this.selectNextSyncTarget(this.triedTargets);
     if (!target) {
       return false;
@@ -174,6 +186,7 @@ export class RoomSyncEngine {
     const now = this.nowProvider();
     const minWindowTs = now - (SYNC_WINDOW_MS + SYNC_CLOCK_SKEW_MS);
     const latestLocal = await this.callbacks.getLatestLocalTs();
+    if (this.stopped) return false;
     const sinceTs = latestLocal !== null ? Math.max(latestLocal, minWindowTs) : minWindowTs;
 
     const reqId = `s_${Math.random().toString(36).slice(2, 8)}`;
@@ -198,7 +211,7 @@ export class RoomSyncEngine {
 
     if (this.syncRetryTimer) clearTimeout(this.syncRetryTimer);
     this.syncRetryTimer = setTimeout(() => {
-      if (!this.syncResponded && this.retryCount < SYNC_MAX_RETRIES) {
+      if (!this.stopped && !this.syncResponded && this.retryCount < SYNC_MAX_RETRIES) {
         this.retryCount++;
         void this.triggerHistorySync();
       }
@@ -212,10 +225,11 @@ export class RoomSyncEngine {
     if (typeof d.name !== 'string' || typeof d.avatar !== 'number' || typeof d.joinedAt !== 'number') {
       return;
     }
+    const safeAvatar = Number.isFinite(d.avatar) ? Math.min(7, Math.max(0, Math.trunc(d.avatar))) : 0;
     this.peers.set(packet.uid, {
       uid: packet.uid,
       name: d.name,
-      avatar: d.avatar,
+      avatar: safeAvatar,
       joinedAt: d.joinedAt,
       liveStream: d.liveStream ? String(d.liveStream) : null,
       lastSeenAt: this.nowProvider(),
@@ -231,7 +245,7 @@ export class RoomSyncEngine {
       uid: packet.uid,
       ts: packet.ts,
       name: d.name ?? '好友',
-      avatar: typeof d.avatar === 'number' ? d.avatar : 0,
+      avatar: typeof d.avatar === 'number' && Number.isFinite(d.avatar) ? Math.min(7, Math.max(0, Math.trunc(d.avatar))) : 0,
       type: d.type,
       body: d.body,
     };
@@ -243,11 +257,13 @@ export class RoomSyncEngine {
     if (req.targetUid !== this.myUid) {
       return;
     }
+    const now = this.nowProvider();
+    const floorTs = now - (SYNC_WINDOW_MS + SYNC_CLOCK_SKEW_MS);
+    const reqSinceTs = typeof req.sinceTs === 'number' && Number.isFinite(req.sinceTs) ? req.sinceTs : floorTs;
+    const effectiveSince = Math.max(reqSinceTs, floorTs);
     const limit = Math.min(Math.max(1, req.limit || SYNC_MAX_ITEMS), SYNC_MAX_ITEMS);
-    const items = await this.callbacks.queryLocalHistory(req.sinceTs, limit);
-    if (items.length === 0) {
-      return;
-    }
+    const items = await this.callbacks.queryLocalHistory(effectiveSince, limit);
+    if (this.stopped) return;
 
     const batches = this.packSyncBatches(req.reqId, packet.uid, items);
     for (const batchPacket of batches) {
@@ -273,6 +289,25 @@ export class RoomSyncEngine {
   }
 
   packSyncBatches(reqId: string, toUid: string, items: ChatItem[]): Array<DcPacket<SyncResData>> {
+    const now = this.nowProvider();
+    if (items.length === 0) {
+      return [
+        {
+          v: PROTOCOL_VERSION,
+          k: PacketKinds.SYNC_RES,
+          uid: this.myUid,
+          ts: now,
+          d: {
+            reqId,
+            toUid,
+            idx: 1,
+            tot: 1,
+            items: [],
+          },
+        },
+      ];
+    }
+
     const rawBatches: ChatItem[][] = [];
     let current: ChatItem[] = [];
 
@@ -282,8 +317,8 @@ export class RoomSyncEngine {
         v: PROTOCOL_VERSION,
         k: PacketKinds.SYNC_RES,
         uid: this.myUid,
-        ts: this.nowProvider(),
-        d: { reqId, toUid, idx: 99, tot: 99, items: candidate },
+        ts: now,
+        d: { reqId, toUid, idx: 100, tot: 100, items: candidate },
       };
       if (this.codec.encode(probe).length <= MAX_SYNC_BATCH_UTF8_BYTES) {
         current = candidate;
@@ -296,8 +331,8 @@ export class RoomSyncEngine {
           v: PROTOCOL_VERSION,
           k: PacketKinds.SYNC_RES,
           uid: this.myUid,
-          ts: this.nowProvider(),
-          d: { reqId, toUid, idx: 99, tot: 99, items: [item] },
+          ts: now,
+          d: { reqId, toUid, idx: 100, tot: 100, items: [item] },
         };
         if (this.codec.encode(singleProbe).length <= MAX_SYNC_BATCH_UTF8_BYTES) {
           current = [item];
@@ -309,7 +344,6 @@ export class RoomSyncEngine {
     }
 
     const total = rawBatches.length;
-    const now = this.nowProvider();
     return rawBatches.map((batch, index) => ({
       v: PROTOCOL_VERSION,
       k: PacketKinds.SYNC_RES,

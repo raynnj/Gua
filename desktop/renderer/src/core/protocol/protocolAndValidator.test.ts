@@ -4,6 +4,7 @@ import {
   MAX_TEXT_UTF8_BYTES,
   extractSingleEmojiCode,
   tokenizeEmojiText,
+  trimToUtf8Bytes,
   utf8ByteLength,
   validateTextMessage,
 } from './messageValidator';
@@ -81,5 +82,13 @@ describe('messageValidator (UTF-8 bytes & inline emoji)', () => {
       { type: 'emoji', code: 'fire', raw: '::fire::' },
       { type: 'text', value: '!' },
     ]);
+  });
+
+  it('truncates UTF-8 strings safely without splitting multi-byte CJK or emoji surrogate pairs', () => {
+    expect(trimToUtf8Bytes('瓜瓜瓜', 6)).toBe('瓜瓜');
+    expect(trimToUtf8Bytes('瓜瓜瓜', 7)).toBe('瓜瓜');
+    expect(trimToUtf8Bytes('🔥A🔥', 5)).toBe('🔥A');
+    expect(trimToUtf8Bytes('🔥A🔥', 8)).toBe('🔥A');
+    expect(utf8ByteLength(trimToUtf8Bytes('🔥瓜'.repeat(50), 25))).toBeLessThanOrEqual(25);
   });
 });

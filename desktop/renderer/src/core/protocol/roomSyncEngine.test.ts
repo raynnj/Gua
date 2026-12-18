@@ -186,4 +186,89 @@ describe('RoomSyncEngine (presence, single-responder election & batching)', () =
     expect(totalCount).toBe(history.length);
     engine.stop();
   });
+
+  it('sends empty sync_res ack, enforces 10min+30s floor, sorts uids by code-unit, and respects stop() mid-await', async () => {
+    const now = 1_765_800_600_000;
+    const codec = new JsonPacketCodec();
+    const sent: DcPacket[] = [];
+    const sender = new DataChannelSender(
+      codec,
+      (bytes) => {
+        const pkt = codec.decode(bytes);
+        if (pkt) sent.push(pkt);
+        return true;
+      },
+      () => now,
+    );
+
+    let queriedSince = -1;
+    const latestDeferred: { resolve: ((v: number | null) => void) | null } = { resolve: null };
+    const engine = new RoomSyncEngine(
+      'u_host',
+      sender,
+      codec,
+      {
+        getSelfPresence: () => ({ name: '老王', avatar: 0, joinedAt: now - 60_000, liveStream: null }),
+        queryLocalHistory: async (sinceTs) => {
+          queriedSince = sinceTs;
+          return [];
+        },
+        getLatestLocalTs: () =>
+          new Promise<number | null>((resolve) => {
+            latestDeferred.resolve = resolve;
+          }),
+        onIncomingChat: () => {},
+        onSyncedMessages: () => {},
+        onPeersChanged: () => {},
+      },
+      () => now,
+    );
+
+    // 1) 空历史应答 + sinceTs 下限保护
+    await engine.onRawPacket(
+      codec.encode({
+        v: PROTOCOL_VERSION,
+        k: PacketKinds.SYNC_REQ,
+        uid: 'u_joiner',
+        ts: now,
+        d: { reqId: 'r_empty', targetUid: 'u_host', sinceTs: 0, limit: 100 },
+      }),
+    );
+    sender.drainOnce();
+    expect(queriedSince).toBe(now - 630_000);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].k).toBe(PacketKinds.SYNC_RES);
+    expect((sent[0].d as SyncResData).items).toEqual([]);
+
+    // 2) 同 joinedAt 时按 UTF-16 字典序（'u_B' < 'u_a'）与 Android 对齐
+    await engine.onRawPacket(
+      codec.encode({
+        v: PROTOCOL_VERSION,
+        k: PacketKinds.PRESENCE,
+        uid: 'u_a',
+        ts: now,
+        d: { name: 'a', avatar: 0, joinedAt: 1000, liveStream: null },
+      }),
+    );
+    await engine.onRawPacket(
+      codec.encode({
+        v: PROTOCOL_VERSION,
+        k: PacketKinds.PRESENCE,
+        uid: 'u_B',
+        ts: now,
+        d: { name: 'B', avatar: 1, joinedAt: 1000, liveStream: null },
+      }),
+    );
+    expect(engine.selectNextSyncTarget()?.uid).toBe('u_B');
+
+    // 3) 异步 triggerHistorySync 等待期间 stop()，不应发出 sync_req
+    sent.length = 0;
+    const syncPromise = engine.triggerHistorySync();
+    engine.stop();
+    latestDeferred.resolve?.(null);
+    const triggered = await syncPromise;
+    sender.drainOnce();
+    expect(triggered).toBe(false);
+    expect(sent).toHaveLength(0);
+  });
 });

@@ -135,7 +135,7 @@ class OssUploader(
         }
 
         val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
-        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val ext = sanitizeFileExtension(fileName)
         val objectKey = generateObjectKey(ext)
         val uploadUrl = buildObjectUrl(objectKey)
         val gmtDate = formatRfc1123Date(Date())
@@ -196,10 +196,10 @@ class OssUploader(
         }
 
         val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
-        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val ext = sanitizeFileExtension(fileName)
 
         try {
-            val finalKey = if (fileSize in 1 until MULTIPART_THRESHOLD_BYTES) {
+            val (finalKey, finalSize) = if (fileSize in 1 until MULTIPART_THRESHOLD_BYTES) {
                 uploadSingleStream(
                     contentResolver = contentResolver,
                     uri = uri,
@@ -208,7 +208,7 @@ class OssUploader(
                     ext = ext,
                     fileSize = fileSize,
                     onProgress = onProgress
-                )
+                ) to fileSize
             } else if (fileSize >= MULTIPART_THRESHOLD_BYTES) {
                 uploadMultipartUri(
                     contentResolver = contentResolver,
@@ -219,12 +219,17 @@ class OssUploader(
                     fileSize = fileSize,
                     fingerprint = "${config.ossBucket}|$fileName|$fileSize|$fingerprintToken",
                     onProgress = onProgress
-                )
+                ) to fileSize
             } else {
-                // 极少数 ContentProvider 未返回文件大小时回退按流读取
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: throw IOException("无法读取所选文件")
-                return@withContext uploadBytes(bytes, fileName, resolvedMime, width, height, durationMs)
+                // 极少数 ContentProvider 未返回文件大小时按固定 5MB 缓冲区流式分片上传，避免整文件读入内存 OOM
+                uploadUnknownSizeStream(
+                    contentResolver = contentResolver,
+                    uri = uri,
+                    fileName = fileName,
+                    mime = resolvedMime,
+                    ext = ext,
+                    onProgress = onProgress
+                )
             }
 
             Result.success(
@@ -233,7 +238,7 @@ class OssUploader(
                     url = buildPublicUrl(finalKey),
                     fileName = fileName,
                     mime = resolvedMime,
-                    size = fileSize,
+                    size = finalSize,
                     w = width,
                     h = height,
                     dur = durationMs
@@ -243,6 +248,81 @@ class OssUploader(
             throw ce
         } catch (t: Throwable) {
             Result.failure(t)
+        }
+    }
+
+    private suspend fun uploadUnknownSizeStream(
+        contentResolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+        mime: String,
+        ext: String,
+        onProgress: (UploadProgress) -> Unit
+    ): Pair<String, Long> {
+        val input = contentResolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
+        val chunkLimit = DEFAULT_CHUNK_SIZE_BYTES.toInt()
+        input.use { stream ->
+            val objectKey = generateObjectKey(ext)
+            val firstChunk = readUpTo(stream, chunkLimit)
+            if (firstChunk.size < chunkLimit) {
+                val gmtDate = formatRfc1123Date(Date())
+                val authHeader = buildOssV1Authorization(
+                    accessKeyId = config.ossAccessKeyId,
+                    accessKeySecret = config.ossAccessKeySecret,
+                    method = "PUT",
+                    contentType = mime,
+                    gmtDate = gmtDate,
+                    bucket = config.ossBucket,
+                    objectKey = objectKey
+                )
+                val req = Request.Builder()
+                    .url(buildObjectUrl(objectKey))
+                    .put(firstChunk.toRequestBody(mime.toMediaTypeOrNull()))
+                    .header("Date", gmtDate)
+                    .header("Content-Type", mime)
+                    .header("Authorization", authHeader)
+                    .build()
+                executeCancellable(req) { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IOException("上传失败 (${resp.code})")
+                    }
+                }
+                onProgress(UploadProgress(fileName, firstChunk.size.toLong(), firstChunk.size.toLong(), 100, resumed = false))
+                return objectKey to firstChunk.size.toLong()
+            }
+
+            val uploadId = initiateMultipart(objectKey, mime)
+            val completedParts = mutableMapOf<Int, String>()
+            var partNumber = 1
+            var totalRead = 0L
+            try {
+                var currentChunk = firstChunk
+                while (currentChunk.isNotEmpty()) {
+                    coroutineContext.ensureActive()
+                    val etag = uploadPartWithRetry(
+                        objectKey = objectKey,
+                        uploadId = uploadId,
+                        partNumber = partNumber,
+                        bytes = currentChunk,
+                        onPartProgress = { loaded ->
+                            onProgress(UploadProgress(fileName, totalRead + loaded, totalRead + currentChunk.size, 0, resumed = false))
+                        }
+                    )
+                    completedParts[partNumber] = etag
+                    totalRead += currentChunk.size
+                    partNumber++
+                    currentChunk = readUpTo(stream, chunkLimit)
+                }
+                completeMultipart(objectKey, uploadId, completedParts)
+                onProgress(UploadProgress(fileName, totalRead, totalRead, 100, resumed = false))
+                return objectKey to totalRead
+            } catch (ce: CancellationException) {
+                runCatching { abortMultipart(objectKey, uploadId) }
+                throw ce
+            } catch (t: Throwable) {
+                runCatching { abortMultipart(objectKey, uploadId) }
+                throw t
+            }
         }
     }
 
@@ -629,6 +709,10 @@ class OssUploader(
             .build()
 
         executeCancellable(req) { resp ->
+            val respBody = resp.body?.string().orEmpty()
+            if (resp.code == 404 && respBody.contains("NoSuchUpload")) {
+                throw NoSuchUploadException()
+            }
             if (!resp.isSuccessful) {
                 throw IOException("合并文件失败 (${resp.code})")
             }
@@ -677,14 +761,15 @@ class OssUploader(
         val dayPrefix = SimpleDateFormat("yyyyMMdd", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
         }.format(Date())
+        val cleanExt = if (EXT_REGEX.matches(ext)) ext else ""
         return buildString {
             append("gua/")
             append(dayPrefix)
             append("/")
             append(UUID.randomUUID().toString().replace("-", "").take(12))
-            if (ext.isNotBlank() && ext.length <= 8) {
+            if (cleanExt.isNotEmpty()) {
                 append(".")
-                append(ext)
+                append(cleanExt)
             }
         }
     }
@@ -758,6 +843,16 @@ class OssUploader(
         private const val MAX_OSS_PARTS: Long = 10_000L
         private const val UPLOAD_CONCURRENCY: Int = 3
         private const val PART_MAX_RETRIES: Int = 3
+        private val EXT_REGEX = Regex("^[a-z0-9]{1,8}$")
+
+        fun sanitizeFileExtension(fileName: String): String {
+            if (!fileName.contains('.')) return ""
+            val raw = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            return if (EXT_REGEX.matches(raw)) raw else ""
+        }
+
+        private fun escapeXml(value: String): String =
+            value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
         fun computeChunkSize(totalBytes: Long): Long {
             if (totalBytes <= DEFAULT_CHUNK_SIZE_BYTES * MAX_OSS_PARTS) {
@@ -778,7 +873,7 @@ class OssUploader(
                 .sortedBy { it.key }
                 .joinToString(separator = "") { (partNum, etag) ->
                     val normalized = if (etag.startsWith("\"")) etag else "\"$etag\""
-                    "<Part><PartNumber>$partNum</PartNumber><ETag>$normalized</ETag></Part>"
+                    "<Part><PartNumber>$partNum</PartNumber><ETag>${escapeXml(normalized)}</ETag></Part>"
                 }
             return "<CompleteMultipartUpload>$partsXml</CompleteMultipartUpload>"
         }
@@ -856,6 +951,17 @@ class OssUploader(
                 pos += read
             }
             return out
+        }
+
+        private fun readUpTo(stream: java.io.InputStream, maxLen: Int): ByteArray {
+            val out = ByteArray(maxLen)
+            var pos = 0
+            while (pos < maxLen) {
+                val read = stream.read(out, pos, maxLen - pos)
+                if (read <= 0) break
+                pos += read
+            }
+            return if (pos == maxLen) out else out.copyOf(pos)
         }
 
         private fun skipFully(stream: java.io.InputStream, bytesToSkip: Long) {

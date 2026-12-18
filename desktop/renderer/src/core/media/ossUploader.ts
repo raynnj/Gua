@@ -43,12 +43,25 @@ export function computeChunkSize(totalBytes: number): number {
   return Math.ceil(minRequired / mb) * mb;
 }
 
+export function sanitizeFileExtension(fileName: string): string {
+  if (!fileName.includes('.')) return '';
+  const raw = fileName.split('.').pop()!.toLowerCase();
+  return /^[a-z0-9]{1,8}$/.test(raw) ? raw : '';
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 export function buildCompleteMultipartXml(parts: Array<{ partNumber: number; etag: string }>): string {
   const sorted = [...parts].sort((a, b) => a.partNumber - b.partNumber);
   const items = sorted
     .map((p) => {
       const normalizedEtag = p.etag.startsWith('"') ? p.etag : `"${p.etag}"`;
-      return `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${normalizedEtag}</ETag></Part>`;
+      return `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${escapeXml(normalizedEtag)}</ETag></Part>`;
     })
     .join('');
   return `<CompleteMultipartUpload>${items}</CompleteMultipartUpload>`;
@@ -464,6 +477,10 @@ async function completeMultipart(
     signal,
   });
   if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    if (resp.status === 404 && errText.includes('NoSuchUpload')) {
+      throw new Error('NO_SUCH_UPLOAD');
+    }
     throw new Error(`合并分片失败 (${resp.status})`);
   }
 }
@@ -490,8 +507,8 @@ export async function uploadFileToOss(
   const { signal, onProgress } = options;
   const mime = file.type || 'application/octet-stream';
   const kind = resolveFileKind(mime, file.name);
-  const ext = file.name.includes('.') ? file.name.split('.').pop()!.toLowerCase() : '';
-  const suffix = ext && ext.length <= 8 ? `.${ext}` : '';
+  const ext = sanitizeFileExtension(file.name);
+  const suffix = ext ? `.${ext}` : '';
 
   let w: number | null = null;
   let h: number | null = null;
@@ -604,6 +621,14 @@ export async function uploadFileToOss(
   const runMultipart = async (cp: UploadCheckpoint, isResumed: boolean): Promise<string> => {
     const totalParts = Math.ceil(file.size / cp.chunkSize);
     const inFlightBytes = new Map<number, number>();
+    const workerController = new AbortController();
+    const onExternalAbort = () => workerController.abort();
+    if (signal?.aborted) {
+      workerController.abort();
+    } else {
+      signal?.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const effectiveSignal = workerController.signal;
 
     const partSizeOf = (partNumber: number) => {
       const start = (partNumber - 1) * cp.chunkSize;
@@ -642,7 +667,7 @@ export async function uploadFileToOss(
 
     const worker = async () => {
       while (cursor < pendingParts.length) {
-        if (signal?.aborted) {
+        if (effectiveSignal.aborted) {
           throw new DOMException('上传已取消', 'AbortError');
         }
         const partNumber = pendingParts[cursor++];
@@ -668,7 +693,7 @@ export async function uploadFileToOss(
               url: signedUrl,
               body: blob,
               contentType: 'application/octet-stream',
-              signal,
+              signal: effectiveSignal,
               onProgress: (loaded) => {
                 inFlightBytes.set(partNumber, loaded);
                 emitProgress();
@@ -685,7 +710,7 @@ export async function uploadFileToOss(
               throw new Error(`分片 #${partNumber} 上传失败 (${res.status})`);
             }
             if (!res.etag) {
-              throw new Error('未能读取分片校验信息，请检查存储桶跨域 ExposeHeaders 是否包含 ETag');
+              throw new Error('上传校验失败，请稍后重试');
             }
 
             cp.completedParts[partNumber] = res.etag;
@@ -703,11 +728,12 @@ export async function uploadFileToOss(
             }
             lastErr = err instanceof Error ? err : new Error('分片上传出错');
             if (attempt < PART_MAX_RETRIES) {
-              await sleep(attempt * 1000, signal);
+              await sleep(attempt * 1000, effectiveSignal);
             }
           }
         }
         if (lastErr) {
+          workerController.abort();
           throw lastErr;
         }
       }
@@ -719,7 +745,7 @@ export async function uploadFileToOss(
         () => worker(),
       );
       await Promise.all(workers);
-      await completeMultipart(config, cp.objectKey, cp.uploadId, cp.completedParts, signal);
+      await completeMultipart(config, cp.objectKey, cp.uploadId, cp.completedParts, effectiveSignal);
       removeCheckpoint(fingerprint);
       onProgress?.({
         fileName: file.name,
@@ -730,12 +756,15 @@ export async function uploadFileToOss(
       });
       return cp.objectKey;
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        // 主动取消上传：清理远端碎片与本地断点
+      workerController.abort();
+      if (signal?.aborted) {
+        // 仅在用户主动取消上传时清理远端碎片与本地断点；网络报错保留断点以便续传
         removeCheckpoint(fingerprint);
         void abortRemoteMultipart(config, cp.objectKey, cp.uploadId);
       }
       throw err;
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
     }
   };
 

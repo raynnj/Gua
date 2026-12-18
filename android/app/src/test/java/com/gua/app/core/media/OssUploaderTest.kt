@@ -114,4 +114,19 @@ class OssUploaderTest {
         assertEquals(signedDefault, uploader.resolveSignedGetUrl(signedDefault, nowSec))
         assertEquals("https://example.com/other.png", uploader.resolveSignedGetUrl("https://example.com/other.png", nowSec))
     }
+
+    @Test
+    fun `sanitizeFileExtension strips invalid chars and XML escapes ETag`() {
+        assertEquals("webp", OssUploader.sanitizeFileExtension("boss.WEBP"))
+        assertEquals("", OssUploader.sanitizeFileExtension("weird.a?b=1"))
+        assertEquals("", OssUploader.sanitizeFileExtension("space.a b"))
+        assertEquals("", OssUploader.sanitizeFileExtension("cjk.图片"))
+        assertEquals("", OssUploader.sanitizeFileExtension("noext"))
+
+        val xml = OssUploader.buildCompleteMultipartXml(mapOf(1 to "a&b<c>"))
+        assertEquals(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"a&amp;b&lt;c&gt;\"</ETag></Part></CompleteMultipartUpload>",
+            xml
+        )
+    }
 }

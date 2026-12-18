@@ -81,6 +81,7 @@ class MainActivity : ComponentActivity() {
                         onMemberClick = viewModel::watchStreamer,
                         onCloseLive = viewModel::stopWatchingLive,
                         onAttachSurface = viewModel::attachVideoSurface,
+                        onDetachSurface = viewModel::detachVideoSurface,
                         onSetFullscreen = viewModel::setLandscapeFullscreen,
                         onLiveVolumeChange = viewModel::setLiveVolume,
                         onToggleLiveMute = viewModel::toggleLiveMute,
@@ -90,6 +91,7 @@ class MainActivity : ComponentActivity() {
                         onPickFile = viewModel::sendFileFromUri,
                         onCancelUpload = viewModel::cancelUpload,
                         onToggleBroadcast = viewModel::toggleMyLiveBroadcast,
+                        getFreshWhipUrl = viewModel::buildFreshWhipPushUrl,
                         resolveMediaUrl = viewModel::resolveMediaUrl
                     )
                 }

@@ -50,11 +50,13 @@
   let textOnlyDanmaku = $derived(store.danmakuEntries.filter((entry) => isTextChat(entry.item)));
   let liveVolPct = $derived(Math.round(store.profile.liveVolume * 100));
 
-  function handleQuickSend() {
+  async function handleQuickSend() {
     const trimmed = quickText.trim();
     if (!trimmed) return;
-    void store.sendTextMessage(trimmed);
-    quickText = '';
+    const ok = await store.sendTextMessage(trimmed);
+    if (ok) {
+      quickText = '';
+    }
   }
 
   function handleSwitchMember(member: VoiceMemberUi) {
@@ -227,9 +229,9 @@
           type="text"
           bind:value={quickText}
           onkeydown={(e) => {
-            if (e.key === 'Enter') {
+            if (e.key === 'Enter' && !e.isComposing) {
               e.preventDefault();
-              handleQuickSend();
+              void handleQuickSend();
             }
           }}
           placeholder="发条弹幕..."

@@ -58,9 +58,11 @@ export class IndexedDbMessageStore {
         const record: StoredMessage = { ...item, roomCode };
         const req = store.add(record);
         req.onerror = (ev) => {
-          // 主键冲突即幂等忽略（等价于 SQLite OnConflictStrategy.IGNORE）
-          ev.preventDefault();
-          ev.stopPropagation();
+          // 仅对主键冲突做幂等忽略（等价于 SQLite OnConflictStrategy.IGNORE），保留配额等真实错误
+          if (req.error?.name === 'ConstraintError') {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
         };
       }
       tx.oncomplete = () => resolve();

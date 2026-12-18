@@ -122,4 +122,68 @@ class RoomSyncEngineTest {
         engine.onRemoteUserOffline("u_wang")
         assertTrue(engine.peers.value.isEmpty())
     }
+
+    @Test
+    fun syncEngine_filtersUnsupportedVersion_separatesSyncCallback_andGuardsOversizedBatchItem() = runTest {
+        val now = 1_765_800_600_000L
+        val sender = DataChannelSender(codec = codec, clockMs = { now }) {}
+        val liveChats = mutableListOf<ChatItem>()
+        val syncedBatches = mutableListOf<List<ChatItem>>()
+        val engine = RoomSyncEngine(
+            myUid = "u_me",
+            sender = sender,
+            codec = codec,
+            clockMs = { now },
+            selfPresenceProvider = { PresenceData("阿瓜", 3, joinedAt = 5_000L) },
+            queryLocalHistory = { _, _ -> emptyList() },
+            getLatestLocalTs = { null },
+            onChatMessageReceived = { liveChats += it },
+            onSyncedMessagesReceived = { syncedBatches += it }
+        )
+
+        // 1) 非 v1 版本报文必须忽略
+        val badVer = DcPacket(
+            v = 2,
+            k = PacketKinds.PRESENCE,
+            uid = "u_future",
+            ts = now,
+            d = json.toJsonObject(PresenceData("未来人", 0, joinedAt = 100L))
+        )
+        engine.handleIncomingBytes(codec.encode(badVer))
+        assertTrue(engine.peers.value.isEmpty())
+
+        // 2) sync_res 只走 onSyncedMessagesReceived，不混入实时弹幕回调
+        val syncedItem = ChatItem(
+            id = "m_hist",
+            uid = "u_host",
+            ts = now - 1000L,
+            name = "老王",
+            avatar = 0,
+            type = ChatTypes.TEXT,
+            body = json.toJsonObject(TextBody("旧消息"))
+        )
+        val syncRes = DcPacket(
+            v = 1,
+            k = PacketKinds.SYNC_RES,
+            uid = "u_host",
+            ts = now,
+            d = json.toJsonObject(SyncResData("req_1", toUid = "u_me", idx = 1, tot = 1, items = listOf(syncedItem)))
+        )
+        engine.handleIncomingBytes(codec.encode(syncRes))
+        assertEquals(0, liveChats.size)
+        assertEquals(1, syncedBatches.size)
+        assertEquals("m_hist", syncedBatches[0][0].id)
+
+        // 3) 正常消息后紧跟超 900B 的极端条目时，packSyncBatches 不得产出超限包
+        val normalItem = syncedItem.copy(id = "m_ok")
+        val hugeItem = syncedItem.copy(
+            id = "m_huge",
+            body = json.toJsonObject(TextBody("x".repeat(950)))
+        )
+        val batches = engine.packSyncBatches("req_2", "u_new", listOf(normalItem, hugeItem), now)
+        assertEquals(1, batches.size)
+        assertTrue(codec.encode(batches[0]).size <= MessageValidator.SYNC_BATCH_MAX_BYTES)
+        val unpacked = json.fromJsonObject<SyncResData>(batches[0].d).items
+        assertEquals(listOf("m_ok"), unpacked.map { it.id })
+    }
 }

@@ -4,14 +4,12 @@ on:
   push:
     branches: [ main ]
     paths:
-      - 'web/**'
       - 'desktop/**'
       - 'shared/**'
       - '.github/workflows/desktop-app.yml'
   pull_request:
     branches: [ main ]
     paths:
-      - 'web/**'
       - 'desktop/**'
       - 'shared/**'
   workflow_dispatch:
@@ -23,7 +21,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   prepare-release:
@@ -55,10 +53,10 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: desktop/renderer/package-lock.json
 
-      - name: Verify Web TypeCheck & Unit Tests
-        working-directory: web
+      - name: Verify Desktop Renderer TypeCheck & Unit Tests
+        working-directory: desktop/renderer
         run: |
           npm ci
           npm run typecheck
@@ -79,10 +77,9 @@ jobs:
             echo "allow_publish=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Create GitHub Pre-release
+      - name: Compute Pre-release Metadata
         id: release
         env:
-          GH_TOKEN: ${{ github.token }}
           ALLOW_PUBLISH: ${{ steps.safety.outputs.allow_publish }}
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_PUBLISH: ${{ inputs.publish_prerelease }}
@@ -92,20 +89,6 @@ jobs:
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
 
           if [ "$ALLOW_PUBLISH" = "true" ] && { [ "$EVENT_NAME" = "push" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_PUBLISH" = "true" ]; }; }; then
-            SHORT_SHA="${GITHUB_SHA:0:7}"
-            NOTES_FILE="$RUNNER_TEMP/desktop-release-notes.md"
-            printf '%s\n\n- %s\n- %s\n- %s\n' \
-              "Gua 桌面端自动构建预发布版本（Electron · commit \`${SHORT_SHA}\`）。" \
-              "Windows：安装版（\`*-win-x64-setup.exe\`）。" \
-              "macOS：Apple Silicon 镜像（\`*-mac-arm64.dmg\`）。" \
-              "macOS 首次打开如遇未公证提示，右键点击应用选「打开」或终端运行 \`xattr -cr /Applications/Gua.app\` 即可。" > "$NOTES_FILE"
-
-            gh release create "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --prerelease \
-              --target "$GITHUB_SHA" \
-              --title "Gua Desktop ${TAG}" \
-              --notes-file "$NOTES_FILE"
             echo "should_release=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_release=false" >> "$GITHUB_OUTPUT"
@@ -113,6 +96,8 @@ jobs:
 
   build-desktop:
     needs: prepare-release
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -146,18 +131,18 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: |
-            web/package-lock.json
+            desktop/renderer/package-lock.json
             desktop/package-lock.json
 
-      - name: Install Web & Desktop dependencies
+      - name: Install Desktop & Renderer dependencies
         shell: bash
         run: |
-          npm --prefix web ci
+          npm --prefix desktop/renderer ci
           npm --prefix desktop ci
 
-      - name: Build Web bundle with build-time cloud secrets
+      - name: Build Desktop Renderer bundle with build-time cloud secrets
         shell: bash
-        working-directory: web
+        working-directory: desktop/renderer
         env:
           VITE_GUA_ARTC_APP_ID: ${{ secrets.GUA_ARTC_APP_ID }}
           VITE_GUA_ARTC_APP_KEY: ${{ secrets.GUA_ARTC_APP_KEY }}
@@ -185,7 +170,7 @@ jobs:
           fi
           ls -lh dist/
 
-      - name: Upload Desktop Installers to GitHub Pre-release
+      - name: Publish & Upload Desktop Installers to GitHub Pre-release
         if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
         shell: bash
         working-directory: desktop
@@ -203,4 +188,23 @@ jobs:
             echo "No installer files found in desktop/dist/" >&2
             exit 1
           fi
+
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            SHORT_SHA="${GITHUB_SHA:0:7}"
+            NOTES_FILE="$RUNNER_TEMP/desktop-release-notes.md"
+            printf '%s\n\n- %s\n- %s\n- %s\n' \
+              "Gua 桌面端自动构建预发布版本（Electron · commit \`${SHORT_SHA}\`）。" \
+              "Windows：安装版（\`*-win-x64-setup.exe\`）。" \
+              "macOS：Apple Silicon 镜像（\`*-mac-arm64.dmg\`）。" \
+              "macOS 首次打开如遇未公证提示，右键点击应用选「打开」或终端运行 \`xattr -cr /Applications/Gua.app\` 即可。" > "$NOTES_FILE"
+
+            # 并行矩阵可能同时创建同一 Tag，失败后再复查一次即可安全上传
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "Gua Desktop ${TAG}" \
+              --notes-file "$NOTES_FILE" || gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1
+          fi
+
           gh release upload "$TAG" "${FILES[@]}" --clobber --repo "$GITHUB_REPOSITORY"

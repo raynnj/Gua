@@ -10,6 +10,19 @@ export function utf8ByteLength(text: string): number {
   return encoder.encode(text).length;
 }
 
+export function trimToUtf8Bytes(text: string, maxBytes: number): string {
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  let result = '';
+  let used = 0;
+  for (const ch of text) {
+    const chBytes = utf8ByteLength(ch);
+    if (used + chBytes > maxBytes) break;
+    result += ch;
+    used += chBytes;
+  }
+  return result;
+}
+
 export type TextValidationResult =
   | { ok: true; byteLength: number }
   | { ok: false; reason: 'empty' | 'too_long'; byteLength: number };

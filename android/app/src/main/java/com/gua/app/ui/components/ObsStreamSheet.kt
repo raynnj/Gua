@@ -38,12 +38,13 @@ import com.gua.app.ui.theme.GuaColors
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ObsStreamSheet(
-    whipUrl: String?,
+    getFreshWhipUrl: () -> String?,
     isBroadcasting: Boolean,
     onToggleBroadcast: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
+    var whipUrl by remember { mutableStateOf(getFreshWhipUrl()) }
     var copied by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
@@ -77,7 +78,7 @@ fun ObsStreamSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = whipUrl ?: "当前构建未配置推流域名",
+                        text = whipUrl ?: "暂未启用直播推流功能",
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
                         color = Color(0xFFA5B4FC),
@@ -93,8 +94,10 @@ fun ObsStreamSheet(
                     TextButton(
                         enabled = whipUrl != null,
                         onClick = {
-                            if (whipUrl != null) {
-                                clipboard.setText(AnnotatedString(whipUrl))
+                            val fresh = getFreshWhipUrl()
+                            if (fresh != null) {
+                                whipUrl = fresh
+                                clipboard.setText(AnnotatedString(fresh))
                                 copied = true
                             }
                         },

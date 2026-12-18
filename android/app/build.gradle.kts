@@ -15,14 +15,13 @@ val localProps = Properties().apply {
     }
 }
 
-fun prop(key: String, default: String = ""): String {
-    val value = localProps.getProperty(key) ?: System.getenv(key) ?: default
-    return value.replace("\\", "\\\\").replace("\"", "\\\"")
-}
+fun rawProp(key: String, default: String = ""): String =
+    localProps.getProperty(key) ?: System.getenv(key) ?: default
 
-val enableAliyunSdk = (localProps.getProperty("GUA_ENABLE_ALIYUN_SDK")
-    ?: System.getenv("GUA_ENABLE_ALIYUN_SDK")
-    ?: "true").toBoolean()
+fun prop(key: String, default: String = ""): String =
+    rawProp(key, default).replace("\\", "\\\\").replace("\"", "\\\"")
+
+val enableAliyunSdk = rawProp("GUA_ENABLE_ALIYUN_SDK", "true").toBoolean()
 
 android {
     namespace = "com.gua.app"
@@ -54,10 +53,10 @@ android {
         buildConfigField("String", "GUA_OSS_PUBLIC_BASE_URL", "\"${prop("GUA_OSS_PUBLIC_BASE_URL")}\"")
     }
 
-    val keystorePath = prop("GUA_KEYSTORE_PATH")
-    val keystorePassword = prop("GUA_KEYSTORE_PASSWORD")
-    val keyAliasName = prop("GUA_KEY_ALIAS")
-    val keyPasswordValue = prop("GUA_KEY_PASSWORD")
+    val keystorePath = rawProp("GUA_KEYSTORE_PATH")
+    val keystorePassword = rawProp("GUA_KEYSTORE_PASSWORD")
+    val keyAliasName = rawProp("GUA_KEY_ALIAS")
+    val keyPasswordValue = rawProp("GUA_KEY_PASSWORD")
     val hasReleaseSigning = keystorePath.isNotBlank() &&
         keystorePassword.isNotBlank() &&
         keyAliasName.isNotBlank() &&

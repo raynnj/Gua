@@ -38,9 +38,13 @@ class RoomSyncEngine(
     private val selfPresenceProvider: () -> PresenceData,
     private val queryLocalHistory: suspend (sinceTs: Long, limit: Int) -> List<ChatItem>,
     private val getLatestLocalTs: suspend () -> Long?,
-    private val onChatMessageReceived: suspend (ChatItem) -> Unit
+    private val onChatMessageReceived: suspend (ChatItem) -> Unit,
+    private val onSyncedMessagesReceived: suspend (List<ChatItem>) -> Unit = { items ->
+        for (item in items) onChatMessageReceived(item)
+    }
 ) {
     companion object {
+        const val PROTOCOL_VERSION = 1
         const val PRESENCE_INTERVAL_MS = 3_000L
         const val PEER_TIMEOUT_MS = 10_000L
         const val SYNC_WINDOW_MS = 10 * 60 * 1000L
@@ -56,8 +60,8 @@ class RoomSyncEngine(
 
     private var heartbeatJob: Job? = null
     private var syncJob: Job? = null
-    private var activeSyncReqId: String? = null
-    private var receivedSyncResponseForActiveReq = false
+    @Volatile private var activeSyncReqId: String? = null
+    @Volatile private var receivedSyncResponseForActiveReq = false
 
     fun start(scope: CoroutineScope) {
         stop()
@@ -89,7 +93,7 @@ class RoomSyncEngine(
     fun sendPresenceBeacon() {
         val now = clockMs()
         val packet = DcPacket(
-            v = 1,
+            v = PROTOCOL_VERSION,
             k = PacketKinds.PRESENCE,
             uid = myUid,
             ts = now,
@@ -112,7 +116,7 @@ class RoomSyncEngine(
 
     suspend fun handleIncomingBytes(raw: ByteArray) {
         val packet = runCatching { codec.decode(raw) }.getOrNull() ?: return
-        if (packet.uid == myUid) return
+        if (packet.v != PROTOCOL_VERSION || packet.uid == myUid) return
 
         when (packet.k) {
             PacketKinds.PRESENCE -> handlePresence(packet)
@@ -176,8 +180,8 @@ class RoomSyncEngine(
         if (res.reqId == activeSyncReqId) {
             receivedSyncResponseForActiveReq = true
         }
-        for (item in res.items) {
-            onChatMessageReceived(item)
+        if (res.items.isNotEmpty()) {
+            onSyncedMessagesReceived(res.items)
         }
     }
 
@@ -199,7 +203,7 @@ class RoomSyncEngine(
             val sinceTs = max(latestTs, windowFloor)
 
             val reqPacket = DcPacket(
-                v = 1,
+                v = PROTOCOL_VERSION,
                 k = PacketKinds.SYNC_REQ,
                 uid = myUid,
                 ts = now,
@@ -239,7 +243,7 @@ class RoomSyncEngine(
         if (items.isEmpty()) {
             return listOf(
                 DcPacket(
-                    v = 1,
+                    v = PROTOCOL_VERSION,
                     k = PacketKinds.SYNC_RES,
                     uid = myUid,
                     ts = ts,
@@ -253,37 +257,33 @@ class RoomSyncEngine(
         val grouped = mutableListOf<List<ChatItem>>()
         var currentBatch = mutableListOf<ChatItem>()
 
-        for (item in items) {
-            val candidate = currentBatch + item
+        fun probeSize(batch: List<ChatItem>): Int {
             val probe = DcPacket(
-                v = 1,
+                v = PROTOCOL_VERSION,
                 k = PacketKinds.SYNC_RES,
                 uid = myUid,
                 ts = ts,
                 d = json.toJsonObject(
-                    SyncResData(reqId = reqId, toUid = toUid, idx = 99, tot = 99, items = candidate)
+                    SyncResData(reqId = reqId, toUid = toUid, idx = 100, tot = 100, items = batch)
                 )
             )
-            if (codec.encode(probe).size <= MessageValidator.SYNC_BATCH_MAX_BYTES) {
+            return codec.encode(probe).size
+        }
+
+        for (item in items) {
+            val candidate = currentBatch + item
+            if (probeSize(candidate) <= MessageValidator.SYNC_BATCH_MAX_BYTES) {
                 currentBatch.add(item)
             } else {
                 if (currentBatch.isNotEmpty()) {
                     grouped += currentBatch.toList()
-                    currentBatch = mutableListOf(item)
-                } else {
-                    // 极端单条逼近上限时独立尝试
-                    val singleProbe = DcPacket(
-                        v = 1,
-                        k = PacketKinds.SYNC_RES,
-                        uid = myUid,
-                        ts = ts,
-                        d = json.toJsonObject(
-                            SyncResData(reqId = reqId, toUid = toUid, idx = 99, tot = 99, items = listOf(item))
-                        )
-                    )
-                    if (codec.encode(singleProbe).size <= MessageValidator.MAX_PACKET_BYTES) {
-                        grouped += listOf(item)
-                    }
+                    currentBatch = mutableListOf()
+                }
+                val singleSize = probeSize(listOf(item))
+                if (singleSize <= MessageValidator.SYNC_BATCH_MAX_BYTES) {
+                    currentBatch.add(item)
+                } else if (singleSize <= MessageValidator.MAX_PACKET_BYTES) {
+                    grouped += listOf(item)
                 }
             }
         }
@@ -294,7 +294,7 @@ class RoomSyncEngine(
         val total = grouped.size
         return grouped.mapIndexed { index, batchItems ->
             DcPacket(
-                v = 1,
+                v = PROTOCOL_VERSION,
                 k = PacketKinds.SYNC_RES,
                 uid = myUid,
                 ts = ts,

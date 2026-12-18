@@ -9,6 +9,7 @@ import {
   extractUploadIdFromXml,
   resolveFileKind,
   resolveSignedOssGetUrl,
+  sanitizeFileExtension,
 } from './ossUploader';
 
 describe('ossUploader multipart helpers & OSS V1 signatures', () => {
@@ -133,6 +134,19 @@ describe('ossUploader multipart helpers & OSS V1 signatures', () => {
     expect(await resolveSignedOssGetUrl(cfg, signedDefault, { nowSec })).toBe(signedDefault);
     expect(await resolveSignedOssGetUrl(cfg, 'https://example.com/other.png', { nowSec })).toBe(
       'https://example.com/other.png',
+    );
+  });
+
+  it('sanitizes file extensions and XML-escapes ETag values', () => {
+    expect(sanitizeFileExtension('boss.WEBP')).toBe('webp');
+    expect(sanitizeFileExtension('weird.a?b=1')).toBe('');
+    expect(sanitizeFileExtension('space.a b')).toBe('');
+    expect(sanitizeFileExtension('cjk.图片')).toBe('');
+    expect(sanitizeFileExtension('noext')).toBe('');
+
+    const xml = buildCompleteMultipartXml([{ partNumber: 1, etag: 'a&b<c>' }]);
+    expect(xml).toBe(
+      '<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"a&amp;b&lt;c&gt;"</ETag></Part></CompleteMultipartUpload>',
     );
   });
 });

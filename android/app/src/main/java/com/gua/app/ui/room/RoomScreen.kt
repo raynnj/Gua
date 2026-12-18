@@ -5,6 +5,7 @@ import android.net.Uri
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -37,6 +38,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
@@ -49,8 +52,6 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.SentimentSatisfiedAlt
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -110,6 +111,7 @@ fun RoomScreen(
     onMemberClick: (VoiceMemberUi) -> Unit,
     onCloseLive: () -> Unit,
     onAttachSurface: (Surface?) -> Unit,
+    onDetachSurface: (Surface) -> Unit = { onAttachSurface(null) },
     onSetFullscreen: (Boolean) -> Unit,
     onLiveVolumeChange: (Float) -> Unit,
     onToggleLiveMute: () -> Unit,
@@ -119,13 +121,16 @@ fun RoomScreen(
     onPickFile: (android.net.Uri) -> Unit,
     onCancelUpload: () -> Unit,
     onToggleBroadcast: () -> Unit,
+    getFreshWhipUrl: () -> String? = { state.whipPushUrl },
     resolveMediaUrl: (String) -> String = { it }
 ) {
     if (state.isLandscapeFullscreen && state.watchingStream != null) {
+        BackHandler { onSetFullscreen(false) }
         LandscapeLiveOverlay(
             state = state,
             onExitFullscreen = { onSetFullscreen(false) },
             onAttachSurface = onAttachSurface,
+            onDetachSurface = onDetachSurface,
             onMemberClick = onMemberClick,
             onToggleDanmaku = onToggleDanmaku,
             onLiveVolumeChange = onLiveVolumeChange,
@@ -140,6 +145,14 @@ fun RoomScreen(
     var railCollapsed by remember { mutableStateOf(false) }
     var mixerExpanded by remember { mutableStateOf(false) }
     var showObsSheet by remember { mutableStateOf(false) }
+
+    BackHandler {
+        when {
+            showObsSheet -> showObsSheet = false
+            bottomPanel != BottomPanel.NONE -> bottomPanel = BottomPanel.NONE
+            else -> onLeaveRoom()
+        }
+    }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) onPickFile(uri)
@@ -246,6 +259,7 @@ fun RoomScreen(
                 liveMuted = state.liveMuted,
                 mixerExpanded = mixerExpanded,
                 onAttachSurface = onAttachSurface,
+                onDetachSurface = onDetachSurface,
                 onToggleMixer = { mixerExpanded = !mixerExpanded },
                 onLiveVolumeChange = onLiveVolumeChange,
                 onVoiceVolumeChange = onVoiceVolumeChange,
@@ -586,7 +600,7 @@ fun RoomScreen(
 
     if (showObsSheet) {
         ObsStreamSheet(
-            whipUrl = state.whipPushUrl,
+            getFreshWhipUrl = getFreshWhipUrl,
             isBroadcasting = state.isBroadcastingLive,
             onToggleBroadcast = onToggleBroadcast,
             onDismiss = { showObsSheet = false }
@@ -832,6 +846,7 @@ private fun PortraitLiveSection(
     liveMuted: Boolean,
     mixerExpanded: Boolean,
     onAttachSurface: (Surface?) -> Unit,
+    onDetachSurface: (Surface) -> Unit,
     onToggleMixer: () -> Unit,
     onLiveVolumeChange: (Float) -> Unit,
     onVoiceVolumeChange: (Int) -> Unit,
@@ -851,6 +866,7 @@ private fun PortraitLiveSection(
         ) {
             LiveSurfaceView(
                 onAttachSurface = onAttachSurface,
+                onDetachSurface = onDetachSurface,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -943,7 +959,7 @@ private fun PortraitLiveSection(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = if (liveMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                            imageVector = if (liveMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                             contentDescription = "静音直播",
                             tint = if (liveMuted) GuaColors.LiveRed else Color.White,
                             modifier = Modifier.size(16.dp)
@@ -1009,6 +1025,7 @@ private fun LandscapeLiveOverlay(
     state: GuaUiState,
     onExitFullscreen: () -> Unit,
     onAttachSurface: (Surface?) -> Unit,
+    onDetachSurface: (Surface) -> Unit,
     onMemberClick: (VoiceMemberUi) -> Unit,
     onToggleDanmaku: () -> Unit,
     onLiveVolumeChange: (Float) -> Unit,
@@ -1024,6 +1041,7 @@ private fun LandscapeLiveOverlay(
     ) {
         LiveSurfaceView(
             onAttachSurface = onAttachSurface,
+            onDetachSurface = onDetachSurface,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -1205,6 +1223,7 @@ private fun LandscapeLiveOverlay(
 @Composable
 private fun LiveSurfaceView(
     onAttachSurface: (Surface?) -> Unit,
+    onDetachSurface: (Surface) -> Unit,
     modifier: Modifier = Modifier
 ) {
     AndroidView(
@@ -1219,7 +1238,7 @@ private fun LiveSurfaceView(
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
-                        onAttachSurface(null)
+                        onDetachSurface(holder.surface)
                     }
                 })
             }

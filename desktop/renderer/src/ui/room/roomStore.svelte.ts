@@ -5,12 +5,17 @@ import {
 } from '../../config/cloudConfig';
 import { UploadProgress, uploadFileToOss } from '../../core/media/ossUploader';
 import { DataChannelSender, SendPriority } from '../../core/protocol/dataChannelSender';
-import { validateTextMessage } from '../../core/protocol/messageValidator';
+import {
+  MAX_PACKET_UTF8_BYTES,
+  trimToUtf8Bytes,
+  validateTextMessage,
+} from '../../core/protocol/messageValidator';
 import {
   ChatData,
   ChatItem,
   ChatTypes,
   DcPacket,
+  FileBody,
   JsonPacketCodec,
   PROTOCOL_VERSION,
   PacketKinds,
@@ -100,6 +105,7 @@ export class GuaRoomStore {
   private joinedAtMs = 0;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private playSeq = 0;
+  private roomSessionSeq = 0;
 
   members = $derived.by<VoiceMemberUi[]>(() => {
     const me: VoiceMemberUi = {
@@ -121,7 +127,7 @@ export class GuaRoomStore {
     return [me, ...remote];
   });
 
-  whipPushUrl = $derived.by<string | null>(() => {
+  buildFreshWhipPushUrl(): string | null {
     if (!isLiveConfigured(this.config)) return null;
     return buildWhipPushUrl({
       pushDomain: this.config.livePushDomain,
@@ -129,7 +135,7 @@ export class GuaRoomStore {
       streamName: this.profile.uid,
       authKey: this.config.liveAuthKey,
     });
-  });
+  }
 
   showToast(msg: string): void {
     this.toast = msg;
@@ -239,6 +245,11 @@ export class GuaRoomStore {
     const cleanRoom = roomCode.trim();
     if (!cleanRoom) return;
 
+    if (this.currentRoomCode !== null || this.rtc !== null || this.sync !== null) {
+      await this.leaveRoom();
+    }
+
+    const sessionSeq = ++this.roomSessionSeq;
     const cleanName = this.profile.nickname.trim() || '好友';
     if (cleanName !== this.profile.nickname) {
       this.updateProfile({ nickname: cleanName });
@@ -250,7 +261,9 @@ export class GuaRoomStore {
     this.deafened = false;
     this.isBroadcastingLive = false;
     this.peers = [];
-    this.messages = await this.messageStore.loadRoomMessages(cleanRoom);
+    const loadedMessages = await this.messageStore.loadRoomMessages(cleanRoom);
+    if (this.roomSessionSeq !== sessionSeq) return;
+    this.messages = loadedMessages;
 
     const engine: RtcVoiceEngine = isArtcConfigured(this.config)
       ? new AliRtcWebVoiceEngine()
@@ -274,15 +287,20 @@ export class GuaRoomStore {
         this.messageStore.queryRecent(cleanRoom, sinceTs, limit),
       getLatestLocalTs: () => this.messageStore.getLatestTimestamp(cleanRoom),
       onIncomingChat: async (item) => {
+        if (this.roomSessionSeq !== sessionSeq) return;
         await this.messageStore.saveMessages(cleanRoom, [item]);
+        if (this.roomSessionSeq !== sessionSeq) return;
         this.appendUniqueMessages([item]);
         this.pushDanmaku(item);
       },
       onSyncedMessages: async (items) => {
+        if (this.roomSessionSeq !== sessionSeq) return;
         await this.messageStore.saveMessages(cleanRoom, items);
+        if (this.roomSessionSeq !== sessionSeq) return;
         this.appendUniqueMessages(items);
       },
       onPeersChanged: (nextPeers) => {
+        if (this.roomSessionSeq !== sessionSeq) return;
         this.peers = nextPeers;
         this.reconcileWatchingHost();
       },
@@ -297,6 +315,10 @@ export class GuaRoomStore {
           userId: this.profile.uid,
         })
       : 'local-preview-token';
+    if (this.roomSessionSeq !== sessionSeq) {
+      await engine.release();
+      return;
+    }
 
     await engine.joinRoom({
       base64Token: token,
@@ -305,6 +327,7 @@ export class GuaRoomStore {
       initialVoiceVolume: this.profile.voiceVolume,
       listener: {
         onJoinResult: (success, msg) => {
+          if (this.roomSessionSeq !== sessionSeq) return;
           if (success) {
             sync.start();
           } else {
@@ -312,17 +335,23 @@ export class GuaRoomStore {
           }
         },
         onRemoteUserOffline: (uid) => {
+          if (this.roomSessionSeq !== sessionSeq) return;
           sync.onRemoteUserOffline(uid);
         },
         onDataChannelMessage: (_uid, bytes) => {
+          if (this.roomSessionSeq !== sessionSeq) return;
           void sync.onRawPacket(bytes);
         },
         onSpeakingUsersChanged: (uids, local) => {
+          if (this.roomSessionSeq !== sessionSeq) return;
           this.speakingUids = uids;
           this.localSpeaking = local;
         },
       },
     });
+    if (this.roomSessionSeq !== sessionSeq) {
+      await engine.release();
+    }
   }
 
   stopWatching(): void {
@@ -335,6 +364,8 @@ export class GuaRoomStore {
   }
 
   async leaveRoom(): Promise<void> {
+    this.roomSessionSeq++;
+    this.uploadAbortController?.abort();
     this.stopWatching();
     this.sync?.stop();
     this.sync = null;
@@ -344,7 +375,7 @@ export class GuaRoomStore {
     const rtc = this.rtc;
     this.rtc = null;
     if (rtc) {
-      await rtc.leaveRoom();
+      await rtc.release();
     }
 
     this.currentRoomCode = null;
@@ -357,6 +388,8 @@ export class GuaRoomStore {
   }
 
   dispose(): void {
+    this.roomSessionSeq++;
+    this.uploadAbortController?.abort();
     this.sync?.stop();
     this.sender?.stop();
     this.livePlayer?.release();
@@ -463,7 +496,7 @@ export class GuaRoomStore {
 
     const queued = this.sender?.enqueue(packet, SendPriority.HIGH) ?? false;
     if (!queued) {
-      this.showToast('消息体积超出限制');
+      this.showToast('消息过长，请精简后发送');
       return false;
     }
 
@@ -477,6 +510,37 @@ export class GuaRoomStore {
     this.uploadAbortController?.abort();
   }
 
+  private fitFileBodyToPacketLimit(
+    body: FileBody,
+    id: string,
+    senderName: string,
+    ts: number,
+  ): FileBody {
+    const buildProbe = (candidateBody: FileBody): DcPacket<ChatData> => ({
+      v: PROTOCOL_VERSION,
+      k: PacketKinds.CHAT,
+      uid: this.profile.uid,
+      ts,
+      d: {
+        id,
+        name: senderName,
+        avatar: this.profile.avatarId,
+        type: ChatTypes.FILE,
+        body: candidateBody,
+      },
+    });
+    const fullBytes = this.codec.encode(buildProbe(body)).length;
+    if (fullBytes <= MAX_PACKET_UTF8_BYTES) return body;
+
+    const dotIdx = body.fileName.lastIndexOf('.');
+    const ext = dotIdx > 0 && body.fileName.length - dotIdx <= 12 ? body.fileName.slice(dotIdx) : '';
+    const emptyBytes = this.codec.encode(buildProbe({ ...body, fileName: ext })).length;
+    const availBytes = Math.max(0, MAX_PACKET_UTF8_BYTES - emptyBytes - 3);
+    const stem = dotIdx > 0 && ext ? body.fileName.slice(0, dotIdx) : body.fileName;
+    const shortName = availBytes > 0 ? `${trimToUtf8Bytes(stem, availBytes)}${ext}` : trimToUtf8Bytes(body.fileName, 48);
+    return { ...body, fileName: shortName || 'file' };
+  }
+
   async sendFile(file: File): Promise<void> {
     const room = this.currentRoomCode;
     if (!room) return;
@@ -485,6 +549,7 @@ export class GuaRoomStore {
       return;
     }
 
+    const sessionSeq = this.roomSessionSeq;
     const controller = new AbortController();
     this.uploadAbortController = controller;
     this.uploadingFile = true;
@@ -497,15 +562,20 @@ export class GuaRoomStore {
     };
 
     try {
-      const body = await uploadFileToOss(this.config, file, {
+      const uploadedBody = await uploadFileToOss(this.config, file, {
         signal: controller.signal,
         onProgress: (progress) => {
           this.uploadProgress = progress;
         },
       });
+      if (this.roomSessionSeq !== sessionSeq || this.currentRoomCode !== room) {
+        return;
+      }
+
       const now = Date.now();
       const id = generateMessageId();
       const senderName = this.profile.nickname.trim() || '好友';
+      const body = this.fitFileBodyToPacketLimit(uploadedBody, id, senderName, now);
       const item: ChatItem = {
         id,
         uid: this.profile.uid,
@@ -528,19 +598,29 @@ export class GuaRoomStore {
           body,
         },
       };
-      this.sender?.enqueue(packet, SendPriority.HIGH);
+      const queued = this.sender?.enqueue(packet, SendPriority.HIGH) ?? false;
+      if (!queued) {
+        this.showToast('文件信息过长，未能发送到房间');
+        return;
+      }
       await this.messageStore.saveMessages(room, [item]);
-      this.appendUniqueMessages([item]);
+      if (this.roomSessionSeq === sessionSeq) {
+        this.appendUniqueMessages([item]);
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        this.showToast('已取消上传');
-      } else {
+        if (this.roomSessionSeq === sessionSeq) {
+          this.showToast('已取消上传');
+        }
+      } else if (this.roomSessionSeq === sessionSeq) {
         this.showToast(err instanceof Error ? err.message : '文件发送失败');
       }
     } finally {
-      this.uploadAbortController = null;
-      this.uploadingFile = false;
-      this.uploadProgress = null;
+      if (this.uploadAbortController === controller) {
+        this.uploadAbortController = null;
+        this.uploadingFile = false;
+        this.uploadProgress = null;
+      }
     }
   }
 }

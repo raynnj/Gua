@@ -72,4 +72,29 @@ class AliyunSignerTest {
         assertEquals("artc://play.gua.cn/gua/laowang?auth_key=$expectedAuthKey", rts)
         assertTrue(expectedHash.length == 32)
     }
+
+    @Test
+    fun whipAndRtsUrls_normalizeSchemeAndTrailingSlash() {
+        val ts = 1765803600L
+        val expectedHash = AliyunSigner.md5Hex("/gua/laowang-1765803600-0-0-testLiveKey123")
+        val expectedAuthKey = "$ts-0-0-$expectedHash"
+
+        val whip = AliyunSigner.buildWhipPushUrl(
+            pushDomain = "https://push.gua.cn/",
+            appName = "gua",
+            streamName = "laowang",
+            authKey = "testLiveKey123",
+            expireAtSeconds = ts
+        )
+        val rts = AliyunSigner.buildRtsPlayUrl(
+            playDomain = "artc://play.gua.cn///",
+            appName = "gua",
+            streamName = "laowang",
+            authKey = "testLiveKey123",
+            expireAtSeconds = ts
+        )
+
+        assertEquals("https://push.gua.cn/gua/laowang?auth_key=$expectedAuthKey", whip)
+        assertEquals("artc://play.gua.cn/gua/laowang?auth_key=$expectedAuthKey", rts)
+    }
 }

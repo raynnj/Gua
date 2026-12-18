@@ -30,6 +30,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +66,14 @@ fun JoinScreen(
     onEnterRoom: (roomCode: String) -> Unit
 ) {
     var roomCode by remember { mutableStateOf("") }
+    var nicknameInput by remember { mutableStateOf(nickname) }
+    var nicknameEdited by remember { mutableStateOf(false) }
+
+    LaunchedEffect(nickname) {
+        if (!nicknameEdited) {
+            nicknameInput = nickname
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -152,7 +161,7 @@ fun JoinScreen(
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (nickname.isEmpty()) {
+                    if (nicknameInput.isEmpty()) {
                         Text(
                             text = "你的昵称",
                             color = GuaColors.TextSecondary,
@@ -160,8 +169,14 @@ fun JoinScreen(
                         )
                     }
                     BasicTextField(
-                        value = nickname,
-                        onValueChange = { if (it.length <= 16) onNicknameChange(it) },
+                        value = nicknameInput,
+                        onValueChange = {
+                            if (it.length <= 16) {
+                                nicknameEdited = true
+                                nicknameInput = it
+                                onNicknameChange(it)
+                            }
+                        },
                         singleLine = true,
                         cursorBrush = SolidColor(GuaColors.Accent),
                         textStyle = TextStyle(

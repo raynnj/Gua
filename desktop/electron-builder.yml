@@ -13,8 +13,8 @@ files:
   - package.json
 
 extraResources:
-  - from: ../web/dist
-    to: web-dist
+  - from: renderer/dist
+    to: renderer-dist
     filter:
       - '**/*'
 

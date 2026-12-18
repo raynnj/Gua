@@ -94,6 +94,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private var uploadJob: Job? = null
     private var joinedAtMs: Long = 0L
     private var currentSurface: Surface? = null
+    @Volatile private var roomSessionSeq: Int = 0
 
     init {
         viewModelScope.launch {
@@ -123,12 +124,29 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(toastMessage = null) }
     }
 
+    fun buildFreshWhipPushUrl(): String? {
+        val uid = _uiState.value.profile.uid
+        if (!config.isLiveConfigured || uid.isBlank()) return null
+        return AliyunSigner.buildWhipPushUrl(
+            pushDomain = config.livePushDomain,
+            appName = config.liveAppName,
+            streamName = uid,
+            authKey = config.liveAuthKey
+        )
+    }
+
     fun enterRoom(roomCode: String) {
         val cleanRoom = roomCode.trim()
         if (cleanRoom.isEmpty()) return
 
+        if (_uiState.value.currentRoomCode != null || rtcEngine != null || syncEngine != null) {
+            leaveRoom()
+        }
+        val sessionSeq = ++roomSessionSeq
+
         viewModelScope.launch {
             val uid = prefs.ensureUid()
+            if (roomSessionSeq != sessionSeq) return@launch
             val profile = _uiState.value.profile.copy(uid = uid)
             joinedAtMs = System.currentTimeMillis()
 
@@ -163,8 +181,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 },
                 getLatestLocalTs = { messageDao.getLatestTimestamp(cleanRoom) },
                 onChatMessageReceived = { item ->
+                    if (roomSessionSeq != sessionSeq) return@RoomSyncEngine
                     messageDao.insert(LocalMessageEntity.fromChatItem(cleanRoom, item))
                     pushDanmakuIfEligible(item)
+                },
+                onSyncedMessagesReceived = { items ->
+                    if (roomSessionSeq != sessionSeq) return@RoomSyncEngine
+                    messageDao.insertAll(items.map { LocalMessageEntity.fromChatItem(cleanRoom, it) })
                 }
             )
             syncEngine = sync
@@ -223,6 +246,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 initialVoiceVolume = profile.voiceVolume,
                 listener = object : RtcVoiceListener {
                     override fun onJoinResult(success: Boolean, errorMessage: String?) {
+                        if (roomSessionSeq != sessionSeq) return
                         if (success) {
                             sync.start(viewModelScope)
                         } else if (errorMessage != null) {
@@ -231,16 +255,20 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     override fun onDataChannelMessage(uid: String, data: ByteArray) {
+                        if (roomSessionSeq != sessionSeq) return
                         viewModelScope.launch {
+                            if (roomSessionSeq != sessionSeq) return@launch
                             sync.handleIncomingBytes(data)
                         }
                     }
 
                     override fun onRemoteUserOffline(uid: String) {
+                        if (roomSessionSeq != sessionSeq) return
                         sync.onRemoteUserOffline(uid)
                     }
 
                     override fun onSpeakingUsersChanged(speakingUids: Set<String>, localSpeaking: Boolean) {
+                        if (roomSessionSeq != sessionSeq) return
                         sync.updateSpeakingStates(speakingUids)
                         _uiState.update { it.copy(localSpeaking = localSpeaking) }
                         refreshMembersUi()
@@ -252,6 +280,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun leaveRoom() {
+        roomSessionSeq++
         stopWatchingLive()
         syncEngine?.stop()
         syncEngine = null
@@ -302,23 +331,14 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleMyLiveBroadcast() {
         val next = !_uiState.value.isBroadcastingLive
-        val uid = _uiState.value.profile.uid
-        val refreshedWhip = if (config.isLiveConfigured && uid.isNotBlank()) {
-            AliyunSigner.buildWhipPushUrl(
-                pushDomain = config.livePushDomain,
-                appName = config.liveAppName,
-                streamName = uid,
-                authKey = config.liveAuthKey
-            )
-        } else {
-            _uiState.value.whipPushUrl
-        }
+        val refreshedWhip = buildFreshWhipPushUrl() ?: _uiState.value.whipPushUrl
         _uiState.update {
             it.copy(
                 isBroadcastingLive = next,
                 whipPushUrl = refreshedWhip
             )
         }
+        reconcileWatchingHost()
         refreshMembersUi()
     }
 
@@ -347,6 +367,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     fun attachVideoSurface(surface: Surface?) {
         currentSurface = surface
         livePlayer?.attachSurface(surface)
+    }
+
+    fun detachVideoSurface(surface: Surface) {
+        if (currentSurface === surface) {
+            currentSurface = null
+            livePlayer?.attachSurface(null)
+        }
     }
 
     fun setLandscapeFullscreen(fullscreen: Boolean) {
@@ -412,7 +439,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         )
         val queued = sender?.enqueue(packet, SendPriority.HIGH) ?: false
         if (!queued) {
-            _uiState.update { it.copy(toastMessage = "消息超出单包上限") }
+            _uiState.update { it.copy(toastMessage = "消息过长，请精简后再发送") }
             return false
         }
 
@@ -440,6 +467,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val sessionSeq = roomSessionSeq
         uploadJob = viewModelScope.launch {
             _uiState.update { it.copy(uploadingFile = true) }
             try {
@@ -459,11 +487,18 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     ).getOrThrow()
                 }
+                if (roomSessionSeq != sessionSeq || _uiState.value.currentRoomCode != roomCode) {
+                    return@launch
+                }
                 broadcastFileMessage(roomCode, fileBody)
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(toastMessage = "已取消上传") }
+                if (roomSessionSeq == sessionSeq) {
+                    _uiState.update { it.copy(toastMessage = "已取消上传") }
+                }
             } catch (err: Throwable) {
-                _uiState.update { it.copy(toastMessage = err.message ?: "发送失败") }
+                if (roomSessionSeq == sessionSeq) {
+                    _uiState.update { it.copy(toastMessage = err.message ?: "发送失败") }
+                }
             } finally {
                 _uiState.update { it.copy(uploadingFile = false, uploadProgress = null) }
                 uploadJob = null
@@ -471,17 +506,63 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun fitFileBodyToPacketLimit(
+        fileBody: FileBody,
+        id: String,
+        profile: UserProfile,
+        ts: Long
+    ): FileBody {
+        fun encodedSize(body: FileBody): Int {
+            val item = ChatItem(
+                id = id,
+                uid = profile.uid,
+                ts = ts,
+                name = profile.nickname,
+                avatar = profile.avatarId,
+                type = ChatTypes.FILE,
+                body = codec.json.toJsonObject(body)
+            )
+            val packet = DcPacket(
+                v = 1,
+                k = PacketKinds.CHAT,
+                uid = profile.uid,
+                ts = ts,
+                d = codec.json.toJsonObject(item)
+            )
+            return codec.encode(packet).size
+        }
+        if (encodedSize(fileBody) <= MessageValidator.MAX_PACKET_BYTES) return fileBody
+
+        val dotIdx = fileBody.fileName.lastIndexOf('.')
+        val ext = if (dotIdx > 0 && fileBody.fileName.length - dotIdx <= 12) {
+            fileBody.fileName.substring(dotIdx)
+        } else {
+            ""
+        }
+        val baseSize = encodedSize(fileBody.copy(fileName = ext))
+        val avail = (MessageValidator.MAX_PACKET_BYTES - baseSize - 3).coerceAtLeast(0)
+        val stem = if (dotIdx > 0 && ext.isNotEmpty()) fileBody.fileName.substring(0, dotIdx) else fileBody.fileName
+        val shortened = if (avail > 0) {
+            MessageValidator.trimToUtf8Limit(stem, avail) + ext
+        } else {
+            MessageValidator.trimToUtf8Limit(fileBody.fileName, 48)
+        }
+        return fileBody.copy(fileName = shortened.ifBlank { "file" })
+    }
+
     private suspend fun broadcastFileMessage(roomCode: String, fileBody: FileBody) {
         val profile = _uiState.value.profile
         val now = System.currentTimeMillis()
+        val id = UUID.randomUUID().toString()
+        val fittedBody = fitFileBodyToPacketLimit(fileBody, id, profile, now)
         val item = ChatItem(
-            id = UUID.randomUUID().toString(),
+            id = id,
             uid = profile.uid,
             ts = now,
             name = profile.nickname,
             avatar = profile.avatarId,
             type = ChatTypes.FILE,
-            body = codec.json.toJsonObject(fileBody)
+            body = codec.json.toJsonObject(fittedBody)
         )
         val packet = DcPacket(
             v = 1,
@@ -490,13 +571,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             ts = now,
             d = codec.json.toJsonObject(item)
         )
-        sender?.enqueue(packet, SendPriority.HIGH)
+        val queued = sender?.enqueue(packet, SendPriority.HIGH) ?: false
+        if (!queued) {
+            _uiState.update { it.copy(toastMessage = "文件信息过长，未能发送到房间") }
+            return
+        }
         messageDao.insert(LocalMessageEntity.fromChatItem(roomCode, item))
     }
 
     private fun startLivePlayback(streamName: String) {
         if (!config.isLiveConfigured) {
-            _uiState.update { it.copy(toastMessage = "当前构建未配置直播拉流域名") }
+            _uiState.update { it.copy(toastMessage = "暂未启用直播观看功能") }
             return
         }
         val player = livePlayer ?: AliRtsLivePlayer(app).also {
@@ -530,8 +615,27 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         peersJob?.cancel()
         peersJob = viewModelScope.launch {
             sync.peers.collect {
+                reconcileWatchingHost()
                 refreshMembersUi()
             }
+        }
+    }
+
+    private fun reconcileWatchingHost() {
+        val state = _uiState.value
+        val watching = state.watchingStream ?: return
+        if (watching == state.profile.uid) {
+            if (!state.isBroadcastingLive) {
+                stopWatchingLive()
+            }
+            return
+        }
+        val host = syncEngine?.peers?.value?.values?.firstOrNull { it.liveStream == watching }
+        if (host == null) {
+            stopWatchingLive()
+            _uiState.update { it.copy(toastMessage = "主播已结束直播") }
+        } else if (host.name != state.watchingHostName) {
+            _uiState.update { it.copy(watchingHostName = host.name) }
         }
     }
 
@@ -548,7 +652,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             liveStream = if (state.isBroadcastingLive) state.profile.uid else null
         )
         val remotes = syncEngine?.peers?.value?.values
-            ?.sortedBy { it.joinedAt }
+            ?.sortedWith(compareBy({ it.joinedAt }, { it.uid }))
             ?.map { peer ->
                 VoiceMemberUi(
                     uid = peer.uid,
@@ -591,6 +695,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        VoiceKeepAliveService.onToggleMicAction = null
+        VoiceKeepAliveService.onLeaveRoomAction = null
         leaveRoom()
         super.onCleared()
     }

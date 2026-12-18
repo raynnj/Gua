@@ -17,7 +17,7 @@
 ```mermaid
 flowchart LR
     OBS["PC OBS Studio (30+ · WHIP)"] --> RTS["阿里云视频直播 RTS 2.0"]
-    RTS -->|"artc:// 200~400ms"| Client["Gua 客户端 (Android / Web / iOS)"]
+    RTS -->|"artc:// 200~400ms"| Client["Gua 客户端 (Android / Desktop / iOS)"]
     Client <-->|"语音流 + DataChannel 聊天/状态"| ARTC["阿里云实时音视频 ARTC"]
     Client -. "图片 / 动图 / 视频 / 文件" .-> OSS["阿里云 OSS"]
 ```
@@ -28,16 +28,15 @@ flowchart LR
 
 ## 平台支持与项目结构
 
-项目采用多端 Monorepo 结构，一期先落地 **Android 原生端**，后续按同一套协议与共享资产平滑扩展 **Web 端** 与 **iOS 端**：
+项目采用多端 Monorepo 结构，当前包含 **Android 原生端** 与 **Windows / macOS 桌面端（Electron）**，后续可按同一套协议与共享资产平滑扩展 **iOS 端**：
 
 ```text
 Gua/
 ├── README.md
 ├── specs/                  # 跨端共享协议、签名算法与设计文档
 ├── shared/                 # 跨端共享预设头像、自定义表情与测试样例
-├── android/                # [一期] Android 原生客户端 (Kotlin + Jetpack Compose)
-├── web/                    # [二期] 网页端客户端 (Svelte 5 + Tailwind CSS + shadcn-svelte)
-├── desktop/                # [二期] 桌面端客户端 (Electron · Windows / macOS，复用 web/)
+├── android/                # Android 原生客户端 (Kotlin + Jetpack Compose)
+├── desktop/                # 桌面端客户端 (Electron · Windows / macOS，内置 renderer/)
 └── ios/                    # [规划中] iOS 原生客户端 (Swift + SwiftUI)
 ```
 

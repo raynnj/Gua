@@ -5,24 +5,34 @@
 
   interface Props {
     open: boolean;
-    whipUrl: string | null;
+    getFreshWhipUrl: () => string | null;
     isBroadcasting: boolean;
     onToggleBroadcast: () => void;
   }
 
   let {
     open = $bindable(false),
-    whipUrl,
+    getFreshWhipUrl,
     isBroadcasting,
     onToggleBroadcast,
   }: Props = $props();
 
+  let whipUrl = $state<string | null>(null);
   let copied = $state(false);
 
+  $effect(() => {
+    if (open) {
+      whipUrl = getFreshWhipUrl();
+      copied = false;
+    }
+  });
+
   async function handleCopy() {
-    if (!whipUrl) return;
+    const fresh = getFreshWhipUrl();
+    if (!fresh) return;
+    whipUrl = fresh;
     try {
-      await navigator.clipboard.writeText(whipUrl);
+      await navigator.clipboard.writeText(fresh);
       copied = true;
       setTimeout(() => {
         copied = false;

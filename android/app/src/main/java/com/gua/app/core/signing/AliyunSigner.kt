@@ -89,6 +89,10 @@ object AliyunSigner {
         expireAtSeconds: Long = (System.currentTimeMillis() / 1000L) + 3600L,
         rand: String = "0"
     ): String {
+        val domain = pushDomain
+            .trim()
+            .replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
+            .trimEnd('/')
         val uri = "/$appName/$streamName"
         val signedKey = computeLiveTypeAAuthKey(
             uri = uri,
@@ -96,7 +100,7 @@ object AliyunSigner {
             expireAtSeconds = expireAtSeconds,
             rand = rand
         )
-        return "https://$pushDomain$uri?auth_key=$signedKey"
+        return "https://$domain$uri?auth_key=$signedKey"
     }
 
     /**
@@ -110,6 +114,10 @@ object AliyunSigner {
         expireAtSeconds: Long = (System.currentTimeMillis() / 1000L) + 3600L,
         rand: String = "0"
     ): String {
+        val domain = playDomain
+            .trim()
+            .replace(Regex("^(artc|https?)://", RegexOption.IGNORE_CASE), "")
+            .trimEnd('/')
         val uri = "/$appName/$streamName"
         val signedKey = computeLiveTypeAAuthKey(
             uri = uri,
@@ -117,7 +125,7 @@ object AliyunSigner {
             expireAtSeconds = expireAtSeconds,
             rand = rand
         )
-        return "artc://$playDomain$uri?auth_key=$signedKey"
+        return "artc://$domain$uri?auth_key=$signedKey"
     }
 
     internal fun sha256Hex(input: String): String = digestHex("SHA-256", input)

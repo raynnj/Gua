@@ -31,6 +31,7 @@ class VoiceKeepAliveService : Service() {
             }
             ACTION_LEAVE_ROOM -> {
                 onLeaveRoomAction?.invoke()
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -132,10 +133,7 @@ class VoiceKeepAliveService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, VoiceKeepAliveService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            context.stopService(Intent(context, VoiceKeepAliveService::class.java))
         }
     }
 }

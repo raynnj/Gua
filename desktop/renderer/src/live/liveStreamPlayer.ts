@@ -19,9 +19,24 @@ export class AliRtsWebLivePlayer implements LiveStreamPlayer {
   private videoEl: HTMLVideoElement | null = null;
   private volume = 0.7;
   private muted = false;
+  private playSeq = 0;
+
+  private disposeClient(client: RtsClient): void {
+    try {
+      client.unsubscribe();
+    } catch {
+      // ignore unsubscribe errors
+    }
+    try {
+      client.dispose();
+    } catch {
+      // ignore dispose errors
+    }
+  }
 
   async play(url: string, videoElement: HTMLVideoElement): Promise<void> {
     this.stop();
+    const seq = ++this.playSeq;
     this.videoEl = videoElement;
     videoElement.muted = this.muted;
     videoElement.volume = this.muted ? 0 : this.volume;
@@ -31,27 +46,27 @@ export class AliRtsWebLivePlayer implements LiveStreamPlayer {
 
     try {
       const remoteStream = await client.subscribe(url);
+      if (this.playSeq !== seq || this.client !== client) {
+        this.disposeClient(client);
+        return;
+      }
       remoteStream.play(videoElement);
       videoElement.muted = this.muted;
       videoElement.volume = this.muted ? 0 : this.volume;
     } catch (err) {
-      this.stop();
+      if (this.playSeq === seq && this.client === client) {
+        this.stop();
+      } else {
+        this.disposeClient(client);
+      }
       throw err;
     }
   }
 
   stop(): void {
+    this.playSeq++;
     if (this.client) {
-      try {
-        this.client.unsubscribe();
-      } catch {
-        // ignore unsubscribe errors
-      }
-      try {
-        this.client.dispose();
-      } catch {
-        // ignore dispose errors
-      }
+      this.disposeClient(this.client);
       this.client = null;
     }
     if (this.videoEl) {

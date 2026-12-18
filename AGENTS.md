@@ -16,7 +16,7 @@
 
 ## 2. 多端 Monorepo 目录边界与演进原则
 
-项目当前仅实现 `android/`，但目录和契约必须天然支持后续无缝扩展 `web/` 和 `ios/`，且三端在同一房间内**必须 100% 协议互通**：
+项目采用多端 Monorepo 结构，当前包含 `android/` 与 `desktop/`（Windows / macOS Electron 客户端，渲染进程源码位于 `desktop/renderer/`），预留 `ios/`，且各端在同一房间内**必须 100% 协议互通**：
 
 ```text
 Gua/
@@ -29,10 +29,10 @@ Gua/
 ├── shared/                   # 跨端共享静态资源与协议测试样例
 │   ├── avatars/              # 8 套固定预设头像 SVG 源与 manifest.json (id: 0..7)
 │   ├── emojis/               # 自定义行内表情资源与 manifest.json (::code::)
-│   └── protocol-fixtures/    # 合法/边界报文 JSON 测试样例（三端单测共用）
-├── android/                  # [一期] Android 原生客户端 (Kotlin + Jetpack Compose + Room)
-├── web/                      # [二期预留] Web 客户端 (TypeScript + React + ARTC/RTS Web SDK)
-└── ios/                      # [三期预留] iOS 原生客户端 (Swift + SwiftUI + ARTC/RTS iOS SDK)
+│   └── protocol-fixtures/    # 合法/边界报文 JSON 测试样例（各端单测共用）
+├── android/                  # Android 原生客户端 (Kotlin + Jetpack Compose + Room)
+├── desktop/                  # Electron 桌面客户端 (main.cjs + renderer/ Svelte 5 + ARTC/RTS SDK)
+└── ios/                      # [预留] iOS 原生客户端 (Swift + SwiftUI + ARTC/RTS iOS SDK)
 ```
 
 **跨端约束**：

@@ -38,6 +38,32 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
   private savedVoiceVolume = 100;
   private deafened = false;
   private joined = false;
+  private joinSeq = 0;
+
+  private readonly onRemoteOffline = (userId: string) => {
+    this.listener?.onRemoteUserOffline(userId);
+  };
+
+  private readonly onDataChannelMsg = (uid: string, message: AliRtcDataChannelMsg) => {
+    if (!message?.data) return;
+    const bytes = new Uint8Array(message.data);
+    this.listener?.onDataChannelMessage(uid, bytes);
+  };
+
+  private readonly onAudioVolume = (speakers: Array<{ userId: string; volume: number }>) => {
+    const speakingUids = new Set<string>();
+    let localSpeaking = false;
+    for (const s of speakers ?? []) {
+      if (s.volume > 15) {
+        if (!s.userId || s.userId === '0') {
+          localSpeaking = true;
+        } else {
+          speakingUids.add(s.userId);
+        }
+      }
+    }
+    this.listener?.onSpeakingUsersChanged(speakingUids, localSpeaking);
+  };
 
   async joinRoom(params: {
     base64Token: string;
@@ -46,11 +72,13 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
     initialVoiceVolume: number;
     listener: RtcVoiceListener;
   }): Promise<void> {
+    const seq = ++this.joinSeq;
     this.listener = params.listener;
     this.savedVoiceVolume = Math.max(0, Math.min(100, Math.round(params.initialVoiceVolume)));
     this.deafened = false;
 
     const support = await AliRtcEngine.isSupported();
+    if (this.joinSeq !== seq) return;
     if (!support.support) {
       params.listener.onJoinResult(false, '当前浏览器不支持实时语音，请使用最新版 Chrome / Edge / Safari');
       return;
@@ -59,6 +87,7 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
     const rtc = this.ensureEngine();
     rtc.setChannelProfile(AliRtcSdkChannelProfile.AliRtcSdkInteractiveLive);
     await rtc.setClientRole(AliRtcSdkClientRole.AliRtcSdkInteractive);
+    if (this.joinSeq !== seq) return;
     rtc.setAudioOnlyMode(true);
 
     // 必须在 joinChannel 前开启双向自定义消息通道（DataChannel）
@@ -76,10 +105,19 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
 
     try {
       await rtc.joinChannel(params.base64Token, params.displayName);
+      if (this.joinSeq !== seq) {
+        try {
+          await rtc.leaveChannel();
+        } catch {
+          // ignore stale leave errors
+        }
+        return;
+      }
       this.joined = true;
       rtc.muteLocalMic(!params.initialMicEnabled);
       params.listener.onJoinResult(true);
     } catch (err) {
+      if (this.joinSeq !== seq) return;
       this.joined = false;
       const msg = err instanceof Error ? err.message : '进房失败';
       params.listener.onJoinResult(false, msg);
@@ -87,7 +125,9 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
   }
 
   async leaveRoom(): Promise<void> {
+    this.joinSeq++;
     this.joined = false;
+    this.listener = null;
     const rtc = this.engine;
     if (rtc) {
       try {
@@ -96,7 +136,6 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
         // ignore leave errors
       }
     }
-    this.listener = null;
   }
 
   setMicMuted(muted: boolean): void {
@@ -133,6 +172,13 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
     await this.leaveRoom();
     if (this.engine) {
       try {
+        this.engine.off('remoteUserOffLineNotify', this.onRemoteOffline);
+        this.engine.off('dataChannelMsg', this.onDataChannelMsg);
+        this.engine.off('audioVolume', this.onAudioVolume);
+      } catch {
+        // ignore listener cleanup errors
+      }
+      try {
         this.engine.destroy();
       } catch {
         // ignore destroy errors
@@ -145,30 +191,9 @@ export class AliRtcWebVoiceEngine implements RtcVoiceEngine {
     if (this.engine) return this.engine;
     const rtc = AliRtcEngine.getInstance();
 
-    rtc.on('remoteUserOffLineNotify', (userId: string) => {
-      this.listener?.onRemoteUserOffline(userId);
-    });
-
-    rtc.on('dataChannelMsg', (uid: string, message: AliRtcDataChannelMsg) => {
-      if (!message?.data) return;
-      const bytes = new Uint8Array(message.data);
-      this.listener?.onDataChannelMessage(uid, bytes);
-    });
-
-    rtc.on('audioVolume', (speakers: Array<{ userId: string; volume: number }>) => {
-      const speakingUids = new Set<string>();
-      let localSpeaking = false;
-      for (const s of speakers ?? []) {
-        if (s.volume > 15) {
-          if (!s.userId || s.userId === '0') {
-            localSpeaking = true;
-          } else {
-            speakingUids.add(s.userId);
-          }
-        }
-      }
-      this.listener?.onSpeakingUsersChanged(speakingUids, localSpeaking);
-    });
+    rtc.on('remoteUserOffLineNotify', this.onRemoteOffline);
+    rtc.on('dataChannelMsg', this.onDataChannelMsg);
+    rtc.on('audioVolume', this.onAudioVolume);
 
     this.engine = rtc;
     return rtc;

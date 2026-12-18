@@ -19,7 +19,7 @@
     "paths": {
       "@/*": ["./src/*"],
       "$lib/*": ["./src/lib/*"],
-      "@shared/*": ["../shared/*"]
+      "@shared/*": ["../../shared/*"]
     }
   },
   "include": ["src/**/*.ts", "src/**/*.svelte", "vite.config.ts"]

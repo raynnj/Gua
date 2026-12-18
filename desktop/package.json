@@ -5,12 +5,14 @@
   "description": "Gua 私有语音开黑与超低延时游戏直播桌面客户端",
   "main": "main.cjs",
   "scripts": {
-    "build:web": "npm --prefix ../web run build",
+    "build:renderer": "npm --prefix renderer run build",
+    "typecheck": "npm --prefix renderer run typecheck",
+    "test": "npm --prefix renderer run test",
     "start": "electron .",
     "dev": "GUA_DEV_URL=http://localhost:5173 electron .",
-    "pack:win": "npm run build:web && electron-builder --win --config electron-builder.yml --publish never",
-    "pack:mac": "npm run build:web && electron-builder --mac --arm64 --config electron-builder.yml --publish never",
-    "pack:dir": "npm run build:web && electron-builder --dir --config electron-builder.yml --publish never"
+    "pack:win": "npm run build:renderer && electron-builder --win --config electron-builder.yml --publish never",
+    "pack:mac": "npm run build:renderer && electron-builder --mac --arm64 --config electron-builder.yml --publish never",
+    "pack:dir": "npm run build:renderer && electron-builder --dir --config electron-builder.yml --publish never"
   },
   "devDependencies": {
     "electron": "^35.1.5",

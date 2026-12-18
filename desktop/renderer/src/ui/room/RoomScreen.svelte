@@ -386,7 +386,7 @@
               type="text"
               onpaste={handlePaste}
               onkeydown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                   e.preventDefault();
                   void handleSend();
                 }
@@ -488,7 +488,7 @@
   <!-- 房内 OBS 开播弹窗 -->
   <ObsStreamModal
     bind:open={obsOpen}
-    whipUrl={store.whipPushUrl}
+    getFreshWhipUrl={() => store.buildFreshWhipPushUrl()}
     isBroadcasting={store.isBroadcastingLive}
     onToggleBroadcast={() => store.toggleBroadcast()}
   />

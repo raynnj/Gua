@@ -42,25 +42,31 @@ if (!gotSingleLock) {
 let mainWindow = null;
 let isClosingCleanly = false;
 
-function resolveWebDistDir() {
+function resolveRendererDistDir() {
   if (app.isPackaged) {
-    return path.join(process.resourcesPath, 'web-dist');
+    return path.join(process.resourcesPath, 'renderer-dist');
   }
-  return path.resolve(__dirname, '../web/dist');
+  return path.resolve(__dirname, 'renderer/dist');
 }
 
 function registerAppProtocol() {
-  const distDir = resolveWebDistDir();
+  const distDir = path.resolve(resolveRendererDistDir());
   protocol.handle(APP_SCHEME, (request) => {
     const url = new URL(request.url);
-    let pathname = decodeURIComponent(url.pathname || '/');
+    let pathname = '/';
+    try {
+      pathname = decodeURIComponent(url.pathname || '/');
+    } catch {
+      pathname = '/index.html';
+    }
     if (pathname === '/' || pathname === '') {
       pathname = '/index.html';
     }
 
-    const safeRel = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
-    let filePath = path.join(distDir, safeRel);
-    if (!filePath.startsWith(distDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    const safeRel = path.normalize(pathname).replace(/^([/\\]*\.\.[/\\])+/, '').replace(/^[/\\]+/, '');
+    let filePath = path.resolve(distDir, safeRel);
+    const rel = path.relative(distDir, filePath);
+    if (rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
       filePath = path.join(distDir, 'index.html');
     }
     return net.fetch(pathToFileURL(filePath).toString());
@@ -92,7 +98,14 @@ function setupPermissions() {
   });
 
   defaultSession.setPermissionRequestHandler(async (_webContents, permission, callback, details) => {
-    const origin = details.requestingUrl ? new URL(details.requestingUrl).origin : '';
+    let origin = '';
+    if (details.requestingUrl) {
+      try {
+        origin = new URL(details.requestingUrl).origin;
+      } catch {
+        origin = '';
+      }
+    }
     if (!allowedOrigins.has(origin) || !allowedPermissions.has(permission)) {
       callback(false);
       return;
@@ -221,19 +234,24 @@ function createMainWindow() {
     event.preventDefault();
     isClosingCleanly = true;
 
+    const onReadyToClose = (ipcEvent) => {
+      if (ipcEvent.sender !== win.webContents) return;
+      cleanupAndDestroy();
+    };
+
     const forceTimer = setTimeout(() => {
-      if (!win.isDestroyed()) {
-        win.destroy();
-      }
+      cleanupAndDestroy();
     }, 1500);
 
-    ipcMain.once('gua:ready-to-close', () => {
+    function cleanupAndDestroy() {
       clearTimeout(forceTimer);
+      ipcMain.removeListener('gua:ready-to-close', onReadyToClose);
       if (!win.isDestroyed()) {
         win.destroy();
       }
-    });
+    }
 
+    ipcMain.on('gua:ready-to-close', onReadyToClose);
     win.webContents.send('gua:prepare-close');
   });
 
@@ -251,26 +269,28 @@ function createMainWindow() {
   mainWindow = win;
 }
 
-app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-  }
-});
-
-app.whenReady().then(() => {
-  registerAppProtocol();
-  setupPermissions();
-  setupAppMenu();
-  createMainWindow();
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createMainWindow();
+if (gotSingleLock) {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
     }
   });
-});
 
-app.on('window-all-closed', () => {
-  app.quit();
-});
+  app.whenReady().then(() => {
+    registerAppProtocol();
+    setupPermissions();
+    setupAppMenu();
+    createMainWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createMainWindow();
+      }
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    app.quit();
+  });
+}

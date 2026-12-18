@@ -14,10 +14,10 @@ class AliRtcVoiceEngine(
     private val context: Context
 ) : RtcVoiceEngine {
 
-    private var engine: AliRtcEngine? = null
-    private var listener: RtcVoiceListener? = null
-    private var savedVoiceVolume: Int = 100
-    private var isDeafened: Boolean = false
+    @Volatile private var engine: AliRtcEngine? = null
+    @Volatile private var listener: RtcVoiceListener? = null
+    @Volatile private var savedVoiceVolume: Int = 100
+    @Volatile private var isDeafened: Boolean = false
 
     override fun joinRoom(
         base64Token: String,
