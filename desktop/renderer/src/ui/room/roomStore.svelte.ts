@@ -307,14 +307,17 @@ export class GuaRoomStore {
     });
     this.sync = sync;
 
-    const token = isArtcConfigured(this.config)
-      ? await buildArtcBase64Token({
-          appId: this.config.artcAppId,
-          appKey: this.config.artcAppKey,
-          channelId: cleanRoom,
-          userId: this.profile.uid,
-        })
-      : 'local-preview-token';
+    const buildFreshToken = () =>
+      isArtcConfigured(this.config)
+        ? buildArtcBase64Token({
+            appId: this.config.artcAppId,
+            appKey: this.config.artcAppKey,
+            channelId: cleanRoom,
+            userId: this.profile.uid,
+          })
+        : Promise.resolve('local-preview-token');
+
+    const token = await buildFreshToken();
     if (this.roomSessionSeq !== sessionSeq) {
       await engine.release();
       return;
@@ -322,6 +325,7 @@ export class GuaRoomStore {
 
     await engine.joinRoom({
       base64Token: token,
+      refreshToken: buildFreshToken,
       displayName: cleanName,
       initialMicEnabled: this.profile.joinMicEnabled,
       initialVoiceVolume: this.profile.voiceVolume,
@@ -332,6 +336,15 @@ export class GuaRoomStore {
             sync.start();
           } else {
             this.showToast(msg || '进入房间失败');
+          }
+        },
+        onConnectionStateChanged: (state, msg) => {
+          if (this.roomSessionSeq !== sessionSeq) return;
+          if (msg) {
+            this.showToast(msg);
+          }
+          if (state === 'reconnected') {
+            sync.start();
           }
         },
         onRemoteUserOffline: (uid) => {

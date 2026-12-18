@@ -34,6 +34,9 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
+// 允许语音房远端音频与直播在无额外点击手势时自动播放，避免队友后进房时静音
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
 const gotSingleLock = app.requestSingleInstanceLock();
 if (!gotSingleLock) {
   app.quit();
@@ -86,17 +89,25 @@ function setupPermissions() {
   const allowedPermissions = new Set([
     'media',
     'audioCapture',
+    'microphone',
+    'speaker-selection',
     'clipboard-read',
     'clipboard-sanitized-write',
     'fullscreen',
   ]);
 
+  // 注意：Node.js 对自定义协议（如 gua://）的 new URL(...).origin 会返回字符串 "null"，
+  // 必须使用 protocol + '//' + host 提取真实源，否则麦克风权限会被一律误拒！
   const normalizeOrigin = (value) => {
     if (!value || typeof value !== 'string') return '';
     try {
-      return new URL(value).origin;
+      const parsed = new URL(value);
+      if (parsed.protocol && parsed.host) {
+        return `${parsed.protocol}//${parsed.host}`.toLowerCase();
+      }
+      return '';
     } catch {
-      return value.replace(/\/+$/, '');
+      return value.replace(/\/+$/, '').toLowerCase();
     }
   };
 
@@ -114,7 +125,7 @@ function setupPermissions() {
       return;
     }
 
-    if ((permission === 'media' || permission === 'audioCapture') && process.platform === 'darwin') {
+    if ((permission === 'media' || permission === 'audioCapture' || permission === 'microphone') && process.platform === 'darwin') {
       try {
         const status = systemPreferences.getMediaAccessStatus('microphone');
         if (status !== 'granted') {
@@ -198,23 +209,26 @@ function createMainWindow() {
     win.show();
   });
 
-  const allowedNavOrigins = new Set([APP_ORIGIN]);
-  if (DEV_URL) {
+  const normalizeNavOrigin = (value) => {
+    if (!value || typeof value !== 'string') return '';
     try {
-      allowedNavOrigins.add(new URL(DEV_URL).origin);
+      const parsed = new URL(value);
+      return parsed.protocol && parsed.host ? `${parsed.protocol}//${parsed.host}`.toLowerCase() : '';
     } catch {
-      // ignore invalid DEV_URL
+      return '';
     }
+  };
+
+  const allowedNavOrigins = new Set([APP_ORIGIN.toLowerCase()]);
+  if (DEV_URL) {
+    const devOrigin = normalizeNavOrigin(DEV_URL);
+    if (devOrigin) allowedNavOrigins.add(devOrigin);
   }
 
   // 锁定窗口只能停留在本应用本地源，禁止页面跳转到任何外部网页
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    try {
-      const origin = new URL(targetUrl).origin;
-      if (allowedNavOrigins.has(origin)) return;
-    } catch {
-      // fall through and block
-    }
+    const origin = normalizeNavOrigin(targetUrl);
+    if (origin && allowedNavOrigins.has(origin)) return;
     event.preventDefault();
     if (targetUrl.startsWith('https://') || targetUrl.startsWith('http://')) {
       void shell.openExternal(targetUrl);
