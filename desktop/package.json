@@ -15,7 +15,7 @@
     "pack:dir": "npm run build:renderer && electron-builder --dir --config electron-builder.yml --publish never"
   },
   "devDependencies": {
-    "electron": "^35.1.5",
-    "electron-builder": "^26.0.12"
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.1"
   }
 }
