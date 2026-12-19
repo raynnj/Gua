@@ -7,7 +7,7 @@ public final class AliRtsLivePlayer: LiveStreamPlayer {
     public init() {}
 
     public func attachView(_ view: PlatformView?) {
-        bridge.attachView(view)
+        bridge.attach(view)
     }
 
     public func start(url: String, volume: Float, muted: Bool) {
