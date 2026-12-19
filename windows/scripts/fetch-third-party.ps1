@@ -17,11 +17,12 @@ if ([string]::IsNullOrWhiteSpace($RtsSdkUrl)) {
     $RtsSdkUrl = "https://alivc-demo-cms.alicdn.com/versionProduct/sourceCode/rts/2.5.0/Windows_rts_sdk_version2.5.0_date22.0901.zip"
 }
 # 2. 仅需 FFmpeg 共享开发库（avcodec/avutil/swscale/swresample 的头文件、.lib 与 .dll），无需打包 ffmpeg.exe
+$FfmpegFallbackUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip"
 if ([string]::IsNullOrWhiteSpace($FfmpegSdkUrl)) {
-    $FfmpegSdkUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip"
+    $FfmpegSdkUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip"
 }
 
-function Fetch-And-Extract([string]$Name, [string]$Url, [string]$DestDir) {
+function Fetch-And-Extract([string]$Name, [string]$Url, [string]$DestDir, [string]$FallbackUrl = "") {
     if ([string]::IsNullOrWhiteSpace($Url)) {
         Write-Host "[$Name] URL 未配置，跳过下载。"
         return
@@ -32,7 +33,16 @@ function Fetch-And-Extract([string]$Name, [string]$Url, [string]$DestDir) {
     if (Test-Path $DestDir) { Remove-Item -Recurse -Force $DestDir }
 
     Write-Host "[$Name] Downloading $Url ..."
-    Invoke-WebRequest -Uri $Url -OutFile $tmpZip -UseBasicParsing
+    try {
+        Invoke-WebRequest -Uri $Url -OutFile $tmpZip -UseBasicParsing
+    } catch {
+        if (-not [string]::IsNullOrWhiteSpace($FallbackUrl) -and $FallbackUrl -ne $Url) {
+            Write-Warning "[$Name] Primary URL failed ($($_.Exception.Message)), trying fallback $FallbackUrl ..."
+            Invoke-WebRequest -Uri $FallbackUrl -OutFile $tmpZip -UseBasicParsing
+        } else {
+            throw
+        }
+    }
     Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
     New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
 
@@ -52,7 +62,7 @@ function Fetch-And-Extract([string]$Name, [string]$Url, [string]$DestDir) {
     Write-Host "[$Name] Ready at $DestDir"
 }
 
-Fetch-And-Extract -Name "ffmpeg" -Url $FfmpegSdkUrl -DestDir (Join-Path $ThirdParty "ffmpeg")
+Fetch-And-Extract -Name "ffmpeg" -Url $FfmpegSdkUrl -DestDir (Join-Path $ThirdParty "ffmpeg") -FallbackUrl $FfmpegFallbackUrl
 Fetch-And-Extract -Name "artc"   -Url $ArtcSdkUrl   -DestDir (Join-Path $ThirdParty "artc")
 Fetch-And-Extract -Name "rts"    -Url $RtsSdkUrl    -DestDir (Join-Path $ThirdParty "rts")
 
