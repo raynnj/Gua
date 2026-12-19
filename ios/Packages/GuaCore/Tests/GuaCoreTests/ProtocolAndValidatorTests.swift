@@ -130,7 +130,8 @@ final class ProtocolAndValidatorTests: XCTestCase {
         var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         for _ in 0..<8 {
             let candidate = dir.appendingPathComponent("shared")
-            if FileManager.default.fileExists(atPath: candidate.path) {
+            let marker = candidate.appendingPathComponent("avatars/manifest.json")
+            if FileManager.default.fileExists(atPath: marker.path) {
                 return candidate
             }
             dir = dir.deletingLastPathComponent()
