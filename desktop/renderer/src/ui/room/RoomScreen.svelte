@@ -309,18 +309,25 @@
         </div>
       {/if}
 
-      <!-- 自定义表情选择器 -->
+      <!-- 自定义动图表情选择器（纯图标网格，无文字说明） -->
       {#if emojiOpen}
-        <div class="shrink-0 px-4 py-2.5 bg-card border-t border-white/[0.07]">
-          <div class="max-w-3xl mx-auto flex items-center gap-2 flex-wrap">
+        <div class="shrink-0 px-3 py-2.5 bg-card border-t border-white/[0.07]">
+          <div
+            class="max-w-3xl mx-auto max-h-[216px] overflow-y-auto gua-scroll grid grid-cols-8 sm:grid-cols-10 gap-1 pr-1"
+          >
             {#each CUSTOM_EMOJIS as emoji (emoji.code)}
               <button
                 type="button"
                 onclick={() => handleInsertEmoji(emoji.code)}
-                class="px-2.5 py-1.5 rounded-xl bg-secondary hover:bg-accent flex items-center gap-1.5 text-xs text-slate-300 transition cursor-pointer"
+                aria-label={emoji.code}
+                class="group aspect-square rounded-xl hover:bg-white/[0.08] active:scale-95 flex items-center justify-center transition cursor-pointer"
               >
-                <img src={emoji.src} alt={emoji.label} class="w-5 h-5 object-contain" />
-                <span>{emoji.label}</span>
+                <img
+                  src={emoji.src}
+                  alt={emoji.code}
+                  loading="lazy"
+                  class="w-8 h-8 object-contain select-none transition-transform duration-150 group-hover:scale-115"
+                />
               </button>
             {/each}
           </div>

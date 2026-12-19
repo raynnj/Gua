@@ -134,7 +134,7 @@ class RoomSyncEngine(
             current + (packet.uid to PeerState(
                 uid = packet.uid,
                 name = data.name,
-                avatar = data.avatar.coerceIn(0, 7),
+                avatar = data.avatar.coerceIn(0, AvatarSpec.MAX_AVATAR_ID),
                 joinedAt = data.joinedAt,
                 liveStream = data.liveStream?.takeIf { it.isNotBlank() },
                 lastSeenAt = now,

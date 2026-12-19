@@ -3,6 +3,7 @@ package com.gua.app.core.storage
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.gua.app.core.protocol.AvatarSpec
 import com.gua.app.core.protocol.ChatItem
 import com.gua.app.core.protocol.JsonPacketCodec
 import kotlinx.serialization.encodeToString
@@ -43,7 +44,7 @@ data class LocalMessageEntity(
             roomId = roomId,
             senderUid = item.uid,
             senderName = item.name,
-            senderAvatar = item.avatar.coerceIn(0, 7),
+            senderAvatar = item.avatar.coerceIn(0, AvatarSpec.MAX_AVATAR_ID),
             type = item.type,
             bodyJson = json.encodeToString(item.body),
             timestamp = item.ts

@@ -1,4 +1,6 @@
 export const PROTOCOL_VERSION = 1;
+export const AVATAR_COUNT = 36;
+export const MAX_AVATAR_ID = AVATAR_COUNT - 1;
 
 export const PacketKinds = {
   PRESENCE: 'presence',

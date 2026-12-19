@@ -1,3 +1,5 @@
+import { MAX_AVATAR_ID } from '../protocol/protocolModels';
+
 export interface UserProfile {
   uid: string;
   nickname: string;
@@ -31,7 +33,13 @@ export function loadUserProfile(): UserProfile {
         return {
           uid: parsed.uid,
           nickname: typeof parsed.nickname === 'string' && parsed.nickname.trim() ? parsed.nickname : '好友',
-          avatarId: typeof parsed.avatarId === 'number' && parsed.avatarId >= 0 && parsed.avatarId <= 7 ? parsed.avatarId : 3,
+          avatarId:
+            typeof parsed.avatarId === 'number' &&
+            Number.isInteger(parsed.avatarId) &&
+            parsed.avatarId >= 0 &&
+            parsed.avatarId <= MAX_AVATAR_ID
+              ? parsed.avatarId
+              : 3,
           joinMicEnabled: typeof parsed.joinMicEnabled === 'boolean' ? parsed.joinMicEnabled : true,
           liveVolume: typeof parsed.liveVolume === 'number' ? Math.min(1, Math.max(0, parsed.liveVolume)) : 0.7,
           voiceVolume: typeof parsed.voiceVolume === 'number' ? Math.min(100, Math.max(0, parsed.voiceVolume)) : 100,

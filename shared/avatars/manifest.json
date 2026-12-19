@@ -1,13 +1,319 @@
 {
-  "version": 1,
+  "version": 2,
+  "categories": [
+    {
+      "id": "all",
+      "label": "全部"
+    },
+    {
+      "id": "animals",
+      "label": "萌宠"
+    },
+    {
+      "id": "personas",
+      "label": "人物"
+    },
+    {
+      "id": "fantasy",
+      "label": "奇幻"
+    },
+    {
+      "id": "food",
+      "label": "美食"
+    },
+    {
+      "id": "vibes",
+      "label": "潮玩"
+    }
+  ],
   "avatars": [
-    { "id": 0, "key": "orange_cat", "label": "橘猫", "file": "avatar_0.svg", "bg": "#FFEDD5" },
-    { "id": 1, "key": "shiba", "label": "柴犬", "file": "avatar_1.svg", "bg": "#FEF9C3" },
-    { "id": 2, "key": "cool_frog", "label": "墨镜青蛙", "file": "avatar_2.svg", "bg": "#DCFCE7" },
-    { "id": 3, "key": "gamer_bear", "label": "耳机小熊", "file": "avatar_3.svg", "bg": "#F3E8FF" },
-    { "id": 4, "key": "astronaut", "label": "宇航员", "file": "avatar_4.svg", "bg": "#1E1B4B" },
-    { "id": 5, "key": "penguin", "label": "企鹅", "file": "avatar_5.svg", "bg": "#E0F2FE" },
-    { "id": 6, "key": "ghost", "label": "小幽灵", "file": "avatar_6.svg", "bg": "#312E81" },
-    { "id": 7, "key": "fox", "label": "樱花狐狸", "file": "avatar_7.svg", "bg": "#FFE4E6" }
+    {
+      "id": 0,
+      "key": "orange_cat",
+      "label": "橘猫",
+      "category": "animals",
+      "file": "avatar_0.svg",
+      "bg": "#FFEDD5"
+    },
+    {
+      "id": 1,
+      "key": "shiba",
+      "label": "柴犬",
+      "category": "animals",
+      "file": "avatar_1.svg",
+      "bg": "#FEF9C3"
+    },
+    {
+      "id": 2,
+      "key": "cool_frog",
+      "label": "墨镜青蛙",
+      "category": "animals",
+      "file": "avatar_2.svg",
+      "bg": "#DCFCE7"
+    },
+    {
+      "id": 3,
+      "key": "gamer_bear",
+      "label": "耳机小熊",
+      "category": "animals",
+      "file": "avatar_3.svg",
+      "bg": "#F3E8FF"
+    },
+    {
+      "id": 4,
+      "key": "astronaut",
+      "label": "宇航员",
+      "category": "personas",
+      "file": "avatar_4.svg",
+      "bg": "#1E1B4B"
+    },
+    {
+      "id": 5,
+      "key": "penguin",
+      "label": "企鹅",
+      "category": "animals",
+      "file": "avatar_5.svg",
+      "bg": "#E0F2FE"
+    },
+    {
+      "id": 6,
+      "key": "ghost",
+      "label": "小幽灵",
+      "category": "fantasy",
+      "file": "avatar_6.svg",
+      "bg": "#312E81"
+    },
+    {
+      "id": 7,
+      "key": "fox",
+      "label": "樱花狐狸",
+      "category": "animals",
+      "file": "avatar_7.svg",
+      "bg": "#FFE4E6"
+    },
+    {
+      "id": 8,
+      "key": "cyber_punk",
+      "label": "赛博酷客",
+      "category": "personas",
+      "file": "avatar_8.svg",
+      "bg": "#0F172A"
+    },
+    {
+      "id": 9,
+      "key": "knight",
+      "label": "铁甲骑士",
+      "category": "personas",
+      "file": "avatar_9.svg",
+      "bg": "#1E293B"
+    },
+    {
+      "id": 10,
+      "key": "wizard",
+      "label": "星空法师",
+      "category": "personas",
+      "file": "avatar_10.svg",
+      "bg": "#2E1065"
+    },
+    {
+      "id": 11,
+      "key": "ninja",
+      "label": "暗影忍者",
+      "category": "personas",
+      "file": "avatar_11.svg",
+      "bg": "#18181B"
+    },
+    {
+      "id": 12,
+      "key": "pirate",
+      "label": "航海船长",
+      "category": "personas",
+      "file": "avatar_12.svg",
+      "bg": "#0C4A6E"
+    },
+    {
+      "id": 13,
+      "key": "chef",
+      "label": "甜点主厨",
+      "category": "personas",
+      "file": "avatar_13.svg",
+      "bg": "#FFF1F2"
+    },
+    {
+      "id": 14,
+      "key": "detective",
+      "label": "大侦探",
+      "category": "personas",
+      "file": "avatar_14.svg",
+      "bg": "#FEF3C7"
+    },
+    {
+      "id": 15,
+      "key": "lofi_girl",
+      "label": "耳机少女",
+      "category": "personas",
+      "file": "avatar_15.svg",
+      "bg": "#FCE7F3"
+    },
+    {
+      "id": 16,
+      "key": "retro_robot",
+      "label": "复古机器人",
+      "category": "fantasy",
+      "file": "avatar_16.svg",
+      "bg": "#0F172A"
+    },
+    {
+      "id": 17,
+      "key": "alien",
+      "label": "外星访客",
+      "category": "fantasy",
+      "file": "avatar_17.svg",
+      "bg": "#064E3B"
+    },
+    {
+      "id": 18,
+      "key": "slime",
+      "label": "蓝莓史莱姆",
+      "category": "fantasy",
+      "file": "avatar_18.svg",
+      "bg": "#DBEAFE"
+    },
+    {
+      "id": 19,
+      "key": "dragon",
+      "label": "翡翠小龙",
+      "category": "fantasy",
+      "file": "avatar_19.svg",
+      "bg": "#ECFCCB"
+    },
+    {
+      "id": 20,
+      "key": "pumpkin",
+      "label": "万圣南瓜",
+      "category": "fantasy",
+      "file": "avatar_20.svg",
+      "bg": "#3B0764"
+    },
+    {
+      "id": 21,
+      "key": "neon_skull",
+      "label": "霓虹骷髅",
+      "category": "fantasy",
+      "file": "avatar_21.svg",
+      "bg": "#111827"
+    },
+    {
+      "id": 22,
+      "key": "ramen",
+      "label": "豚骨拉面",
+      "category": "food",
+      "file": "avatar_22.svg",
+      "bg": "#FEF3C7"
+    },
+    {
+      "id": 23,
+      "key": "boba_tea",
+      "label": "珍珠奶茶",
+      "category": "food",
+      "file": "avatar_23.svg",
+      "bg": "#FFEDD5"
+    },
+    {
+      "id": 24,
+      "key": "burger",
+      "label": "芝士汉堡",
+      "category": "food",
+      "file": "avatar_24.svg",
+      "bg": "#FEF9C3"
+    },
+    {
+      "id": 25,
+      "key": "sushi",
+      "label": "三文鱼寿司",
+      "category": "food",
+      "file": "avatar_25.svg",
+      "bg": "#E0F2FE"
+    },
+    {
+      "id": 26,
+      "key": "strawberry_cake",
+      "label": "草莓蛋糕",
+      "category": "food",
+      "file": "avatar_26.svg",
+      "bg": "#FFE4E6"
+    },
+    {
+      "id": 27,
+      "key": "avocado",
+      "label": "元气牛油果",
+      "category": "food",
+      "file": "avatar_27.svg",
+      "bg": "#DCFCE7"
+    },
+    {
+      "id": 28,
+      "key": "gamepad",
+      "label": "游戏手柄",
+      "category": "vibes",
+      "file": "avatar_28.svg",
+      "bg": "#1E1B4B"
+    },
+    {
+      "id": 29,
+      "key": "vinyl",
+      "label": "黑胶唱片",
+      "category": "vibes",
+      "file": "avatar_29.svg",
+      "bg": "#18181B"
+    },
+    {
+      "id": 30,
+      "key": "potion",
+      "label": "魔法药水",
+      "category": "vibes",
+      "file": "avatar_30.svg",
+      "bg": "#1E1B4B"
+    },
+    {
+      "id": 31,
+      "key": "camera",
+      "label": "复古相机",
+      "category": "vibes",
+      "file": "avatar_31.svg",
+      "bg": "#F1F5F9"
+    },
+    {
+      "id": 32,
+      "key": "sakura_moon",
+      "label": "樱月夜景",
+      "category": "vibes",
+      "file": "avatar_32.svg",
+      "bg": "#172554"
+    },
+    {
+      "id": 33,
+      "key": "sunset_wave",
+      "label": "落日山海",
+      "category": "vibes",
+      "file": "avatar_33.svg",
+      "bg": "#4C1D95"
+    },
+    {
+      "id": 34,
+      "key": "cactus",
+      "label": "墨镜仙人掌",
+      "category": "vibes",
+      "file": "avatar_34.svg",
+      "bg": "#FEF9C3"
+    },
+    {
+      "id": 35,
+      "key": "crown",
+      "label": "黄金王冠",
+      "category": "vibes",
+      "file": "avatar_35.svg",
+      "bg": "#3B0764"
+    }
   ]
 }

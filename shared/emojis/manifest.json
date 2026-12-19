@@ -1,10 +1,416 @@
 {
-  "version": 1,
+  "version": 2,
   "syntax": "::([a-zA-Z0-9_-]{1,24})::",
+  "animated": true,
+  "attribution": "Animated emojis adapted from Google Noto Animated Emoji (CC BY 4.0 / SIL OFL 1.1)",
   "emojis": [
-    { "code": "heart", "label": "比心", "file": "heart.svg" },
-    { "code": "doge", "label": "狗头", "file": "doge.svg" },
-    { "code": "fire", "label": "燃起来", "file": "fire.svg" },
-    { "code": "gg", "label": "GG", "file": "gg.svg" }
+    {
+      "code": "grin",
+      "label": "大笑",
+      "file": "grin.webp",
+      "animated": true
+    },
+    {
+      "code": "joy",
+      "label": "笑哭",
+      "file": "joy.webp",
+      "animated": true
+    },
+    {
+      "code": "rofl",
+      "label": "笑死",
+      "file": "rofl.webp",
+      "animated": true
+    },
+    {
+      "code": "laugh",
+      "label": "哈哈",
+      "file": "laugh.webp",
+      "animated": true
+    },
+    {
+      "code": "grin_sweat",
+      "label": "汗笑",
+      "file": "grin_sweat.webp",
+      "animated": true
+    },
+    {
+      "code": "blush",
+      "label": "微笑",
+      "file": "blush.webp",
+      "animated": true
+    },
+    {
+      "code": "wink",
+      "label": "眨眼",
+      "file": "wink.webp",
+      "animated": true
+    },
+    {
+      "code": "chuckle",
+      "label": "偷笑",
+      "file": "chuckle.webp",
+      "animated": true
+    },
+    {
+      "code": "party",
+      "label": "庆祝",
+      "file": "party.webp",
+      "animated": true
+    },
+    {
+      "code": "star_struck",
+      "label": "星星眼",
+      "file": "star_struck.webp",
+      "animated": true
+    },
+    {
+      "code": "love",
+      "label": "比心脸",
+      "file": "love.webp",
+      "animated": true
+    },
+    {
+      "code": "heart_eyes",
+      "label": "花痴",
+      "file": "heart_eyes.webp",
+      "animated": true
+    },
+    {
+      "code": "kiss",
+      "label": "飞吻",
+      "file": "kiss.webp",
+      "animated": true
+    },
+    {
+      "code": "hug",
+      "label": "抱抱",
+      "file": "hug.webp",
+      "animated": true
+    },
+    {
+      "code": "relieved",
+      "label": "安心",
+      "file": "relieved.webp",
+      "animated": true
+    },
+    {
+      "code": "halo",
+      "label": "天使",
+      "file": "halo.webp",
+      "animated": true
+    },
+    {
+      "code": "cool",
+      "label": "酷",
+      "file": "cool.webp",
+      "animated": true
+    },
+    {
+      "code": "smirk",
+      "label": "坏笑",
+      "file": "smirk.webp",
+      "animated": true
+    },
+    {
+      "code": "yum",
+      "label": "馋",
+      "file": "yum.webp",
+      "animated": true
+    },
+    {
+      "code": "drool",
+      "label": "流口水",
+      "file": "drool.webp",
+      "animated": true
+    },
+    {
+      "code": "tongue",
+      "label": "吐舌",
+      "file": "tongue.webp",
+      "animated": true
+    },
+    {
+      "code": "zany",
+      "label": "滑稽",
+      "file": "zany.webp",
+      "animated": true
+    },
+    {
+      "code": "nerd",
+      "label": "眼镜",
+      "file": "nerd.webp",
+      "animated": true
+    },
+    {
+      "code": "money",
+      "label": "发财",
+      "file": "money.webp",
+      "animated": true
+    },
+    {
+      "code": "salute",
+      "label": "敬礼",
+      "file": "salute.webp",
+      "animated": true
+    },
+    {
+      "code": "nod",
+      "label": "点头",
+      "file": "nod.webp",
+      "animated": true
+    },
+    {
+      "code": "shake_head",
+      "label": "摇头",
+      "file": "shake_head.webp",
+      "animated": true
+    },
+    {
+      "code": "thinking",
+      "label": "思考",
+      "file": "thinking.webp",
+      "animated": true
+    },
+    {
+      "code": "eyebrow",
+      "label": "挑眉",
+      "file": "eyebrow.webp",
+      "animated": true
+    },
+    {
+      "code": "monocle",
+      "label": "审视",
+      "file": "monocle.webp",
+      "animated": true
+    },
+    {
+      "code": "shush",
+      "label": "嘘",
+      "file": "shush.webp",
+      "animated": true
+    },
+    {
+      "code": "zipper",
+      "label": "闭嘴",
+      "file": "zipper.webp",
+      "animated": true
+    },
+    {
+      "code": "peeking",
+      "label": "偷看",
+      "file": "peeking.webp",
+      "animated": true
+    },
+    {
+      "code": "flushed",
+      "label": "脸红",
+      "file": "flushed.webp",
+      "animated": true
+    },
+    {
+      "code": "melting",
+      "label": "融化",
+      "file": "melting.webp",
+      "animated": true
+    },
+    {
+      "code": "upside_down",
+      "label": "倒笑",
+      "file": "upside_down.webp",
+      "animated": true
+    },
+    {
+      "code": "grimace",
+      "label": "尬笑",
+      "file": "grimace.webp",
+      "animated": true
+    },
+    {
+      "code": "unamused",
+      "label": "嫌弃",
+      "file": "unamused.webp",
+      "animated": true
+    },
+    {
+      "code": "eye_roll",
+      "label": "白眼",
+      "file": "eye_roll.webp",
+      "animated": true
+    },
+    {
+      "code": "expressionless",
+      "label": "无语",
+      "file": "expressionless.webp",
+      "animated": true
+    },
+    {
+      "code": "exhale",
+      "label": "叹气",
+      "file": "exhale.webp",
+      "animated": true
+    },
+    {
+      "code": "yawn",
+      "label": "哈欠",
+      "file": "yawn.webp",
+      "animated": true
+    },
+    {
+      "code": "pleading",
+      "label": "委屈",
+      "file": "pleading.webp",
+      "animated": true
+    },
+    {
+      "code": "holding_tears",
+      "label": "忍泪",
+      "file": "holding_tears.webp",
+      "animated": true
+    },
+    {
+      "code": "happy_cry",
+      "label": "泪笑",
+      "file": "happy_cry.webp",
+      "animated": true
+    },
+    {
+      "code": "cry",
+      "label": "流泪",
+      "file": "cry.webp",
+      "animated": true
+    },
+    {
+      "code": "sob",
+      "label": "大哭",
+      "file": "sob.webp",
+      "animated": true
+    },
+    {
+      "code": "anxious",
+      "label": "冷汗",
+      "file": "anxious.webp",
+      "animated": true
+    },
+    {
+      "code": "scream",
+      "label": "尖叫",
+      "file": "scream.webp",
+      "animated": true
+    },
+    {
+      "code": "mind_blown",
+      "label": "炸裂",
+      "file": "mind_blown.webp",
+      "animated": true
+    },
+    {
+      "code": "shaking",
+      "label": "震撼",
+      "file": "shaking.webp",
+      "animated": true
+    },
+    {
+      "code": "dizzy",
+      "label": "晕了",
+      "file": "dizzy.webp",
+      "animated": true
+    },
+    {
+      "code": "woozy",
+      "label": "迷糊",
+      "file": "woozy.webp",
+      "animated": true
+    },
+    {
+      "code": "angry",
+      "label": "生气",
+      "file": "angry.webp",
+      "animated": true
+    },
+    {
+      "code": "rage",
+      "label": "暴怒",
+      "file": "rage.webp",
+      "animated": true
+    },
+    {
+      "code": "cursing",
+      "label": "骂人",
+      "file": "cursing.webp",
+      "animated": true
+    },
+    {
+      "code": "triumph",
+      "label": "傲娇",
+      "file": "triumph.webp",
+      "animated": true
+    },
+    {
+      "code": "hot",
+      "label": "热化",
+      "file": "hot.webp",
+      "animated": true
+    },
+    {
+      "code": "cold",
+      "label": "冻僵",
+      "file": "cold.webp",
+      "animated": true
+    },
+    {
+      "code": "sleep",
+      "label": "睡觉",
+      "file": "sleep.webp",
+      "animated": true
+    },
+    {
+      "code": "vomit",
+      "label": "吐了",
+      "file": "vomit.webp",
+      "animated": true
+    },
+    {
+      "code": "clown",
+      "label": "小丑",
+      "file": "clown.webp",
+      "animated": true
+    },
+    {
+      "code": "devil",
+      "label": "恶魔",
+      "file": "devil.webp",
+      "animated": true
+    },
+    {
+      "code": "skull",
+      "label": "骷髅",
+      "file": "skull.webp",
+      "animated": true
+    },
+    {
+      "code": "heart",
+      "label": "比心",
+      "file": "heart.webp",
+      "animated": true
+    },
+    {
+      "code": "fire",
+      "label": "燃起来",
+      "file": "fire.webp",
+      "animated": true
+    },
+    {
+      "code": "doge",
+      "label": "狗头",
+      "file": "doge.webp",
+      "animated": true
+    },
+    {
+      "code": "gg",
+      "label": "GG",
+      "file": "gg.webp",
+      "animated": true
+    }
   ]
 }

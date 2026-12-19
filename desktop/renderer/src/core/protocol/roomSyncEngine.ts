@@ -4,6 +4,7 @@ import {
   ChatData,
   ChatItem,
   DcPacket,
+  MAX_AVATAR_ID,
   PROTOCOL_VERSION,
   PacketCodec,
   PacketKinds,
@@ -225,7 +226,9 @@ export class RoomSyncEngine {
     if (typeof d.name !== 'string' || typeof d.avatar !== 'number' || typeof d.joinedAt !== 'number') {
       return;
     }
-    const safeAvatar = Number.isFinite(d.avatar) ? Math.min(7, Math.max(0, Math.trunc(d.avatar))) : 0;
+    const safeAvatar = Number.isFinite(d.avatar)
+      ? Math.min(MAX_AVATAR_ID, Math.max(0, Math.trunc(d.avatar)))
+      : 0;
     this.peers.set(packet.uid, {
       uid: packet.uid,
       name: d.name,
@@ -245,7 +248,10 @@ export class RoomSyncEngine {
       uid: packet.uid,
       ts: packet.ts,
       name: d.name ?? '好友',
-      avatar: typeof d.avatar === 'number' && Number.isFinite(d.avatar) ? Math.min(7, Math.max(0, Math.trunc(d.avatar))) : 0,
+      avatar:
+        typeof d.avatar === 'number' && Number.isFinite(d.avatar)
+          ? Math.min(MAX_AVATAR_ID, Math.max(0, Math.trunc(d.avatar)))
+          : 0,
       type: d.type,
       body: d.body,
     };

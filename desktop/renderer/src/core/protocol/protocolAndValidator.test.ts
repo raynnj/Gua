@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import avatarManifest from '@shared/avatars/manifest.json';
+import emojiManifest from '@shared/emojis/manifest.json';
 import validFixtures from '@shared/protocol-fixtures/valid_packets.json';
 import {
   MAX_TEXT_UTF8_BYTES,
@@ -8,7 +10,7 @@ import {
   utf8ByteLength,
   validateTextMessage,
 } from './messageValidator';
-import { JsonPacketCodec, isFileChat, isTextChat } from './protocolModels';
+import { AVATAR_COUNT, JsonPacketCodec, MAX_AVATAR_ID, isFileChat, isTextChat } from './protocolModels';
 
 describe('protocolModels & shared fixtures', () => {
   const codec = new JsonPacketCodec();
@@ -30,7 +32,7 @@ describe('protocolModels & shared fixtures', () => {
         uid: 'u_1',
         ts: 1765800000000,
         extraRoot: true,
-        d: { name: '测试', avatar: 1, joinedAt: 100, futureField: 'ok' },
+        d: { name: '测试', avatar: 35, joinedAt: 100, futureField: 'ok' },
       }),
     );
     const decoded = codec.decode(raw);
@@ -43,6 +45,31 @@ describe('protocolModels & shared fixtures', () => {
     expect(isFileChat(validFixtures.chat_text.d as never)).toBe(false);
     expect(isTextChat(validFixtures.chat_file_image.d as never)).toBe(false);
     expect(isFileChat(validFixtures.chat_file_image.d as never)).toBe(true);
+  });
+
+  it('validates shared avatar and animated emoji manifests match cross-platform bounds', () => {
+    expect(avatarManifest.avatars.length).toBeGreaterThanOrEqual(32);
+    expect(avatarManifest.avatars.length).toBe(AVATAR_COUNT);
+    expect(avatarManifest.avatars.map((a) => a.id)).toEqual(
+      Array.from({ length: AVATAR_COUNT }, (_, i) => i),
+    );
+    expect(MAX_AVATAR_ID).toBe(AVATAR_COUNT - 1);
+    const categories = new Set(avatarManifest.avatars.map((a) => a.category));
+    expect(categories.size).toBeGreaterThanOrEqual(5);
+
+    expect(emojiManifest.emojis.length).toBeGreaterThanOrEqual(50);
+    const codeRegex = /^[a-zA-Z0-9_-]{1,24}$/;
+    const seen = new Set<string>();
+    for (const emoji of emojiManifest.emojis) {
+      expect(emoji.code).toMatch(codeRegex);
+      expect(seen.has(emoji.code)).toBe(false);
+      seen.add(emoji.code);
+      expect(emoji.file).toBe(`${emoji.code}.webp`);
+      expect(emoji.animated).toBe(true);
+    }
+    for (const legacy of ['heart', 'fire', 'doge', 'gg', 'joy', 'rofl', 'mind_blown']) {
+      expect(seen.has(legacy)).toBe(true);
+    }
   });
 });
 
@@ -72,14 +99,15 @@ describe('messageValidator (UTF-8 bytes & inline emoji)', () => {
 
   it('detects single-emoji messages and tokenizes mixed text/emoji cleanly', () => {
     expect(extractSingleEmojiCode('  ::heart::  ')).toBe('heart');
+    expect(extractSingleEmojiCode('  ::mind_blown::  ')).toBe('mind_blown');
     expect(extractSingleEmojiCode('你好::heart::')).toBeNull();
     expect(extractSingleEmojiCode('::heart::::gg::')).toBeNull();
 
-    expect(tokenizeEmojiText('快上线::heart::冲::fire::!')).toEqual([
+    expect(tokenizeEmojiText('快上线::heart::冲::rofl::!')).toEqual([
       { type: 'text', value: '快上线' },
       { type: 'emoji', code: 'heart', raw: '::heart::' },
       { type: 'text', value: '冲' },
-      { type: 'emoji', code: 'fire', raw: '::fire::' },
+      { type: 'emoji', code: 'rofl', raw: '::rofl::' },
       { type: 'text', value: '!' },
     ]);
   });

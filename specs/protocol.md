@@ -61,7 +61,7 @@
 }
 ```
 
-- `avatar`：预设头像索引 `0..7`（见 `shared/avatars/manifest.json`）。
+- `avatar`：预设头像索引 `0..35`（共 36 套，涵盖萌宠、人物、奇幻、美食、潮玩等多元风格，见 `shared/avatars/manifest.json`）。
 - `liveStream`：可选字符串；非空即表示正在直播（无标题字段），观众端以此拼接 RTS 拉流地址。
 
 ### 3.2 `chat`（仅 2 种消息类型）
@@ -86,7 +86,7 @@
 }
 ```
 
-- 行内自定义表情正则：`::([a-zA-Z0-9_-]{1,24})::`（编码定义见 `shared/emojis/manifest.json`）。
+- 行内自定义表情正则：`::([a-zA-Z0-9_-]{1,24})::`（共 68 套动图 WebP 表情，含 64 套常用小黄脸与 4 套经典编码，编码定义见 `shared/emojis/manifest.json`）。
 - 若去首尾空白后仅含单个 `::code::`，UI 自动放大渲染；未识别的编码原样显示文本。
 - 横屏全屏弹幕**仅消费 `type == "text"`**，严格过滤所有 `file` 类型。
 

@@ -8,6 +8,11 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import java.nio.charset.StandardCharsets
 
+object AvatarSpec {
+    const val AVATAR_COUNT = 36
+    const val MAX_AVATAR_ID = AVATAR_COUNT - 1
+}
+
 object PacketKinds {
     const val PRESENCE = "presence"
     const val CHAT = "chat"

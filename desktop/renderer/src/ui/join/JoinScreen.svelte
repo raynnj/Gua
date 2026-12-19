@@ -3,7 +3,7 @@
   import Button from '$lib/components/ui/button.svelte';
   import Input from '$lib/components/ui/input.svelte';
   import Switch from '$lib/components/ui/switch.svelte';
-  import { getAvatarSrc, PRESET_AVATARS } from '../assets/sharedAssets';
+  import { AVATAR_CATEGORIES, getAvatarSrc, PRESET_AVATARS } from '../assets/sharedAssets';
   import type { GuaRoomStore } from '../room/roomStore.svelte';
 
   interface Props {
@@ -14,6 +14,13 @@
 
   const ROOM_WORDS = ['apex', 'gua', 'night', 'chill', 'dota', 'party', 'squad', 'boss'];
   let roomCode = $state('');
+  let activeCategory = $state('all');
+
+  let filteredAvatars = $derived(
+    activeCategory === 'all'
+      ? PRESET_AVATARS
+      : PRESET_AVATARS.filter((item) => item.category === activeCategory),
+  );
 
   function generateRandomRoomCode() {
     const word = ROOM_WORDS[Math.floor(Math.random() * ROOM_WORDS.length)];
@@ -32,7 +39,7 @@
 <div class="h-full w-full flex items-center justify-center p-5 overflow-y-auto gua-scroll bg-background">
   <form
     onsubmit={handleSubmit}
-    class="w-full max-w-[400px] bg-card border border-white/[0.07] rounded-3xl p-7 shadow-2xl"
+    class="w-full max-w-[420px] bg-card border border-white/[0.07] rounded-3xl p-6 shadow-2xl"
   >
     <!-- 顶部已选头像 + 品牌名 -->
     <div class="flex flex-col items-center">
@@ -43,19 +50,37 @@
           class="w-full h-full object-cover"
         />
       </div>
-      <h1 class="mt-3 text-xl font-bold tracking-tight text-white">Gua</h1>
+      <h1 class="mt-2.5 text-xl font-bold tracking-tight text-white">Gua</h1>
     </div>
 
-    <!-- 8 套本地预设头像 -->
-    <div class="mt-5 grid grid-cols-4 gap-2.5">
-      {#each PRESET_AVATARS as item (item.id)}
+    <!-- 头像分类标签 -->
+    <div class="mt-4 flex items-center justify-center gap-1 flex-wrap">
+      {#each AVATAR_CATEGORIES as cat (cat.id)}
+        {@const active = activeCategory === cat.id}
+        <button
+          type="button"
+          onclick={() => (activeCategory = cat.id)}
+          class={`px-2.5 py-1 rounded-full text-xs font-medium transition cursor-pointer ${
+            active
+              ? 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/50'
+              : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.05]'
+          }`}
+        >
+          {cat.label}
+        </button>
+      {/each}
+    </div>
+
+    <!-- 36 套本地多元预设头像 -->
+    <div class="mt-2.5 grid grid-cols-6 gap-2 max-h-[192px] overflow-y-auto gua-scroll p-1">
+      {#each filteredAvatars as item (item.id)}
         {@const selected = store.profile.avatarId === item.id}
         <button
           type="button"
           onclick={() => store.updateProfile({ avatarId: item.id })}
           title={item.label}
           class={`aspect-square rounded-2xl overflow-hidden transition transform hover:scale-105 cursor-pointer ${
-            selected ? 'ring-2 ring-indigo-400 scale-[1.03]' : 'opacity-75 hover:opacity-100'
+            selected ? 'ring-2 ring-indigo-400 scale-[1.04]' : 'opacity-75 hover:opacity-100'
           }`}
         >
           <img src={item.src} alt={item.label} class="w-full h-full object-cover" />

@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.gua.app.core.protocol.AvatarSpec
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -41,7 +42,7 @@ class UserPrefsRepository(private val context: Context) {
         UserProfile(
             uid = prefs[Keys.UID] ?: "",
             nickname = prefs[Keys.NICKNAME] ?: "好友",
-            avatarId = (prefs[Keys.AVATAR_ID] ?: 3).coerceIn(0, 7),
+            avatarId = (prefs[Keys.AVATAR_ID] ?: 3).coerceIn(0, AvatarSpec.MAX_AVATAR_ID),
             joinMicEnabled = prefs[Keys.JOIN_MIC] ?: true,
             liveVolume = (prefs[Keys.LIVE_VOLUME] ?: 0.65f).coerceIn(0f, 1f),
             voiceVolume = (prefs[Keys.VOICE_VOLUME] ?: 100).coerceIn(0, 200)
@@ -64,7 +65,7 @@ class UserPrefsRepository(private val context: Context) {
     }
 
     suspend fun updateAvatarId(avatarId: Int) {
-        context.guaPrefs.edit { it[Keys.AVATAR_ID] = avatarId.coerceIn(0, 7) }
+        context.guaPrefs.edit { it[Keys.AVATAR_ID] = avatarId.coerceIn(0, AvatarSpec.MAX_AVATAR_ID) }
     }
 
     suspend fun updateJoinMicEnabled(enabled: Boolean) {

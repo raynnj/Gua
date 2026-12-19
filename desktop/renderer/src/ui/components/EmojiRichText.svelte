@@ -28,8 +28,7 @@
     <img
       src={singleEmoji.src}
       alt={singleEmoji.label}
-      title={`:${singleEmoji.code}:`}
-      class="w-11 h-11 object-contain select-none"
+      class="w-14 h-14 object-contain select-none"
     />
   </div>
 {:else}
@@ -43,7 +42,7 @@
           <img
             src={emoji.src}
             alt={emoji.label}
-            class="inline-block align-middle w-5 h-5 mx-0.5 object-contain select-none"
+            class="inline-block align-middle w-6 h-6 mx-0.5 object-contain select-none"
           />
         {:else}
           <span>{seg.raw}</span>

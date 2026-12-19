@@ -30,6 +30,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -565,23 +568,24 @@ fun RoomScreen(
             }
         }
 
-        // 表情选择面板
+        // 动图表情选择面板（纯图标网格，无文字说明）
         if (bottomPanel == BottomPanel.EMOJI) {
-            Row(
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 46.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .height(224.dp)
                     .background(GuaColors.Surface)
-                    .border(0.5.dp, GuaColors.Border)
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    .border(0.5.dp, GuaColors.Border),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                CustomEmojis.ALL_CODES.forEach { code ->
+                gridItems(CustomEmojis.ALL_CODES, key = { it }) { code ->
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(46.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(GuaColors.Elevated)
-                            .border(1.dp, GuaColors.Border, RoundedCornerShape(12.dp))
                             .clickable {
                                 inputText = buildString {
                                     append(inputText)
@@ -591,7 +595,7 @@ fun RoomScreen(
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        CustomEmojiIcon(code = code, size = 22.dp)
+                        CustomEmojiIcon(code = code, size = 34.dp)
                     }
                 }
             }

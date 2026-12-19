@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,6 +17,11 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,11 +55,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gua.app.ui.components.PresetAvatar
+import com.gua.app.ui.components.PresetAvatarCatalog
 import com.gua.app.ui.theme.GuaColors
 import kotlin.random.Random
 
 /**
- * 极简首屏：仅含 8 套固定预设头像、昵称、空白临时房间号（不记历史）、进房默认开麦开关与「进入房间」按钮。
+ * 极简首屏：包含 36 套多元预设头像（按分类筛选）、昵称、空白临时房间号（不记历史）、进房默认开麦开关与「进入房间」按钮。
  */
 @Composable
 fun JoinScreen(
@@ -68,6 +75,10 @@ fun JoinScreen(
     var roomCode by remember { mutableStateOf("") }
     var nicknameInput by remember { mutableStateOf(nickname) }
     var nicknameEdited by remember { mutableStateOf(false) }
+    var activeCategory by remember { mutableStateOf("all") }
+    val filteredAvatars = remember(activeCategory) {
+        PresetAvatarCatalog.filterByCategory(activeCategory)
+    }
 
     LaunchedEffect(nickname) {
         if (!nicknameEdited) {
@@ -112,42 +123,80 @@ fun JoinScreen(
                 )
             }
 
-            // 8 套本地预设头像 + 昵称输入卡片
+            // 36 套多元本地预设头像 + 昵称输入卡片
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(20.dp))
                     .background(GuaColors.Surface)
                     .border(1.dp, GuaColors.Border, RoundedCornerShape(20.dp))
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    for (row in 0..1) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceEvenly
-                        ) {
-                            for (col in 0..3) {
-                                val id = row * 4 + col
-                                val selected = id == avatarId
-                                Box(
-                                    modifier = Modifier
-                                        .size(50.dp)
-                                        .clip(CircleShape)
-                                        .then(
-                                            if (selected) {
-                                                Modifier.border(2.5.dp, Color.White, CircleShape)
-                                            } else {
-                                                Modifier.alpha(0.62f)
-                                            }
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp)
+                ) {
+                    items(PresetAvatarCatalog.CATEGORIES, key = { it.id }) { cat ->
+                        val active = cat.id == activeCategory
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    if (active) GuaColors.Accent.copy(alpha = 0.25f) else Color.Transparent
+                                )
+                                .then(
+                                    if (active) {
+                                        Modifier.border(
+                                            1.dp,
+                                            GuaColors.Accent.copy(alpha = 0.6f),
+                                            RoundedCornerShape(50)
                                         )
-                                        .clickable { onAvatarSelect(id) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    PresetAvatar(avatarId = id, size = 46.dp)
-                                }
-                            }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .clickable { activeCategory = cat.id }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = cat.label,
+                                color = if (active) Color(0xFFC7D2FE) else GuaColors.TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
+
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(6),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(174.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(2.dp)
+                ) {
+                    items(filteredAvatars, key = { it.id }) { item ->
+                        val selected = item.id == avatarId
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(CircleShape)
+                                .then(
+                                    if (selected) {
+                                        Modifier.border(2.5.dp, Color.White, CircleShape)
+                                    } else {
+                                        Modifier.alpha(0.72f)
+                                    }
+                                )
+                                .clickable { onAvatarSelect(item.id) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            PresetAvatar(avatarId = item.id, size = 42.dp)
                         }
                     }
                 }
