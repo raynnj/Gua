@@ -77,15 +77,37 @@ function registerAppProtocol() {
   });
 }
 
-function setupPermissions() {
-  const allowedOrigins = new Set([APP_ORIGIN]);
-  if (DEV_URL) {
-    try {
-      allowedOrigins.add(new URL(DEV_URL).origin);
-    } catch {
-      // ignore invalid DEV_URL
+function isAllowedAppUrl(value, devOrigin) {
+  if (!value || typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return false;
+  try {
+    const parsed = new URL(trimmed);
+    // Chromium 会剥离自定义 standard 协议（如 gua://localhost:8443/）中的端口，统一归一化为 gua://localhost/
+    if (parsed.protocol === `${APP_SCHEME}:` && parsed.hostname.toLowerCase() === 'localhost') {
+      return true;
     }
+    if (devOrigin && parsed.protocol && parsed.host) {
+      return `${parsed.protocol}//${parsed.host}`.toLowerCase() === devOrigin;
+    }
+    return false;
+  } catch {
+    return false;
   }
+}
+
+function getDevOrigin() {
+  if (!DEV_URL) return '';
+  try {
+    const parsed = new URL(DEV_URL);
+    return parsed.protocol && parsed.host ? `${parsed.protocol}//${parsed.host}`.toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+function setupPermissions() {
+  const devOrigin = getDevOrigin();
 
   const allowedPermissions = new Set([
     'media',
@@ -99,34 +121,37 @@ function setupPermissions() {
     'fullscreen',
   ]);
 
-  // 注意：Node.js 对自定义协议（如 gua://）的 new URL(...).origin 会返回字符串 "null"，
-  // 且 Chromium 部分权限检查会传入字面量 "null" 或空字符串；必须安全提取 protocol + '//' + host，
-  // 无效时返回空串以便正确回退到 webContents.getURL()，否则麦克风/扬声器权限会被一律误拒！
-  const normalizeOrigin = (value) => {
-    if (!value || typeof value !== 'string') return '';
-    const trimmed = value.trim();
-    if (!trimmed || trimmed.toLowerCase() === 'null') return '';
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol && parsed.host) {
-        return `${parsed.protocol}//${parsed.host}`.toLowerCase();
-      }
-      return '';
-    } catch {
-      return '';
+  const isTrustedRequest = (webContents, candidates) => {
+    for (const candidate of candidates) {
+      if (isAllowedAppUrl(candidate, devOrigin)) return true;
     }
+    const wcUrl = webContents?.getURL?.();
+    return isAllowedAppUrl(wcUrl, devOrigin);
   };
 
   const defaultSession = session.defaultSession;
-  defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
-    const origin = normalizeOrigin(requestingOrigin) || normalizeOrigin(webContents?.getURL?.());
-    if (!allowedOrigins.has(origin)) return false;
-    return allowedPermissions.has(permission);
+  defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+    if (!allowedPermissions.has(permission)) return false;
+    return isTrustedRequest(webContents, [
+      requestingOrigin,
+      details?.requestingUrl,
+      details?.securityOrigin,
+      details?.embeddingOrigin,
+    ]);
   });
 
   defaultSession.setPermissionRequestHandler(async (webContents, permission, callback, details) => {
-    const origin = normalizeOrigin(details.requestingUrl) || normalizeOrigin(webContents?.getURL?.());
-    if (!allowedOrigins.has(origin) || !allowedPermissions.has(permission)) {
+    if (!allowedPermissions.has(permission)) {
+      callback(false);
+      return;
+    }
+    if (
+      !isTrustedRequest(webContents, [
+        details?.requestingUrl,
+        details?.securityOrigin,
+        details?.embeddingOrigin,
+      ])
+    ) {
       callback(false);
       return;
     }
@@ -269,26 +294,11 @@ function createMainWindow() {
     win.show();
   });
 
-  const normalizeNavOrigin = (value) => {
-    if (!value || typeof value !== 'string') return '';
-    try {
-      const parsed = new URL(value);
-      return parsed.protocol && parsed.host ? `${parsed.protocol}//${parsed.host}`.toLowerCase() : '';
-    } catch {
-      return '';
-    }
-  };
-
-  const allowedNavOrigins = new Set([APP_ORIGIN.toLowerCase()]);
-  if (DEV_URL) {
-    const devOrigin = normalizeNavOrigin(DEV_URL);
-    if (devOrigin) allowedNavOrigins.add(devOrigin);
-  }
+  const devOrigin = getDevOrigin();
 
   // 锁定窗口只能停留在本应用本地源，禁止页面跳转到任何外部网页
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    const origin = normalizeNavOrigin(targetUrl);
-    if (origin && allowedNavOrigins.has(origin)) return;
+    if (isAllowedAppUrl(targetUrl, devOrigin)) return;
     event.preventDefault();
     if (targetUrl.startsWith('https://') || targetUrl.startsWith('http://')) {
       void shell.openExternal(targetUrl);
