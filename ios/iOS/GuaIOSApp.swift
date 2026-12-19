@@ -1,0 +1,46 @@
+import SwiftUI
+import UIKit
+
+final class GuaIOSAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        OrientationManager.shared.orientationLock
+    }
+}
+
+@main
+struct GuaIOSApp: App {
+    @UIApplicationDelegateAdaptor(GuaIOSAppDelegate.self) private var appDelegate
+    @State private var viewModel = RoomViewModel()
+
+    var body: some Scene {
+        WindowGroup {
+            ZStack(alignment: .bottom) {
+                if viewModel.currentRoomCode == nil {
+                    IOSJoinScreen(
+                        nickname: viewModel.profile.nickname,
+                        avatarId: viewModel.profile.avatarId,
+                        joinMicEnabled: viewModel.profile.joinMicEnabled,
+                        onNicknameChange: { viewModel.updateNickname($0) },
+                        onAvatarSelect: { viewModel.updateAvatarId($0) },
+                        onJoinMicToggle: { viewModel.updateJoinMicEnabled($0) },
+                        onEnterRoom: { viewModel.enterRoom($0) }
+                    )
+                } else {
+                    IOSRoomScreen(viewModel: viewModel)
+                }
+
+                ToastOverlayView(
+                    message: viewModel.toastMessage,
+                    onConsume: { viewModel.consumeToast() }
+                )
+            }
+            .preferredColorScheme(.dark)
+            .onChange(of: viewModel.watchingStream) { _, watching in
+                UIApplication.shared.isIdleTimerDisabled = (watching != nil)
+            }
+        }
+    }
+}

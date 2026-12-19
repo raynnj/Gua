@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$IOS_DIR/.." && pwd)"
+GEN_DIR="$IOS_DIR/Generated"
+MAC_FW_DIR="$GEN_DIR/MacFrameworks"
+MAC_RES_DIR="$GEN_DIR/MacResources"
+
+mkdir -p "$MAC_FW_DIR" "$MAC_RES_DIR"
+
+# 1. 拉取官方阿里云 ARTC macOS Framework（AliRTCSdk.framework）
+if [ ! -d "$MAC_FW_DIR/AliRTCSdk.framework" ]; then
+  echo "Fetching macOS AliRTCSdk.framework from MediaBox-Demos/amdemos-artc..."
+  TMP_CLONE="$(mktemp -d)"
+  trap 'rm -rf "$TMP_CLONE"' EXIT
+  git clone --depth=1 --filter=blob:none --sparse \
+    https://github.com/MediaBox-Demos/amdemos-artc.git "$TMP_CLONE/artc"
+  (
+    cd "$TMP_CLONE/artc"
+    git sparse-checkout set Mac/ARTCExample/AliRTCSdk.framework
+  )
+  cp -R "$TMP_CLONE/artc/Mac/ARTCExample/AliRTCSdk.framework" "$MAC_FW_DIR/AliRTCSdk.framework"
+  echo "Fetched macOS AliRTCSdk.framework"
+else
+  echo "macOS AliRTCSdk.framework already present"
+fi
+
+# 2. 准备 RTS 2.0 Web SDK（供 macOS 原生 WKWebView 离线拉取 artc:// 直播流）
+RTS_JS_OUT="$MAC_RES_DIR/aliyun-rts-sdk.js"
+if [ ! -s "$RTS_JS_OUT" ]; then
+  LOCAL_NPM_JS="$REPO_ROOT/desktop/renderer/node_modules/aliyun-rts-sdk/dist/aliyun-rts-sdk-without-polyfill.js"
+  LOCAL_NPM_JS_ALT="$REPO_ROOT/desktop/renderer/node_modules/aliyun-rts-sdk/dist/aliyun-rts-sdk.js"
+  if [ -f "$LOCAL_NPM_JS" ]; then
+    cp "$LOCAL_NPM_JS" "$RTS_JS_OUT"
+  elif [ -f "$LOCAL_NPM_JS_ALT" ]; then
+    cp "$LOCAL_NPM_JS_ALT" "$RTS_JS_OUT"
+  else
+    echo "Downloading aliyun-rts-sdk.js for macOS RTS player..."
+    curl -fsSL "https://g.alicdn.com/apsara-media-box/imp-web-rts-sdk/2.2.10/aliyun-rts-sdk.js" -o "$RTS_JS_OUT" || true
+  fi
+  # 若离线环境未获取到脚本，仍写入空占位以便 XcodeGen 资源引用稳定，运行期自动回退在线脚本
+  if [ ! -f "$RTS_JS_OUT" ]; then
+    : > "$RTS_JS_OUT"
+  fi
+fi
+
+echo "Prepared macOS SDKs in ios/Generated/"

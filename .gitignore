@@ -32,8 +32,15 @@ desktop/renderer/dist/
 desktop/renderer/.vite/
 *.tsbuildinfo
 
-# iOS (future)
+# iOS
+ios/Config/LocalSecrets.xcconfig
+ios/Generated/
+ios/Gua.xcodeproj/
+ios/Gua.xcworkspace/
+ios/Podfile.lock
 ios/Pods/
 ios/DerivedData/
+ios/Packages/GuaCore/.build/
+ios/Packages/GuaCore/.swiftpm/
 ios/*.xcworkspace/xcuserdata/
 ios/*.xcodeproj/xcuserdata/

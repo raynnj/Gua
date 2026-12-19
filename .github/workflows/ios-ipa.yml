@@ -1,0 +1,316 @@
+name: Apple Build (iOS IPA & macOS SwiftUI DMG)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'ios/**'
+      - 'shared/**'
+      - '.github/workflows/ios-ipa.yml'
+      - '.github/scripts/upload-to-oss.mjs'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'ios/**'
+      - 'shared/**'
+  workflow_dispatch:
+    inputs:
+      publish_prerelease:
+        description: '是否自动发布 GitHub Pre-release'
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  build-apple:
+    runs-on: macos-26
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${#GITHUB_SHA}" -eq 64 ]; then
+            OBJ_FMT="sha256"
+          else
+            OBJ_FMT="sha1"
+          fi
+          git init --object-format="$OBJ_FMT" .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Print Xcode & Swift toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run GuaCore Swift Package Unit Tests
+        working-directory: ios/Packages/GuaCore
+        run: swift test
+
+      - name: Install XcodeGen & verify CocoaPods
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods
+          fi
+          xcodegen --version
+          pod --version
+
+      - name: Sync Shared Assets, Fetch macOS SDKs & Inject Build-Time Cloud Secrets
+        env:
+          GUA_ARTC_APP_ID: ${{ secrets.GUA_ARTC_APP_ID }}
+          GUA_ARTC_APP_KEY: ${{ secrets.GUA_ARTC_APP_KEY }}
+          GUA_LIVE_PUSH_DOMAIN: ${{ secrets.GUA_LIVE_PUSH_DOMAIN }}
+          GUA_LIVE_PLAY_DOMAIN: ${{ secrets.GUA_LIVE_PLAY_DOMAIN }}
+          GUA_LIVE_APP_NAME: ${{ secrets.GUA_LIVE_APP_NAME }}
+          GUA_LIVE_AUTH_KEY: ${{ secrets.GUA_LIVE_AUTH_KEY }}
+          GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
+          GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
+          GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
+          GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
+          GUA_OSS_PUBLIC_BASE_URL: ${{ secrets.GUA_OSS_PUBLIC_BASE_URL }}
+        run: |
+          bash ios/scripts/sync_shared_assets.sh
+          bash ios/scripts/fetch_macos_sdks.sh
+          bash ios/scripts/generate_cloud_config.sh
+
+      - name: Generate Xcode Project & Install CocoaPods
+        working-directory: ios
+        run: |
+          xcodegen generate
+          pod install --repo-update
+
+      - name: Check Optional Apple Signing Secrets (iOS)
+        id: signing
+        env:
+          CERT_B64: ${{ secrets.GUA_IOS_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.GUA_IOS_CERT_PASSWORD }}
+          PROFILE_B64: ${{ secrets.GUA_IOS_PROVISION_PROFILE_BASE64 }}
+          TEAM_ID: ${{ secrets.GUA_IOS_TEAM_ID }}
+        run: |
+          if [ -n "$CERT_B64" ] && [ -n "$CERT_PASS" ] && [ -n "$PROFILE_B64" ] && [ -n "$TEAM_ID" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Import Apple Signing Certificate & Provisioning Profile (optional)
+        if: steps.signing.outputs.signed == 'true'
+        id: keychain
+        env:
+          CERT_B64: ${{ secrets.GUA_IOS_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.GUA_IOS_CERT_PASSWORD }}
+          PROFILE_B64: ${{ secrets.GUA_IOS_PROVISION_PROFILE_BASE64 }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/gua-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          CERT_PATH="$RUNNER_TEMP/gua-cert.p12"
+          PROFILE_PATH="$RUNNER_TEMP/gua.mobileprovision"
+
+          echo "$CERT_B64" | base64 --decode > "$CERT_PATH"
+          echo "$PROFILE_B64" | base64 --decode > "$PROFILE_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "$PROFILE_PATH")")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$(security cms -D -i "$PROFILE_PATH")")
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+
+          echo "profile_uuid=$PROFILE_UUID" >> "$GITHUB_OUTPUT"
+          echo "profile_name=$PROFILE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Build & Package iOS IPA + macOS SwiftUI DMG
+        id: build_apple
+        working-directory: ios
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          TEAM_ID: ${{ secrets.GUA_IOS_TEAM_ID }}
+          EXPORT_METHOD: ${{ secrets.GUA_IOS_EXPORT_METHOD }}
+          PROFILE_NAME: ${{ steps.keychain.outputs.profile_name }}
+        run: |
+          VERSION_NAME=$(grep -m1 'MARKETING_VERSION:' project.yml | sed -E 's/.*"([^"]+)".*/\1/')
+          OUT_DIR="$RUNNER_TEMP/gua-apple-dist"
+          mkdir -p "$OUT_DIR"
+
+          # 1. Build iOS IPA
+          if [ "$SIGNED" = "true" ]; then
+            METHOD="${EXPORT_METHOD:-ad-hoc}"
+            ARCHIVE_PATH="$RUNNER_TEMP/Gua.xcarchive"
+            EXPORT_DIR="$RUNNER_TEMP/GuaExport"
+            EXPORT_PLIST="$RUNNER_TEMP/ExportOptions.plist"
+
+            xcodebuild archive \
+              -workspace Gua.xcworkspace \
+              -scheme Gua \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -archivePath "$ARCHIVE_PATH" \
+              DEVELOPMENT_TEAM="$TEAM_ID" \
+              CODE_SIGN_STYLE=Manual \
+              PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME"
+
+            cat > "$EXPORT_PLIST" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${METHOD}</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.gua.app</key>
+              <string>${PROFILE_NAME}</string>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+
+            xcodebuild -exportArchive \
+              -archivePath "$ARCHIVE_PATH" \
+              -exportOptionsPlist "$EXPORT_PLIST" \
+              -exportPath "$EXPORT_DIR"
+
+            IPA_PATH="$OUT_DIR/gua-v${VERSION_NAME}-ios-signed.ipa"
+            cp "$EXPORT_DIR"/*.ipa "$IPA_PATH"
+          else
+            IOS_DERIVED="$RUNNER_TEMP/DerivedData-iOS"
+            xcodebuild build \
+              -workspace Gua.xcworkspace \
+              -scheme Gua \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$IOS_DERIVED" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY=""
+
+            IOS_APP="$IOS_DERIVED/Build/Products/Release-iphoneos/Gua.app"
+            if [ ! -d "$IOS_APP" ]; then
+              echo "Error: iOS Gua.app not found at $IOS_APP" >&2
+              exit 1
+            fi
+
+            STAGE_DIR="$RUNNER_TEMP/ipa-stage"
+            rm -rf "$STAGE_DIR"
+            mkdir -p "$STAGE_DIR/Payload"
+            cp -R "$IOS_APP" "$STAGE_DIR/Payload/Gua.app"
+            IPA_PATH="$OUT_DIR/gua-v${VERSION_NAME}-ios-unsigned.ipa"
+            (cd "$STAGE_DIR" && zip -qry "$IPA_PATH" Payload)
+          fi
+
+          # 2. Build Native macOS SwiftUI DMG (Apple Silicon arm64)
+          MAC_DERIVED="$RUNNER_TEMP/DerivedData-macOS"
+          xcodebuild build \
+            -workspace Gua.xcworkspace \
+            -scheme GuaMac \
+            -configuration Release \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$MAC_DERIVED" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          MAC_APP="$MAC_DERIVED/Build/Products/Release/Gua.app"
+          if [ ! -d "$MAC_APP" ]; then
+            echo "Error: macOS Gua.app not found at $MAC_APP" >&2
+            exit 1
+          fi
+
+          # 使用 Ad-hoc 签名确保 macOS 上加载内嵌 AliRTCSdk.framework 正常
+          codesign --force --deep --sign - --entitlements macOS/GuaMac.entitlements "$MAC_APP"
+
+          DMG_STAGE="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$MAC_APP" "$DMG_STAGE/Gua.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          DMG_PATH="$OUT_DIR/gua-v${VERSION_NAME}-macos-swiftui-arm64.dmg"
+          hdiutil create -volname "Gua" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+
+          (cd "$OUT_DIR" && shasum -a 256 *.ipa *.dmg > apple-SHA256SUMS.txt)
+          ls -lh "$OUT_DIR"
+
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "out_dir=$OUT_DIR" >> "$GITHUB_OUTPUT"
+          echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
+          echo "dmg_path=$DMG_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Check secret safety before publishing Apple artifacts
+        id: safety
+        env:
+          K_ARTC: ${{ secrets.GUA_ARTC_APP_KEY }}
+          K_LIVE: ${{ secrets.GUA_LIVE_AUTH_KEY }}
+          K_OSS: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$IS_PRIVATE" != "true" ] && [ -n "${K_ARTC}${K_LIVE}${K_OSS}" ]; then
+            echo "::warning::仓库当前为 Public，已自动阻止上传/发布含真实阿里云密钥的 Apple 安装包。请先将仓库改为 Private 后再自动出包！"
+            echo "allow_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "allow_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Pre-release
+        if: >-
+          steps.safety.outputs.allow_publish == 'true' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ steps.build_apple.outputs.version_name }}
+          OUT_DIR: ${{ steps.build_apple.outputs.out_dir }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          TAG="apple-v${VERSION_NAME}-pre.${GITHUB_RUN_NUMBER}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          if [ "$SIGNED" = "true" ]; then
+            IOS_SIGN_NOTE="iOS 包已使用 Apple 开发者证书与描述文件正式签名，可直接安装到已登记的 iOS 26+ 设备。"
+          else
+            IOS_SIGN_NOTE="iOS 包为未签名 IPA（iOS 26.0+），请使用 AltStore / SideStore / Sideloadly / TrollStore 自签安装；配置 \`GUA_IOS_CERT_*\` 与 \`GUA_IOS_PROVISION_PROFILE_BASE64\` Secrets 后将自动切换正式签名。"
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/apple-release-notes.md"
+          printf '%s\n\n- %s\n- %s\n' \
+            "Gua Apple 原生 SwiftUI 自动构建预发布版本（iOS 26.0+ & macOS 26.0+ · commit \`${SHORT_SHA}\`）。" \
+            "${IOS_SIGN_NOTE}" \
+            "macOS 包为原生 SwiftUI Apple Silicon 镜像（\`*-macos-swiftui-arm64.dmg\`）；首次打开如遇未公证提示，右键选「打开」或终端运行 \`xattr -cr /Applications/Gua.app\` 即可。" > "$NOTES_FILE"
+
+          gh release create "$TAG" \
+            "$OUT_DIR"/*.ipa \
+            "$OUT_DIR"/*.dmg \
+            "$OUT_DIR/apple-SHA256SUMS.txt" \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Gua Apple ${TAG}" \
+            --notes-file "$NOTES_FILE"
+
+      - name: Upload iOS IPA & macOS SwiftUI DMG to Aliyun OSS (downloads/)
+        if: >-
+          steps.safety.outputs.allow_publish == 'true' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease))
+        env:
+          OUT_DIR: ${{ steps.build_apple.outputs.out_dir }}
+          GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
+          GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
+          GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
+          GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
+        run: |
+          node .github/scripts/upload-to-oss.mjs downloads "$OUT_DIR"/*.ipa "$OUT_DIR"/*.dmg "$OUT_DIR/apple-SHA256SUMS.txt"

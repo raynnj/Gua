@@ -28,7 +28,7 @@ flowchart LR
 
 ## 平台支持与项目结构
 
-项目采用多端 Monorepo 结构，当前包含 **Android 原生端** 与 **Windows / macOS 桌面端（Electron）**，后续可按同一套协议与共享资产平滑扩展 **iOS 端**：
+项目采用多端 Monorepo 结构，包含 **Android 原生端**、**Windows / macOS 桌面端（Electron）** 与 **iOS 原生端（iOS 26.0+）**，三端共用同一套协议与静态资产：
 
 ```text
 Gua/
@@ -37,7 +37,7 @@ Gua/
 ├── shared/                 # 跨端共享预设头像、自定义表情与测试样例
 ├── android/                # Android 原生客户端 (Kotlin + Jetpack Compose)
 ├── desktop/                # 桌面端客户端 (Electron · Windows / macOS，内置 renderer/)
-└── ios/                    # [规划中] iOS 原生客户端 (Swift + SwiftUI)
+└── ios/                    # Apple 原生客户端 (Swift + SwiftUI · 同时构建 iOS 26.0+ 与 macOS 26.0+)
 ```
 
 ## 阿里云前置准备
