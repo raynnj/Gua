@@ -31,8 +31,9 @@ Gua/
 │   ├── emojis/               # 68 套自定义动图 WebP 行内表情资源与 manifest.json (::code::)
 │   └── protocol-fixtures/    # 合法/边界报文 JSON 测试样例（各端单测共用）
 ├── android/                  # Android 原生客户端 (Kotlin + Jetpack Compose + Room)
-├── desktop/                  # Electron 桌面客户端 (main.cjs + renderer/ Svelte 5 + ARTC/RTS SDK)
-└── ios/                      # [预留] iOS 原生客户端 (Swift + SwiftUI + ARTC/RTS iOS SDK)
+├── desktop/                  # [过渡保留] Electron 桌面客户端 (main.cjs + renderer/ Svelte 5)
+├── windows/                  # Windows 原生客户端 (C# WinUI 3 + C++ NativeBridge: ARTC + Native RTS + FFmpeg D3D11VA)
+└── ios/                      # iOS / macOS 原生客户端 (Swift + SwiftUI + ARTC/RTS SDK)
 ```
 
 **跨端约束**：

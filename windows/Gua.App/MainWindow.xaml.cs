@@ -1,0 +1,135 @@
+using Gua.App.Native;
+using Gua.App.ViewModels;
+using Gua.App.Views;
+using Gua.Core.Assets;
+using Gua.Core.Media;
+using Gua.Core.Storage;
+using Microsoft.UI;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Windows.Graphics;
+using Windows.UI;
+using WinRT.Interop;
+
+namespace Gua.App;
+
+public sealed partial class MainWindow : Window
+{
+    private readonly RoomSessionController _controller;
+    private readonly LobbyView _lobbyView;
+    private readonly RoomView _roomView;
+    private bool _isFullscreen;
+
+    public nint Hwnd { get; }
+
+    public MainWindow()
+    {
+        InitializeComponent();
+
+        Hwnd = WindowNative.GetWindowHandle(this);
+        ConfigureWindowChrome();
+
+        var sharedDir = ResolveSharedAssetsDirectory();
+        var catalog = SharedAssetsCatalog.LoadFromDirectory(sharedDir);
+        var dbPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Gua",
+            "gua_local.db");
+
+        var store = new LocalMessageStore(dbPath);
+        var voice = new NativeVoiceEngine();
+        var livePlayer = new NativeLiveStreamPlayer();
+        var oss = new OssUploader();
+
+        _controller = new RoomSessionController(
+            DispatcherQueue,
+            BuildCloudConfig.Current,
+            store,
+            catalog,
+            voice,
+            livePlayer,
+            oss);
+
+        _lobbyView = new LobbyView(_controller, OnEnterRoomRequested);
+        _roomView = new RoomView(_controller, Hwnd, OnLeaveRoomRequested, ToggleFullscreenMode);
+
+        RootHost.Children.Add(_lobbyView);
+        Closed += OnMainWindowClosed;
+    }
+
+    private void ConfigureWindowChrome()
+    {
+        var windowId = Win32Interop.GetWindowIdFromWindow(Hwnd);
+        var appWindow = AppWindow.GetFromWindowId(windowId);
+        appWindow.Title = "Gua";
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "Gua.ico");
+        if (File.Exists(iconPath))
+        {
+            appWindow.SetIcon(iconPath);
+        }
+        appWindow.Resize(new SizeInt32(1080, 740));
+
+        if (AppWindowTitleBar.IsCustomizationSupported())
+        {
+            var bar = appWindow.TitleBar;
+            var darkBg = Color.FromArgb(255, 0x0D, 0x0F, 0x16);
+            var fg = Color.FromArgb(255, 0xE2, 0xE8, 0xF0);
+            bar.BackgroundColor = darkBg;
+            bar.InactiveBackgroundColor = darkBg;
+            bar.ButtonBackgroundColor = darkBg;
+            bar.ButtonInactiveBackgroundColor = darkBg;
+            bar.ForegroundColor = fg;
+            bar.ButtonForegroundColor = fg;
+        }
+    }
+
+    private async void OnEnterRoomRequested(string roomId, string nickname, int avatarId, bool defaultMicOn)
+    {
+        RootHost.Children.Clear();
+        RootHost.Children.Add(_roomView);
+        await _controller.EnterRoomAsync(roomId, nickname, avatarId, defaultMicOn);
+        _roomView.OnRoomEntered();
+    }
+
+    private async void OnLeaveRoomRequested()
+    {
+        SetFullscreen(false);
+        _roomView.OnRoomLeaving();
+        await _controller.LeaveRoomAsync();
+        RootHost.Children.Clear();
+        _lobbyView.RefreshFromProfile();
+        RootHost.Children.Add(_lobbyView);
+    }
+
+    private void ToggleFullscreenMode(bool fullscreen) => SetFullscreen(fullscreen);
+
+    private void SetFullscreen(bool fullscreen)
+    {
+        if (_isFullscreen == fullscreen) return;
+        _isFullscreen = fullscreen;
+        var windowId = Win32Interop.GetWindowIdFromWindow(Hwnd);
+        var appWindow = AppWindow.GetFromWindowId(windowId);
+        appWindow.SetPresenter(fullscreen ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped);
+    }
+
+    private void OnMainWindowClosed(object sender, WindowEventArgs args)
+    {
+        // 退房并彻底释放语音与直播资源，避免后台空跑计费
+        _controller.Dispose();
+    }
+
+    private static string ResolveSharedAssetsDirectory()
+    {
+        var bundled = Path.Combine(AppContext.BaseDirectory, "Assets", "shared");
+        if (Directory.Exists(bundled)) return bundled;
+
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, "shared");
+            if (Directory.Exists(Path.Combine(candidate, "avatars"))) return candidate;
+            dir = dir.Parent;
+        }
+        return bundled;
+    }
+}

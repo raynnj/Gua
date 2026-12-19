@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- 避免 MSBuild Git 任务在 SHA-256 / 浅克隆仓库环境下报错 -->
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+</Project>

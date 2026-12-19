@@ -29,7 +29,7 @@ Android（Kotlin）、Web（TypeScript）、iOS（Swift）三端必须严格遵�
 
 ---
 
-## 2. 阿里云视频直播 A 类 URL 鉴权（OBS WHIP 推流 & RTS 拉流）
+## 2. 阿里云视频直播 A 类 URL 鉴权（OBS eRTMP / WHIP 推流 & RTS 拉流）
 
 ### 2.1 算法
 1. 路径：`uri = "/<appName>/<streamName>"`（不含协议、域名与查询参数）。
@@ -38,6 +38,11 @@ Android（Kotlin）、Web（TypeScript）、iOS（Swift）三端必须严格遵�
 4. 计算 MD5 并转为 32 位小写十六进制：`md5hash = md5Hex(sstring)`。
 5. 鉴权参数：`auth_key = "<timestamp>-<rand>-<uid>-<md5hash>"`。
 6. 拼装最终地址：
+   - **OBS eRTMP 推流地址（推荐，支持 H.265 / 高码率 TCP）**：
+     - 完整地址：`rtmp://<pushDomain>/<appName>/<streamName>?auth_key=<auth_key>`
+     - OBS Studio 29.1+ 中：服务选 `自定义...`
+       - 服务器：`rtmp://<pushDomain>/<appName>`
+       - 推流码：`<streamName>?auth_key=<auth_key>`
    - **OBS WHIP 推流地址**：`https://<pushDomain>/<appName>/<streamName>?auth_key=<auth_key>`
      - OBS Studio 30+ 中：服务选 `WHIP`，服务器填此地址，Bearer Token 留空。
    - **RTS 2.0 拉流地址**：`artc://<playDomain>/<appName>/<streamName>?auth_key=<auth_key>`
@@ -51,3 +56,7 @@ Android（Kotlin）、Web（TypeScript）、iOS（Swift）三端必须严格遵�
   - `authKey = "testLiveKey123"`
 - 签名原文：`/gua/laowang-1765803600-0-0-testLiveKey123`
 - 预期 `md5hash`：`md5Hex("/gua/laowang-1765803600-0-0-testLiveKey123")`（各端单测需与标准 MD5 校验一致）
+- 预期 eRTMP 拆分（假设 `pushDomain = "push.example.com"`）：
+  - `server = "rtmp://push.example.com/gua"`
+  - `streamKey = "laowang?auth_key=1765803600-0-0-<md5hash>"`
+  - `fullUrl = "rtmp://push.example.com/gua/laowang?auth_key=1765803600-0-0-<md5hash>"`

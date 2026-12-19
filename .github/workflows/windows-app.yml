@@ -1,0 +1,255 @@
+name: Windows 11 Native App Build (.NET 10 + WinUI 3)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'windows/**'
+      - 'shared/**'
+      - '.github/workflows/windows-app.yml'
+      - '.github/scripts/upload-to-oss.mjs'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'windows/**'
+      - 'shared/**'
+  workflow_dispatch:
+    inputs:
+      publish_prerelease:
+        description: '是否自动发布 GitHub Pre-release'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      allow_publish: ${{ steps.safety.outputs.allow_publish }}
+      should_release: ${{ steps.release.outputs.should_release }}
+      release_tag: ${{ steps.release.outputs.release_tag }}
+      app_version: ${{ steps.release.outputs.app_version }}
+    steps:
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${#GITHUB_SHA}" -eq 64 ]; then
+            OBJ_FMT="sha256"
+          else
+            OBJ_FMT="sha1"
+          fi
+          git init --object-format="$OBJ_FMT" .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Set up .NET 10 SDK (LTS)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run Gua.Core Unit Tests
+        run: dotnet test windows/Gua.Core.Tests/Gua.Core.Tests.csproj -c Release --verbosity normal
+
+      - name: Check secret safety before publishing Windows Installer
+        id: safety
+        env:
+          K_ARTC: ${{ secrets.GUA_ARTC_APP_KEY }}
+          K_LIVE: ${{ secrets.GUA_LIVE_AUTH_KEY }}
+          K_OSS: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$IS_PRIVATE" != "true" ] && [ -n "${K_ARTC}${K_LIVE}${K_OSS}" ]; then
+            echo "::warning::仓库当前为 Public，已自动阻止发布含真实阿里云密钥的 Windows 安装包。请先将仓库改为 Private 后再自动出包！"
+            echo "allow_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "allow_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compute Pre-release Metadata
+        id: release
+        env:
+          ALLOW_PUBLISH: ${{ steps.safety.outputs.allow_publish }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_PUBLISH: ${{ inputs.publish_prerelease }}
+        run: |
+          VERSION=$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' windows/Gua.App/Gua.App.csproj | head -n 1)
+          VERSION="${VERSION:-0.1.0}"
+          TAG="windows-v${VERSION}-pre.${GITHUB_RUN_NUMBER}"
+          echo "app_version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "$ALLOW_PUBLISH" = "true" ] && { [ "$EVENT_NAME" = "push" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_PUBLISH" = "true" ]; }; }; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-windows:
+    needs: prepare-release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${#GITHUB_SHA}" -eq 64 ]; then
+            OBJ_FMT="sha256"
+          else
+            OBJ_FMT="sha1"
+          fi
+          git init --object-format="$OBJ_FMT" .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Set up .NET 10 SDK (LTS)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Fetch Third-Party Shared Libraries (Aliyun ARTC 7.6.0 + Native RTS 2.5.0 + FFmpeg 7.1 DLLs)
+        shell: pwsh
+        env:
+          GUA_WIN_ARTC_SDK_URL: ${{ secrets.GUA_WIN_ARTC_SDK_URL }}
+          GUA_WIN_RTS_SDK_URL: ${{ secrets.GUA_WIN_RTS_SDK_URL }}
+          GUA_WIN_FFMPEG_SDK_URL: ${{ secrets.GUA_WIN_FFMPEG_SDK_URL }}
+        run: |
+          .\windows\scripts\fetch-third-party.ps1
+
+      - name: Build Gua.NativeBridge.dll (MSVC x64 Release)
+        shell: pwsh
+        run: |
+          cmake -S windows/Gua.NativeBridge -B windows/build/native -A x64
+          cmake --build windows/build/native --config Release
+          Get-Item windows/build/native/Release/Gua.NativeBridge.dll
+
+      - name: Publish Gua.App (.NET 10 + WinUI 3 1.8 Self-Contained x64)
+        shell: pwsh
+        env:
+          GUA_ARTC_APP_ID: ${{ secrets.GUA_ARTC_APP_ID }}
+          GUA_ARTC_APP_KEY: ${{ secrets.GUA_ARTC_APP_KEY }}
+          GUA_LIVE_PUSH_DOMAIN: ${{ secrets.GUA_LIVE_PUSH_DOMAIN }}
+          GUA_LIVE_PLAY_DOMAIN: ${{ secrets.GUA_LIVE_PLAY_DOMAIN }}
+          GUA_LIVE_APP_NAME: ${{ secrets.GUA_LIVE_APP_NAME }}
+          GUA_LIVE_AUTH_KEY: ${{ secrets.GUA_LIVE_AUTH_KEY }}
+          GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
+          GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
+          GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
+          GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
+          GUA_OSS_PUBLIC_BASE_URL: ${{ secrets.GUA_OSS_PUBLIC_BASE_URL }}
+        run: |
+          $publishDir = Join-Path (Get-Location) "windows\dist\Gua-win-x64\"
+          if (Test-Path $publishDir) { Remove-Item -Recurse -Force $publishDir }
+          New-Item -ItemType Directory -Force -Path $publishDir | Out-Null
+
+          dotnet publish windows/Gua.App/Gua.App.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:Platform=x64 `
+            -p:WindowsAppSDKSelfContained=true `
+            -p:PublishDir="$publishDir"
+
+          # 清理调试符号并补齐 VC++ x64 运行库，确保裸机 Win11 零依赖直接运行
+          Get-ChildItem -Path $publishDir -Recurse -Filter "*.pdb" | Remove-Item -Force -ErrorAction SilentlyContinue
+          .\windows\scripts\copy-vc-redist.ps1 -TargetDir $publishDir
+
+      - name: Build Windows Installer (Inno Setup .exe)
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.prepare-release.outputs.app_version }}
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+
+          $publishDir = Join-Path (Get-Location) "windows\dist\Gua-win-x64"
+          $outDir = Join-Path (Get-Location) "windows\dist"
+          & $iscc `
+            "/DAppVersion=${env:APP_VERSION}" `
+            "/DSourceDir=$publishDir" `
+            "/DOutputDir=$outDir" `
+            "windows\installer\Gua.iss"
+
+          Get-Item windows\dist\*-setup.exe
+
+      - name: Upload Windows Installer Artifact
+        if: ${{ needs.prepare-release.outputs.allow_publish == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gua-win11-x64-setup
+          path: windows/dist/*-setup.exe
+          if-no-files-found: error
+
+      - name: Publish & Upload Windows Installer to GitHub Pre-release
+        if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
+        shell: bash
+        working-directory: windows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
+        run: |
+          shopt -s nullglob
+          FILES=(dist/*-setup.exe)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No installer files found in windows/dist/" >&2
+            exit 1
+          fi
+
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            SHORT_SHA="${GITHUB_SHA:0:7}"
+            NOTES_FILE="$RUNNER_TEMP/windows-release-notes.md"
+            printf '%s\n\n- %s\n- %s\n' \
+              "Gua Windows 11 原生端自动构建预发布版本（.NET 10 + WinUI 3 x64 · commit \`${SHORT_SHA}\`）。" \
+              "双击安装包（\`*-win11-x64-setup.exe\`）即可安装使用，已内置 .NET 10、WinUI 3、VC++ 运行库与硬解动态库，无需预先安装任何环境。" \
+              "支持 OBS eRTMP（H.265 / H.264）与 WHIP 推流，观看端采用超低延时 RTS 原生硬解。" > "$NOTES_FILE"
+
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "Gua Windows Native ${TAG}" \
+              --notes-file "$NOTES_FILE" || gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1
+          fi
+
+          gh release upload "$TAG" "${FILES[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Upload Windows Installer to Aliyun OSS (downloads/)
+        if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
+        shell: bash
+        working-directory: windows
+        env:
+          GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
+          GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
+          GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
+          GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
+        run: |
+          shopt -s nullglob
+          FILES=(dist/*-setup.exe)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No installer files found in windows/dist/" >&2
+            exit 1
+          fi
+          node ../.github/scripts/upload-to-oss.mjs downloads "${FILES[@]}"

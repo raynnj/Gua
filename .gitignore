@@ -44,3 +44,17 @@ ios/Packages/GuaCore/.build/
 ios/Packages/GuaCore/.swiftpm/
 ios/*.xcworkspace/xcuserdata/
 ios/*.xcodeproj/xcuserdata/
+
+# Windows (WinUI 3 + C++ NativeBridge)
+windows/local.secrets.props
+windows/third_party/
+windows/.vs/
+windows/build/
+windows/dist/
+windows/**/bin/
+windows/**/obj/
+windows/**/x64/
+*.user
+*.suo
+*.pdb
+

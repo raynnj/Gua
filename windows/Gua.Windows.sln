@@ -1,0 +1,33 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.12.35527.113
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Gua.Core", "Gua.Core\Gua.Core.csproj", "{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A01}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Gua.Core.Tests", "Gua.Core.Tests\Gua.Core.Tests.csproj", "{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A02}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Gua.App", "Gua.App\Gua.App.csproj", "{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A03}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A01}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A01}.Debug|x64.Build.0 = Debug|Any CPU
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A01}.Release|x64.ActiveCfg = Release|Any CPU
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A01}.Release|x64.Build.0 = Release|Any CPU
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A02}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A02}.Debug|x64.Build.0 = Debug|Any CPU
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A02}.Release|x64.ActiveCfg = Release|Any CPU
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A02}.Release|x64.Build.0 = Release|Any CPU
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A03}.Debug|x64.ActiveCfg = Debug|x64
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A03}.Debug|x64.Build.0 = Debug|x64
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A03}.Release|x64.ActiveCfg = Release|x64
+		{B4B5F4D8-1A41-4A1E-9C9C-1F1A8E3D9A03}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal

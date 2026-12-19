@@ -8,7 +8,7 @@
 
 - **彻底零后端 & 免登录**：打开首屏选好预设头像、昵称，和朋友约一个临时房间号即可进房。
 - **低延迟多人语音**：基于阿里云实时音视频（ARTC），支持多人同时开黑、说话状态指示、一键闭麦/闭耳与后台保活。
-- **超低延时游戏直播**：PC 端 OBS（WHIP 协议）直推阿里云超低延时直播（RTS 2.0），端到端延迟约 200～400ms；支持多人同时开播，点击右侧带直播红标的头像秒切视角。
+- **超低延时游戏直播**：PC 端 OBS（推荐 Enhanced-RTMP H.265 / H.264，同时兼容 WHIP）直推阿里云超低延时直播（RTS 2.0），端到端延迟约 200～400ms；支持多人同时开播，点击右侧带直播红标的头像秒切视角。
 - **双轨独立音量 & 横屏弹幕**：竖屏边看边聊、横屏全屏沉浸观看；独立调节游戏直播音量与队友语音音量；横屏弹幕自动过滤图片/文件，只保留纯文字吐槽。
 - **房内结构化聊天**：消息全部保存在各自设备本地，不经后端落盘；支持纯文字、行内自定义表情（如 `::heart::`）、基于阿里云 OSS 的高清图/动图/视频/文件分享，以及进房自动向在线好友同步最近 10 分钟（上限 100 条）历史消息。
 
@@ -16,19 +16,19 @@
 
 ```mermaid
 flowchart LR
-    OBS["PC OBS Studio (30+ · WHIP)"] --> RTS["阿里云视频直播 RTS 2.0"]
-    RTS -->|"artc:// 200~400ms"| Client["Gua 客户端 (Android / Desktop / iOS)"]
+    OBS["PC OBS Studio (30+ · eRTMP H.265 / WHIP)"] --> RTS["阿里云视频直播 RTS 2.0"]
+    RTS -->|"artc:// 200~400ms"| Client["Gua 客户端 (Android / Windows / Desktop / iOS)"]
     Client <-->|"语音流 + DataChannel 聊天/状态"| ARTC["阿里云实时音视频 ARTC"]
     Client -. "图片 / 动图 / 视频 / 文件" .-> OSS["阿里云 OSS"]
 ```
 
 - **语音与房内聊天**：阿里云 ARTC（媒体通道 `STREAM_MUSIC` 高音质混音 + DataChannel 实时收发消息与 3 秒周期在线状态）。
-- **游戏画面直播**：阿里云视频直播 RTS 2.0（OBS WHIP 推流 → 客户端原生低延时拉流）。
+- **游戏画面直播**：阿里云视频直播 RTS 2.0（OBS eRTMP / WHIP 推流 → 客户端原生低延时拉流与硬件解码）。
 - **媒体与文件附件**：阿里云 OSS（建议配置 7 天自动清理生命周期规则以节省存储费用）。
 
 ## 平台支持与项目结构
 
-项目采用多端 Monorepo 结构，包含 **Android 原生端**、**Windows / macOS 桌面端（Electron）** 与 **iOS 原生端（iOS 26.0+）**，三端共用同一套协议与静态资产：
+项目采用多端 Monorepo 结构，包含 **Android 原生端**、**Windows 11 原生端（.NET 10 + WinUI 3）**、**Apple 原生端（iOS 26.0+ / macOS 26.0+）** 与 **Electron 桌面过渡端**，全端共用同一套协议与静态资产：
 
 ```text
 Gua/
@@ -36,6 +36,7 @@ Gua/
 ├── specs/                  # 跨端共享协议、签名算法与设计文档
 ├── shared/                 # 跨端共享预设头像、自定义表情与测试样例
 ├── android/                # Android 原生客户端 (Kotlin + Jetpack Compose)
+├── windows/                # Windows 11 原生客户端 (.NET 10 WinUI 3 + C++ NativeBridge)
 ├── desktop/                # 桌面端客户端 (Electron · Windows / macOS，内置 renderer/)
 └── ios/                    # Apple 原生客户端 (Swift + SwiftUI · 同时构建 iOS 26.0+ 与 macOS 26.0+)
 ```
@@ -49,7 +50,7 @@ Gua/
 
 ## 本地配置（编译期注入）
 
-为避免在 App 界面暴露配置入口且防止密钥泄露，阿里云相关配置通过本地配置文件在构建时注入，**切勿提交到 Git 仓库**。后续在 `android/local.properties`（或各端本地环境变量）中按模板填入：
+为避免在 App 界面暴露配置入口且防止密钥泄露，阿里云相关配置通过本地配置文件在构建时注入，**切勿提交到 Git 仓库**。分别在 `android/local.properties` 或 `windows/local.secrets.props`（参考对应 `.example` 模板）中填入：
 
 ```properties
 GUA_ARTC_APP_ID=your_artc_app_id
@@ -64,10 +65,10 @@ GUA_OSS_BUCKET=your_bucket
 
 ## PC 主播端 OBS 推流推荐设置
 
-1. 使用 **OBS Studio 30+**，在「设置 → 推流」中将服务选为 **`WHIP`**，粘贴 App 内生成的推流地址。
-2. 编码器推荐硬件 **H.264**（NVENC / QSV / VideoToolbox）：
+1. 使用 **OBS Studio 30+**，推荐在「设置 → 直播」中将服务选为 **`自定义...`**（Enhanced-RTMP，支持 H.265 / H.264），分别填入 App 开播弹窗中的「服务器」与「推流码」；也兼容 `WHIP` 推流。
+2. 编码器推荐硬件 **H.265 (HEVC)** 或 **H.264**（NVENC / QSV / AMF / VideoToolbox）：
    - 码率控制：`CBR`
-   - 分辨率与码率：手机观看推荐 `720p 60fps @ 2500~3000 Kbps`（高清档 `1080p 60fps @ 4500~5000 Kbps`）
+   - 分辨率与码率：H.265 下 `1080p 60fps @ 3000~4500 Kbps` 即可获得清晰流畅画面（H.264 手机观看推荐 `720p 60fps @ 2500~3000 Kbps`）
    - 关键帧间隔：`1s` 或 `2s`
    - 调优：`Ultra Low Latency / Zero Latency`，**最大 B 帧设为 `0`**（避免触发云端转码与额外延迟）
 3. **防回声隔离**：若主播在 PC 上同时开麦，请在 OBS 中静音全局「桌面音频」，改用「应用程序音频捕获」仅采集游戏进程音频。

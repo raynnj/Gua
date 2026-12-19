@@ -1,0 +1,459 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Gua.App.Views.RoomView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Gua.App.Controls">
+
+    <Grid x:Name="RoomRootGrid" Background="{StaticResource GuaBgBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition x:Name="TopBarRow" Height="Auto" />
+            <RowDefinition x:Name="LiveStageRow" Height="Auto" />
+            <RowDefinition x:Name="MessagesRow" Height="*" />
+            <RowDefinition x:Name="InputBarRow" Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- 顶栏：左上返回直接退房 | 纯房间号 + 在线人数绿点 | 右侧仅麦克风与闭耳按钮 -->
+        <Border
+            x:Name="TopBarBorder"
+            Grid.Row="0"
+            Background="{StaticResource GuaSurfaceBrush}"
+            BorderBrush="{StaticResource GuaBorderBrush}"
+            BorderThickness="0,0,0,1"
+            Padding="14,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <Button
+                    Grid.Column="0"
+                    Width="36"
+                    Height="36"
+                    Padding="0"
+                    CornerRadius="10"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    ToolTipService.ToolTip="退出房间"
+                    Click="OnLeaveClick">
+                    <FontIcon Glyph="&#xE72B;" FontSize="15" Foreground="{StaticResource GuaTextPrimaryBrush}" />
+                </Button>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0" Spacing="10">
+                    <TextBlock
+                        x:Name="RoomIdText"
+                        FontSize="16"
+                        FontWeight="SemiBold"
+                        Foreground="{StaticResource GuaTextPrimaryBrush}"
+                        VerticalAlignment="Center" />
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="5">
+                        <Ellipse Width="8" Height="8" Fill="{StaticResource GuaSpeakingBrush}" VerticalAlignment="Center" />
+                        <TextBlock
+                            x:Name="OnlineCountText"
+                            FontSize="12"
+                            Foreground="{StaticResource GuaTextMutedBrush}"
+                            VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock
+                        x:Name="StatusHintText"
+                        FontSize="12"
+                        Foreground="#FBBF24"
+                        VerticalAlignment="Center"
+                        Visibility="Collapsed" />
+                </StackPanel>
+
+                <!-- 右侧仅放麦克风与闭耳图标按钮（右键可切换音频设备） -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
+                    <Button
+                        x:Name="MicButton"
+                        Width="38"
+                        Height="38"
+                        Padding="0"
+                        CornerRadius="10"
+                        BorderThickness="0"
+                        ToolTipService.ToolTip="麦克风（右键切换设备）"
+                        Click="OnToggleMicClick"
+                        RightTapped="OnAudioDeviceMenuRequested">
+                        <FontIcon x:Name="MicIcon" Glyph="&#xE720;" FontSize="16" />
+                    </Button>
+                    <Button
+                        x:Name="DeafenButton"
+                        Width="38"
+                        Height="38"
+                        Padding="0"
+                        CornerRadius="10"
+                        BorderThickness="0"
+                        ToolTipService.ToolTip="闭耳（右键切换设备）"
+                        Click="OnToggleDeafenClick"
+                        RightTapped="OnAudioDeviceMenuRequested">
+                        <FontIcon x:Name="DeafenIcon" Glyph="&#xE7F6;" FontSize="16" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- 看播画面区（竖屏/常规嵌入 16:9，全屏时自动铺满整个窗口） -->
+        <Grid
+            x:Name="LiveStageContainer"
+            Grid.Row="1"
+            Visibility="Collapsed"
+            Background="#05070B"
+            Height="360">
+
+            <SwapChainPanel
+                x:Name="LiveSwapChainPanel"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Stretch"
+                SizeChanged="OnLivePanelSizeChanged" />
+
+            <!-- 弹幕层（仅全屏时启用，严格只消费 type == "text" 纯文字消息） -->
+            <Canvas
+                x:Name="DanmakuCanvas"
+                IsHitTestVisible="False"
+                Visibility="Collapsed" />
+
+            <!-- 播放加载/错误提示 -->
+            <TextBlock
+                x:Name="LiveOverlayMessage"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                FontSize="14"
+                Foreground="#CBD5E1"
+                Visibility="Collapsed" />
+
+            <!-- 左上：LIVE + 主播名 -->
+            <Border
+                HorizontalAlignment="Left"
+                VerticalAlignment="Top"
+                Margin="14"
+                Padding="10,5"
+                CornerRadius="12"
+                Background="#990D0F16">
+                <StackPanel Orientation="Horizontal" Spacing="7">
+                    <Ellipse Width="8" Height="8" Fill="{StaticResource GuaLiveRedBrush}" />
+                    <TextBlock Text="LIVE" FontSize="11" FontWeight="Bold" Foreground="{StaticResource GuaLiveRedBrush}" />
+                    <TextBlock x:Name="LiveHostNameText" FontSize="12" Foreground="White" />
+                </StackPanel>
+            </Border>
+
+            <!-- 右上：关闭看播 -->
+            <Button
+                HorizontalAlignment="Right"
+                VerticalAlignment="Top"
+                Margin="14"
+                Width="32"
+                Height="32"
+                Padding="0"
+                CornerRadius="16"
+                Background="#990D0F16"
+                BorderThickness="0"
+                ToolTipService.ToolTip="关闭画面"
+                Click="OnStopWatchingClick">
+                <FontIcon Glyph="&#xE711;" FontSize="12" Foreground="White" />
+            </Button>
+
+            <!-- 全屏模式下右侧迷你浮动切主播头像列 -->
+            <Border
+                x:Name="FullscreenHostRail"
+                Visibility="Collapsed"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Center"
+                Margin="0,0,14,0"
+                Padding="6"
+                CornerRadius="18"
+                Background="#99141722"
+                BorderBrush="{StaticResource GuaBorderBrush}"
+                BorderThickness="1">
+                <StackPanel x:Name="FullscreenHostStack" Spacing="8" />
+            </Border>
+
+            <!-- 底部看播控制栏（双轨音量抽屉 + 静音 + 全屏 + 全屏快捷弹幕输入） -->
+            <Border
+                VerticalAlignment="Bottom"
+                Padding="14,10"
+                Background="#A60D0F16">
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- 左下：双轨独立音量抽屉 -->
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
+                        <Button
+                            Height="32"
+                            Padding="10,0"
+                            CornerRadius="8"
+                            Background="#33FFFFFF"
+                            BorderThickness="0">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE767;" FontSize="13" Foreground="White" />
+                                <TextBlock Text="音量" FontSize="12" Foreground="White" />
+                            </StackPanel>
+                            <Button.Flyout>
+                                <Flyout Placement="TopEdgeAlignedLeft">
+                                    <StackPanel Width="230" Spacing="12" Padding="4">
+                                        <StackPanel Spacing="4">
+                                            <Grid>
+                                                <TextBlock Text="直播音量" FontSize="12" Foreground="{StaticResource GuaTextPrimaryBrush}" />
+                                                <TextBlock x:Name="LiveVolumeLabel" HorizontalAlignment="Right" FontSize="12" Foreground="{StaticResource GuaTextMutedBrush}" />
+                                            </Grid>
+                                            <Slider x:Name="LiveVolumeSlider" Minimum="0" Maximum="150" ValueChanged="OnLiveVolumeChanged" />
+                                        </StackPanel>
+                                        <StackPanel Spacing="4">
+                                            <Grid>
+                                                <TextBlock Text="语音音量" FontSize="12" Foreground="{StaticResource GuaTextPrimaryBrush}" />
+                                                <TextBlock x:Name="VoiceVolumeLabel" HorizontalAlignment="Right" FontSize="12" Foreground="{StaticResource GuaTextMutedBrush}" />
+                                            </Grid>
+                                            <Slider x:Name="VoiceVolumeSlider" Minimum="0" Maximum="150" ValueChanged="OnVoiceVolumeChanged" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Flyout>
+                            </Button.Flyout>
+                        </Button>
+
+                        <Button
+                            x:Name="FullscreenDanmakuToggle"
+                            Visibility="Collapsed"
+                            Height="32"
+                            Padding="10,0"
+                            CornerRadius="8"
+                            Background="#33FFFFFF"
+                            BorderThickness="0"
+                            Content="弹幕开"
+                            FontSize="12"
+                            Foreground="White"
+                            Click="OnToggleDanmakuClick" />
+                    </StackPanel>
+
+                    <!-- 全屏快捷发弹幕输入框 -->
+                    <TextBox
+                        x:Name="FullscreenDanmakuInput"
+                        Grid.Column="1"
+                        Visibility="Collapsed"
+                        PlaceholderText="发条弹幕一起吐槽..."
+                        Height="32"
+                        FontSize="13"
+                        CornerRadius="16"
+                        Background="#66141722"
+                        BorderBrush="{StaticResource GuaBorderBrush}"
+                        KeyDown="OnFullscreenDanmakuKeyDown" />
+
+                    <!-- 右下：全屏麦克风 + 静音 + 全屏切换 -->
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
+                        <Button
+                            x:Name="FullscreenMicBtn"
+                            Visibility="Collapsed"
+                            Width="32"
+                            Height="32"
+                            Padding="0"
+                            CornerRadius="8"
+                            Background="#33FFFFFF"
+                            BorderThickness="0"
+                            Click="OnToggleMicClick">
+                            <FontIcon x:Name="FullscreenMicIcon" Glyph="&#xE720;" FontSize="13" Foreground="White" />
+                        </Button>
+                        <Button
+                            Width="32"
+                            Height="32"
+                            Padding="0"
+                            CornerRadius="8"
+                            Background="#33FFFFFF"
+                            BorderThickness="0"
+                            ToolTipService.ToolTip="直播静音"
+                            Click="OnToggleLiveMuteClick">
+                            <FontIcon x:Name="LiveMuteIcon" Glyph="&#xE767;" FontSize="13" Foreground="White" />
+                        </Button>
+                        <Button
+                            Width="32"
+                            Height="32"
+                            Padding="0"
+                            CornerRadius="8"
+                            Background="#33FFFFFF"
+                            BorderThickness="0"
+                            ToolTipService.ToolTip="全屏 / 退出全屏"
+                            Click="OnToggleFullscreenClick">
+                            <FontIcon x:Name="FullscreenIcon" Glyph="&#xE740;" FontSize="13" Foreground="White" />
+                        </Button>
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- 消息流区域 + 严格限定在本区域内的右侧浮动语音列（绝不遮挡底部输入栏） -->
+        <Grid x:Name="MessagesAreaGrid" Grid.Row="2">
+            <ScrollViewer
+                x:Name="MessagesScroller"
+                VerticalScrollBarVisibility="Auto"
+                HorizontalScrollBarVisibility="Disabled"
+                Padding="16,12,68,12">
+                <StackPanel x:Name="MessagesStack" Spacing="12" />
+            </ScrollViewer>
+
+            <!-- 右侧浮动语音列 -->
+            <Border
+                HorizontalAlignment="Right"
+                VerticalAlignment="Top"
+                Margin="0,12,12,12"
+                Padding="6"
+                CornerRadius="18"
+                Background="#CC1C2030"
+                BorderBrush="{StaticResource GuaBorderBrush}"
+                BorderThickness="1">
+                <StackPanel Spacing="8" HorizontalAlignment="Center">
+                    <Button
+                        Width="26"
+                        Height="22"
+                        Padding="0"
+                        CornerRadius="8"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        ToolTipService.ToolTip="折叠 / 展开成员列"
+                        Click="OnToggleRailCollapseClick">
+                        <FontIcon x:Name="RailCollapseIcon" Glyph="&#xE70E;" FontSize="10" Foreground="{StaticResource GuaTextMutedBrush}" />
+                    </Button>
+                    <StackPanel x:Name="VoiceRailStack" Spacing="8" HorizontalAlignment="Center" />
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <!-- 底部输入栏：左侧 + 菜单（图片/视频、文件、开播）、文本框、静默字节计数、68 纯动图表情面板、发送 -->
+        <Border
+            x:Name="InputBarBorder"
+            Grid.Row="3"
+            Background="{StaticResource GuaSurfaceBrush}"
+            BorderBrush="{StaticResource GuaBorderBrush}"
+            BorderThickness="0,1,0,0"
+            Padding="12,10">
+            <StackPanel Spacing="6">
+                <!-- 上传进度条（仅上传中显示） -->
+                <Border
+                    x:Name="UploadProgressBarContainer"
+                    Visibility="Collapsed"
+                    Background="{StaticResource GuaOverlayBrush}"
+                    CornerRadius="10"
+                    Padding="10,6">
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="4">
+                            <TextBlock x:Name="UploadProgressLabel" FontSize="12" Foreground="{StaticResource GuaTextPrimaryBrush}" />
+                            <ProgressBar x:Name="UploadProgressBar" Minimum="0" Maximum="100" Height="4" />
+                        </StackPanel>
+                        <Button
+                            Grid.Column="1"
+                            Content="取消"
+                            FontSize="12"
+                            Padding="10,4"
+                            CornerRadius="8"
+                            Click="OnCancelUploadClick" />
+                    </Grid>
+                </Border>
+
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- + 折叠面板 -->
+                    <Button
+                        Grid.Column="0"
+                        Width="38"
+                        Height="38"
+                        Padding="0"
+                        CornerRadius="11"
+                        Background="{StaticResource GuaOverlayBrush}"
+                        BorderBrush="{StaticResource GuaBorderBrush}"
+                        BorderThickness="1"
+                        ToolTipService.ToolTip="更多功能">
+                        <FontIcon Glyph="&#xE710;" FontSize="15" Foreground="{StaticResource GuaTextPrimaryBrush}" />
+                        <Button.Flyout>
+                            <MenuFlyout Placement="TopEdgeAlignedLeft">
+                                <MenuFlyoutItem Text="图片 / 视频" Click="OnPickMediaClick">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEB9F;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutItem Text="文件" Click="OnPickFileClick">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8A5;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem x:Name="BroadcastMenuItem" Text="开播" Click="OnOpenBroadcastDialogClick">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE714;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                            </MenuFlyout>
+                        </Button.Flyout>
+                    </Button>
+
+                    <!-- 消息输入框 + >=500B 静默字节计数 -->
+                    <Grid Grid.Column="1">
+                        <TextBox
+                            x:Name="MessageInputBox"
+                            PlaceholderText="发消息...（Enter 发送，Shift+Enter 换行）"
+                            AcceptsReturn="True"
+                            TextWrapping="Wrap"
+                            MaxHeight="96"
+                            FontSize="14"
+                            Padding="12,8,54,8"
+                            CornerRadius="12"
+                            Background="{StaticResource GuaBgBrush}"
+                            BorderBrush="{StaticResource GuaBorderBrush}"
+                            TextChanged="OnMessageInputTextChanged"
+                            PreviewKeyDown="OnMessageInputPreviewKeyDown" />
+                        <TextBlock
+                            x:Name="ByteCountText"
+                            Visibility="Collapsed"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Bottom"
+                            Margin="0,0,10,8"
+                            FontSize="11"
+                            Foreground="{StaticResource GuaTextMutedBrush}"
+                            IsHitTestVisible="False" />
+                    </Grid>
+
+                    <!-- 68 套纯动图表情面板（不在表情后添加文字说明） -->
+                    <Button
+                        x:Name="EmojiButton"
+                        Grid.Column="2"
+                        Width="38"
+                        Height="38"
+                        Padding="0"
+                        CornerRadius="11"
+                        Background="{StaticResource GuaOverlayBrush}"
+                        BorderBrush="{StaticResource GuaBorderBrush}"
+                        BorderThickness="1"
+                        ToolTipService.ToolTip="表情">
+                        <FontIcon Glyph="&#xE76E;" FontSize="16" Foreground="{StaticResource GuaTextPrimaryBrush}" />
+                        <Button.Flyout>
+                            <Flyout Placement="TopEdgeAlignedRight">
+                                <ScrollViewer Width="320" MaxHeight="260" VerticalScrollBarVisibility="Auto">
+                                    <controls:WrapPanel x:Name="EmojiGrid" HorizontalSpacing="2" VerticalSpacing="2" />
+                                </ScrollViewer>
+                            </Flyout>
+                        </Button.Flyout>
+                    </Button>
+
+                    <!-- 发送按钮 -->
+                    <Button
+                        Grid.Column="3"
+                        Width="42"
+                        Height="38"
+                        Padding="0"
+                        CornerRadius="11"
+                        Background="{StaticResource GuaPrimaryGradient}"
+                        BorderThickness="0"
+                        ToolTipService.ToolTip="发送"
+                        Click="OnSendMessageClick">
+                        <FontIcon Glyph="&#xE724;" FontSize="15" Foreground="White" />
+                    </Button>
+                </Grid>
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>

@@ -1,0 +1,958 @@
+using System.Collections.Specialized;
+using System.Diagnostics;
+using Gua.App.Helpers;
+using Gua.App.ViewModels;
+using Gua.Core.Engines;
+using Gua.Core.Protocol;
+using Microsoft.UI;
+using Microsoft.UI.Input;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Media.Core;
+using Windows.Storage.Pickers;
+using Windows.System;
+using Windows.UI;
+using Windows.UI.Core;
+using WinRT;
+using WinRT.Interop;
+
+namespace Gua.App.Views;
+
+public sealed partial class RoomView : UserControl
+{
+    private readonly RoomSessionController _controller;
+    private readonly nint _hwnd;
+    private readonly Action _onLeaveRoom;
+    private readonly Action<bool> _onFullscreenChanged;
+
+    private bool _railCollapsed;
+    private bool _isFullscreen;
+    private bool _danmakuEnabled = true;
+    private bool _emojiGridBuilt;
+    private bool _updatingSliders;
+    private int _danmakuLane;
+    private int _renderedMessageCount;
+
+    public RoomView(
+        RoomSessionController controller,
+        nint hwnd,
+        Action onLeaveRoom,
+        Action<bool> onFullscreenChanged)
+    {
+        InitializeComponent();
+        _controller = controller;
+        _hwnd = hwnd;
+        _onLeaveRoom = onLeaveRoom;
+        _onFullscreenChanged = onFullscreenChanged;
+
+        _controller.StateChanged += RefreshUi;
+        _controller.Messages.CollectionChanged += OnMessagesCollectionChanged;
+        _controller.DanmakuArrived += OnDanmakuArrived;
+        _controller.UploadProgressChanged += OnUploadProgressChanged;
+
+        Loaded += OnLoaded;
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        AttachSwapChainPanel();
+        BuildEmojiGridIfNeeded();
+        RefreshUi();
+    }
+
+    public void OnRoomEntered()
+    {
+        _isFullscreen = false;
+        _renderedMessageCount = 0;
+        MessagesStack.Children.Clear();
+        RebuildAllMessages();
+        AttachSwapChainPanel();
+        BuildEmojiGridIfNeeded();
+        RefreshUi();
+    }
+
+    public void OnRoomLeaving()
+    {
+        if (_isFullscreen)
+        {
+            SetFullscreenMode(false);
+        }
+        DanmakuCanvas.Children.Clear();
+    }
+
+    private void AttachSwapChainPanel()
+    {
+        try
+        {
+            var unk = MarshalInterface<SwapChainPanel>.FromManaged(LiveSwapChainPanel);
+            _controller.AttachLiveSurface(unk);
+            if (unk != nint.Zero)
+            {
+                System.Runtime.InteropServices.Marshal.Release(unk);
+            }
+        }
+        catch
+        {
+            // ignore if surface not ready yet
+        }
+    }
+
+    private void BuildEmojiGridIfNeeded()
+    {
+        if (_emojiGridBuilt) return;
+        _emojiGridBuilt = true;
+        EmojiGrid.Children.Clear();
+
+        // 遵守 AGENTS.md：纯动图表情网格，不在表情后添加文字说明
+        foreach (var emoji in _controller.Assets.Emojis)
+        {
+            var path = _controller.Assets.GetEmojiFilePath(emoji.Code);
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) continue;
+
+            var img = new Image
+            {
+                Width = 34,
+                Height = 34,
+                Source = new BitmapImage(new Uri(path)),
+            };
+            var btn = new Button
+            {
+                Width = 44,
+                Height = 44,
+                Padding = new Thickness(4),
+                Margin = new Thickness(2),
+                CornerRadius = new CornerRadius(10),
+                Background = new SolidColorBrush(Colors.Transparent),
+                BorderThickness = new Thickness(0),
+                Content = img,
+            };
+            var code = emoji.Code;
+            btn.Click += (_, _) =>
+            {
+                var token = $"::{code}::";
+                var next = MessageInputBox.Text + token;
+                if (MessageValidator.GetUtf8ByteLength(next) <= MessageValidator.MaxTextUtf8Bytes)
+                {
+                    MessageInputBox.Text = next;
+                    MessageInputBox.SelectionStart = MessageInputBox.Text.Length;
+                }
+            };
+            EmojiGrid.Children.Add(btn);
+        }
+    }
+
+    private void RefreshUi()
+    {
+        RoomIdText.Text = _controller.RoomId;
+        OnlineCountText.Text = $"{_controller.Members.Count} 人在线";
+
+        if (!string.IsNullOrWhiteSpace(_controller.StatusHint))
+        {
+            StatusHintText.Text = _controller.StatusHint;
+            StatusHintText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            StatusHintText.Visibility = Visibility.Collapsed;
+        }
+
+        // 麦克风与闭耳状态
+        MicIcon.Glyph = _controller.MicMuted ? "\uF781" : "\uE720";
+        MicButton.Background = new SolidColorBrush(_controller.MicMuted
+            ? Color.FromArgb(48, 0xEF, 0x44, 0x44)
+            : Color.FromArgb(48, 0x22, 0xC5, 0x5E));
+        MicIcon.Foreground = new SolidColorBrush(_controller.MicMuted
+            ? Color.FromArgb(255, 0xF8, 0x71, 0x71)
+            : Color.FromArgb(255, 0x4A, 0xDE, 0x80));
+        FullscreenMicIcon.Glyph = MicIcon.Glyph;
+
+        DeafenIcon.Glyph = _controller.Deafened ? "\uE74F" : "\uE7F6";
+        DeafenButton.Background = new SolidColorBrush(_controller.Deafened
+            ? Color.FromArgb(56, 0xEF, 0x44, 0x44)
+            : Color.FromArgb(255, 0x1C, 0x20, 0x30));
+        DeafenIcon.Foreground = new SolidColorBrush(_controller.Deafened
+            ? Color.FromArgb(255, 0xF8, 0x71, 0x71)
+            : Color.FromArgb(255, 0xE2, 0xE8, 0xF0));
+
+        BroadcastMenuItem.Text = _controller.IsBroadcastingLive ? "直播设置（直播中）" : "开播";
+
+        // 直播看播区
+        var isWatching = !string.IsNullOrWhiteSpace(_controller.WatchingStream);
+        LiveStageContainer.Visibility = isWatching ? Visibility.Visible : Visibility.Collapsed;
+        if (!isWatching && _isFullscreen)
+        {
+            SetFullscreenMode(false);
+        }
+
+        LiveHostNameText.Text = _controller.GetWatchingHostName() ?? string.Empty;
+        LiveMuteIcon.Glyph = _controller.LiveMuted ? "\uE74F" : "\uE767";
+
+        LiveOverlayMessage.Visibility = _controller.LiveState switch
+        {
+            LivePlayerState.Connecting => Visibility.Visible,
+            LivePlayerState.Reconnecting => Visibility.Visible,
+            LivePlayerState.Error => Visibility.Visible,
+            _ => Visibility.Collapsed,
+        };
+        LiveOverlayMessage.Text = _controller.LiveState switch
+        {
+            LivePlayerState.Connecting => "正在连接画面...",
+            LivePlayerState.Reconnecting => "画面重连中...",
+            LivePlayerState.Error => _controller.StatusHint ?? "暂时无法连接画面",
+            _ => string.Empty,
+        };
+
+        // 双轨独立音量滑块同步
+        _updatingSliders = true;
+        var livePct = Math.Round(_controller.LiveVolume * 100);
+        var voicePct = Math.Round(_controller.VoiceVolume * 100);
+        LiveVolumeSlider.Value = livePct;
+        VoiceVolumeSlider.Value = voicePct;
+        LiveVolumeLabel.Text = $"{livePct:F0}%";
+        VoiceVolumeLabel.Text = $"{voicePct:F0}%";
+        _updatingSliders = false;
+
+        RenderVoiceRail();
+    }
+
+    private void RenderVoiceRail()
+    {
+        VoiceRailStack.Children.Clear();
+        FullscreenHostStack.Children.Clear();
+
+        RailCollapseIcon.Glyph = _railCollapsed ? "\uE70D" : "\uE70E";
+        VoiceRailStack.Visibility = _railCollapsed ? Visibility.Collapsed : Visibility.Visible;
+
+        foreach (var member in _controller.Members)
+        {
+            VoiceRailStack.Children.Add(CreateMemberAvatarButton(member, 28));
+            if (!string.IsNullOrWhiteSpace(member.LiveStream))
+            {
+                FullscreenHostStack.Children.Add(CreateMemberAvatarButton(member, 30));
+            }
+        }
+
+        FullscreenHostRail.Visibility =
+            (_isFullscreen && FullscreenHostStack.Children.Count > 0)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+    }
+
+    private FrameworkElement CreateMemberAvatarButton(RoomMemberItem member, double size)
+    {
+        var grid = new Grid { Width = size + 6, Height = size + 6 };
+        var avatar = AvatarImageHelper.CreateAvatarCircle(_controller.Assets, member.AvatarId, size, member.IsSpeaking);
+        grid.Children.Add(avatar);
+
+        var isLive = !string.IsNullOrWhiteSpace(member.LiveStream);
+        if (isLive)
+        {
+            var badge = new Border
+            {
+                Width = 10,
+                Height = 10,
+                CornerRadius = new CornerRadius(5),
+                Background = new SolidColorBrush(Color.FromArgb(255, 0xEF, 0x44, 0x44)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(255, 0x0D, 0x0F, 0x16)),
+                BorderThickness = new Thickness(1.5),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+            };
+            grid.Children.Add(badge);
+        }
+
+        var btn = new Button
+        {
+            Padding = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius((size + 6) / 2.0),
+            Content = grid,
+        };
+        var tip = isLive ? $"{member.Name}（直播中，点击观看）" : member.Name;
+        ToolTipService.SetToolTip(btn, tip);
+
+        if (isLive)
+        {
+            var captured = member;
+            btn.Click += (_, _) => _controller.WatchMemberLive(captured);
+        }
+        return btn;
+    }
+
+    private void OnMessagesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action == NotifyCollectionChangedAction.Add &&
+            e.NewStartingIndex == _renderedMessageCount &&
+            e.NewItems is not null)
+        {
+            foreach (ChatItem item in e.NewItems)
+            {
+                MessagesStack.Children.Add(BuildMessageRow(item));
+                _renderedMessageCount++;
+            }
+            ScrollMessagesToBottom();
+        }
+        else
+        {
+            RebuildAllMessages();
+        }
+    }
+
+    private void RebuildAllMessages()
+    {
+        MessagesStack.Children.Clear();
+        foreach (var item in _controller.Messages)
+        {
+            MessagesStack.Children.Add(BuildMessageRow(item));
+        }
+        _renderedMessageCount = _controller.Messages.Count;
+        ScrollMessagesToBottom();
+    }
+
+    private void ScrollMessagesToBottom()
+    {
+        DispatcherQueue.TryEnqueue(() =>
+            MessagesScroller.ChangeView(null, MessagesScroller.ScrollableHeight, null, disableAnimation: false));
+    }
+
+    /// <summary>
+    /// 遵守 AGENTS.md：全员消息（含自己）统一左对齐展示。
+    /// </summary>
+    private UIElement BuildMessageRow(ChatItem item)
+    {
+        var row = new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            ColumnSpacing = 10,
+        };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var avatar = AvatarImageHelper.CreateAvatarCircle(_controller.Assets, item.Avatar, 32);
+        avatar.VerticalAlignment = VerticalAlignment.Top;
+        Grid.SetColumn(avatar, 0);
+        row.Children.Add(avatar);
+
+        var contentStack = new StackPanel { Spacing = 4, HorizontalAlignment = HorizontalAlignment.Left };
+        Grid.SetColumn(contentStack, 1);
+
+        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        header.Children.Add(new TextBlock
+        {
+            Text = item.Name,
+            FontSize = 12,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 0xCB, 0xD5, 0xE1)),
+        });
+        var timeStr = DateTimeOffset.FromUnixTimeMilliseconds(item.Ts).ToLocalTime().ToString("HH:mm");
+        header.Children.Add(new TextBlock
+        {
+            Text = timeStr,
+            FontSize = 11,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 0x64, 0x74, 0x8B)),
+        });
+        contentStack.Children.Add(header);
+
+        if (string.Equals(item.Type, ChatTypes.Text, StringComparison.Ordinal))
+        {
+            var textBody = item.TryGetTextBody();
+            contentStack.Children.Add(BuildTextMessageContent(textBody?.Text ?? string.Empty));
+        }
+        else if (string.Equals(item.Type, ChatTypes.File, StringComparison.Ordinal))
+        {
+            var fileBody = item.TryGetFileBody();
+            if (fileBody is not null)
+            {
+                contentStack.Children.Add(BuildFileMessageContent(fileBody));
+            }
+        }
+
+        row.Children.Add(contentStack);
+        return row;
+    }
+
+    private UIElement BuildTextMessageContent(string text)
+    {
+        var singleCode = MessageValidator.ExtractSingleEmojiCode(text);
+        if (!string.IsNullOrEmpty(singleCode))
+        {
+            var emojiPath = _controller.Assets.GetEmojiFilePath(singleCode);
+            if (!string.IsNullOrEmpty(emojiPath) && File.Exists(emojiPath))
+            {
+                return new Image
+                {
+                    Width = 56,
+                    Height = 56,
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Source = new BitmapImage(new Uri(emojiPath)),
+                };
+            }
+        }
+
+        var rtb = new RichTextBlock
+        {
+            FontSize = 14,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 0xF1, 0xF5, 0xF9)),
+            IsTextSelectionEnabled = true,
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 640,
+        };
+        var para = new Paragraph();
+        foreach (var seg in MessageValidator.TokenizeEmojiText(text))
+        {
+            switch (seg)
+            {
+                case PlainTextSegment p:
+                    para.Inlines.Add(new Run { Text = p.Value });
+                    break;
+                case EmojiSegment e:
+                    var emojiPath = _controller.Assets.GetEmojiFilePath(e.Code);
+                    if (!string.IsNullOrEmpty(emojiPath) && File.Exists(emojiPath))
+                    {
+                        para.Inlines.Add(new InlineUIContainer
+                        {
+                            Child = new Image
+                            {
+                                Width = 22,
+                                Height = 22,
+                                Margin = new Thickness(1, 0, 1, -4),
+                                Source = new BitmapImage(new Uri(emojiPath)),
+                            },
+                        });
+                    }
+                    else
+                    {
+                        para.Inlines.Add(new Run { Text = e.Raw });
+                    }
+                    break;
+            }
+        }
+        rtb.Blocks.Add(para);
+
+        return new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(255, 0x14, 0x17, 0x22)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(32, 255, 255, 255)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(12, 8, 12, 8),
+            Child = rtb,
+        };
+    }
+
+    private UIElement BuildFileMessageContent(FileBody file)
+    {
+        var resolvedUrl = _controller.ResolveMediaUrl(file.Url);
+        var hasValidUri = Uri.TryCreate(resolvedUrl, UriKind.Absolute, out var mediaUri);
+
+        if (hasValidUri && mediaUri is not null && file.Kind is FileKinds.Image or FileKinds.Gif)
+        {
+            var img = new Image
+            {
+                MaxWidth = 300,
+                MaxHeight = 240,
+                Stretch = Stretch.Uniform,
+                Source = new BitmapImage(mediaUri),
+            };
+            var btn = new Button
+            {
+                Padding = new Thickness(0),
+                CornerRadius = new CornerRadius(12),
+                Background = new SolidColorBrush(Color.FromArgb(255, 0x14, 0x17, 0x22)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(32, 255, 255, 255)),
+                Content = img,
+            };
+            btn.Click += async (_, _) => await ShowImageLightboxAsync(resolvedUrl, file.FileName);
+            return btn;
+        }
+
+        if (hasValidUri && mediaUri is not null && file.Kind == FileKinds.Video)
+        {
+            var player = new MediaPlayerElement
+            {
+                Width = 340,
+                Height = 196,
+                AreTransportControlsEnabled = true,
+                AutoPlay = false,
+                Source = MediaSource.CreateFromUri(mediaUri),
+            };
+            return new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Background = new SolidColorBrush(Colors.Black),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(32, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
+                Child = player,
+            };
+        }
+
+        // 通用文件卡片
+        var card = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(255, 0x14, 0x17, 0x22)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(38, 255, 255, 255)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(12, 10, 12, 10),
+            MinWidth = 220,
+            MaxWidth = 360,
+        };
+        var stack = new Grid { ColumnSpacing = 10 };
+        stack.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        stack.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        stack.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        stack.Children.Add(new FontIcon { Glyph = "\uE8A5", FontSize = 20, Foreground = new SolidColorBrush(Color.FromArgb(255, 0x81, 0x8C, 0xF8)) });
+
+        var info = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        info.Children.Add(new TextBlock { Text = file.FileName, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis });
+        info.Children.Add(new TextBlock { Text = AvatarImageHelper.FormatFileSize(file.Size), FontSize = 11, Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)) });
+        Grid.SetColumn(info, 1);
+        stack.Children.Add(info);
+
+        var openBtn = new Button
+        {
+            Content = "打开",
+            FontSize = 12,
+            Padding = new Thickness(10, 4, 10, 4),
+            CornerRadius = new CornerRadius(8),
+        };
+        openBtn.Click += (_, _) =>
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(resolvedUrl) { UseShellExecute = true });
+            }
+            catch
+            {
+                // ignore
+            }
+        };
+        Grid.SetColumn(openBtn, 2);
+        stack.Children.Add(openBtn);
+        card.Child = stack;
+        return card;
+    }
+
+    private async Task ShowImageLightboxAsync(string url, string title)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            CloseButtonText = "关闭",
+            XamlRoot = XamlRoot,
+            Content = new Image
+            {
+                MaxWidth = 760,
+                MaxHeight = 520,
+                Stretch = Stretch.Uniform,
+                Source = new BitmapImage(new Uri(url)),
+            },
+        };
+        await dialog.ShowAsync();
+    }
+
+    private void OnDanmakuArrived(string senderName, string text)
+    {
+        if (!_isFullscreen || !_danmakuEnabled) return;
+        var width = DanmakuCanvas.ActualWidth > 0 ? DanmakuCanvas.ActualWidth : 1080;
+        var laneY = 58 + (_danmakuLane++ % 6) * 36;
+
+        var tb = new TextBlock
+        {
+            Text = $"{senderName}: {text}",
+            FontSize = 16,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Colors.White),
+        };
+        var pill = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(110, 0x0D, 0x0F, 0x16)),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(10, 4, 10, 4),
+            Child = tb,
+        };
+
+        var tt = new TranslateTransform { X = width + 20, Y = laneY };
+        pill.RenderTransform = tt;
+        DanmakuCanvas.Children.Add(pill);
+
+        var anim = new DoubleAnimation
+        {
+            From = width + 20,
+            To = -520,
+            Duration = TimeSpan.FromSeconds(7),
+        };
+        var sb = new Storyboard();
+        Storyboard.SetTarget(anim, tt);
+        Storyboard.SetTargetProperty(anim, "X");
+        sb.Children.Add(anim);
+        sb.Completed += (_, _) => DanmakuCanvas.Children.Remove(pill);
+        sb.Begin();
+    }
+
+    private void OnUploadProgressChanged(Gua.Core.Media.UploadProgressInfo? progress)
+    {
+        if (progress is null)
+        {
+            UploadProgressBarContainer.Visibility = Visibility.Collapsed;
+            return;
+        }
+        UploadProgressBarContainer.Visibility = Visibility.Visible;
+        var resumedTag = progress.Resumed ? "（续传）" : string.Empty;
+        UploadProgressLabel.Text = $"正在上传 {progress.FileName}{resumedTag} · {progress.Percent}%";
+        UploadProgressBar.Value = progress.Percent;
+    }
+
+    private void OnMessageInputTextChanged(object sender, TextChangedEventArgs e)
+    {
+        var bytes = MessageValidator.GetUtf8ByteLength(MessageInputBox.Text);
+        if (bytes > MessageValidator.MaxTextUtf8Bytes)
+        {
+            MessageInputBox.Text = MessageValidator.TrimToUtf8Bytes(MessageInputBox.Text, MessageValidator.MaxTextUtf8Bytes);
+            MessageInputBox.SelectionStart = MessageInputBox.Text.Length;
+            bytes = MessageValidator.GetUtf8ByteLength(MessageInputBox.Text);
+        }
+
+        // 遵守 specs/design.md：仅在接近 680B 上限（>= 500B）时显示静默计数
+        if (bytes >= MessageValidator.SilentCounterThresholdBytes)
+        {
+            ByteCountText.Text = $"{bytes}/{MessageValidator.MaxTextUtf8Bytes}";
+            ByteCountText.Foreground = new SolidColorBrush(bytes >= MessageValidator.MaxTextUtf8Bytes
+                ? Color.FromArgb(255, 0xF8, 0x71, 0x71)
+                : Color.FromArgb(255, 0x94, 0xA3, 0xB8));
+            ByteCountText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ByteCountText.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void OnMessageInputPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Enter)
+        {
+            var shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
+            if (!shift)
+            {
+                e.Handled = true;
+                SendCurrentMessage();
+            }
+        }
+    }
+
+    private void OnSendMessageClick(object sender, RoutedEventArgs e) => SendCurrentMessage();
+
+    private void SendCurrentMessage()
+    {
+        if (_controller.TrySendTextMessage(MessageInputBox.Text, out _))
+        {
+            MessageInputBox.Text = string.Empty;
+        }
+    }
+
+    private void OnFullscreenDanmakuKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Enter)
+        {
+            e.Handled = true;
+            if (_controller.TrySendTextMessage(FullscreenDanmakuInput.Text, out _))
+            {
+                FullscreenDanmakuInput.Text = string.Empty;
+            }
+        }
+    }
+
+    private void OnLeaveClick(object sender, RoutedEventArgs e) => _onLeaveRoom();
+    private void OnToggleMicClick(object sender, RoutedEventArgs e) => _controller.ToggleMic();
+    private void OnToggleDeafenClick(object sender, RoutedEventArgs e) => _controller.ToggleDeafen();
+    private void OnStopWatchingClick(object sender, RoutedEventArgs e) => _controller.StopWatchingLive();
+    private void OnToggleLiveMuteClick(object sender, RoutedEventArgs e) => _controller.ToggleLiveMuted();
+    private void OnCancelUploadClick(object sender, RoutedEventArgs e) => _controller.CancelUpload();
+
+    private void OnToggleRailCollapseClick(object sender, RoutedEventArgs e)
+    {
+        _railCollapsed = !_railCollapsed;
+        RenderVoiceRail();
+    }
+
+    private void OnToggleDanmakuClick(object sender, RoutedEventArgs e)
+    {
+        _danmakuEnabled = !_danmakuEnabled;
+        FullscreenDanmakuToggle.Content = _danmakuEnabled ? "弹幕开" : "弹幕关";
+        if (!_danmakuEnabled) DanmakuCanvas.Children.Clear();
+    }
+
+    private void OnToggleFullscreenClick(object sender, RoutedEventArgs e) =>
+        SetFullscreenMode(!_isFullscreen);
+
+    private void SetFullscreenMode(bool fullscreen)
+    {
+        _isFullscreen = fullscreen;
+        _onFullscreenChanged(fullscreen);
+
+        TopBarBorder.Visibility = fullscreen ? Visibility.Collapsed : Visibility.Visible;
+        MessagesAreaGrid.Visibility = fullscreen ? Visibility.Collapsed : Visibility.Visible;
+        InputBarBorder.Visibility = fullscreen ? Visibility.Collapsed : Visibility.Visible;
+
+        LiveStageRow.Height = fullscreen ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
+        MessagesRow.Height = fullscreen ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+        LiveStageContainer.Height = fullscreen ? double.NaN : 360;
+
+        DanmakuCanvas.Visibility = fullscreen ? Visibility.Visible : Visibility.Collapsed;
+        FullscreenDanmakuToggle.Visibility = fullscreen ? Visibility.Visible : Visibility.Collapsed;
+        FullscreenDanmakuInput.Visibility = fullscreen ? Visibility.Visible : Visibility.Collapsed;
+        FullscreenMicBtn.Visibility = fullscreen ? Visibility.Visible : Visibility.Collapsed;
+        FullscreenIcon.Glyph = fullscreen ? "\uE73F" : "\uE740";
+
+        RenderVoiceRail();
+    }
+
+    private void OnLivePanelSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        _controller.ResizeLiveSurface((int)Math.Max(2, e.NewSize.Width), (int)Math.Max(2, e.NewSize.Height));
+    }
+
+    private void OnLiveVolumeChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        if (_updatingSliders) return;
+        _controller.SetLiveVolume((float)(e.NewValue / 100.0));
+    }
+
+    private void OnVoiceVolumeChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        if (_updatingSliders) return;
+        _controller.SetVoiceVolume((float)(e.NewValue / 100.0));
+    }
+
+    private void OnAudioDeviceMenuRequested(object sender, RightTappedRoutedEventArgs e)
+    {
+        var flyout = new MenuFlyout();
+        var recSub = new MenuFlyoutSubItem { Text = "输入设备（麦克风）" };
+        var currentRec = _controller.GetCurrentRecordingDeviceId();
+        var recDevices = _controller.GetRecordingDevices();
+        if (recDevices.Count == 0)
+        {
+            recSub.Items.Add(new MenuFlyoutItem { Text = "系统默认", IsEnabled = false });
+        }
+        else
+        {
+            foreach (var d in recDevices)
+            {
+                var item = new ToggleMenuFlyoutItem
+                {
+                    Text = d.DeviceName,
+                    IsChecked = string.Equals(d.DeviceId, currentRec, StringComparison.Ordinal),
+                };
+                var id = d.DeviceId;
+                item.Click += (_, _) => _controller.SetRecordingDevice(id);
+                recSub.Items.Add(item);
+            }
+        }
+
+        var playSub = new MenuFlyoutSubItem { Text = "输出设备（扬声器 / 耳机）" };
+        var currentPlay = _controller.GetCurrentPlayoutDeviceId();
+        var playDevices = _controller.GetPlayoutDevices();
+        if (playDevices.Count == 0)
+        {
+            playSub.Items.Add(new MenuFlyoutItem { Text = "系统默认", IsEnabled = false });
+        }
+        else
+        {
+            foreach (var d in playDevices)
+            {
+                var item = new ToggleMenuFlyoutItem
+                {
+                    Text = d.DeviceName,
+                    IsChecked = string.Equals(d.DeviceId, currentPlay, StringComparison.Ordinal),
+                };
+                var id = d.DeviceId;
+                item.Click += (_, _) => _controller.SetPlayoutDevice(id);
+                playSub.Items.Add(item);
+            }
+        }
+
+        flyout.Items.Add(recSub);
+        flyout.Items.Add(playSub);
+        flyout.ShowAt((FrameworkElement)sender);
+    }
+
+    private async void OnPickMediaClick(object sender, RoutedEventArgs e)
+    {
+        await PickAndSendFileAsync([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".mov", ".mkv", ".webm"]);
+    }
+
+    private async void OnPickFileClick(object sender, RoutedEventArgs e)
+    {
+        await PickAndSendFileAsync(["*"]);
+    }
+
+    private async Task PickAndSendFileAsync(string[] extensions)
+    {
+        var picker = new FileOpenPicker();
+        InitializeWithWindow.Initialize(picker, _hwnd);
+        foreach (var ext in extensions) picker.FileTypeFilter.Add(ext);
+
+        var file = await picker.PickSingleFileAsync();
+        if (file is null) return;
+
+        try
+        {
+            await _controller.SendFileAsync(file.Path);
+        }
+        catch (OperationCanceledException)
+        {
+            // 用户主动取消上传
+        }
+        catch (Exception ex)
+        {
+            var errDialog = new ContentDialog
+            {
+                Title = "发送失败",
+                Content = ex.Message,
+                CloseButtonText = "确定",
+                XamlRoot = XamlRoot,
+            };
+            await errDialog.ShowAsync();
+        }
+    }
+
+    private async void OnOpenBroadcastDialogClick(object sender, RoutedEventArgs e)
+    {
+        var creds = _controller.GetOrCreateBroadcastCredentials();
+        if (creds is null)
+        {
+            var unconfigured = new ContentDialog
+            {
+                Title = "电脑开播",
+                Content = "当前版本尚未启用直播推流服务，请联系房主配置后重新构建。",
+                CloseButtonText = "关闭",
+                XamlRoot = XamlRoot,
+            };
+            await unconfigured.ShowAsync();
+            return;
+        }
+
+        static Grid BuildCopyField(string label, string value)
+        {
+            var wrapper = new Grid { RowSpacing = 4 };
+            wrapper.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            wrapper.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            wrapper.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
+            });
+
+            var box = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(255, 0x0D, 0x0F, 0x16)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(10, 8, 8, 8),
+            };
+            var row = new Grid { ColumnSpacing = 8 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            row.Children.Add(new TextBlock
+            {
+                Text = value,
+                FontSize = 12,
+                FontFamily = new FontFamily("Consolas"),
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 0xA5, 0xB4, 0xFC)),
+                TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+
+            var copyBtn = new Button
+            {
+                Content = "复制",
+                FontSize = 12,
+                Padding = new Thickness(10, 4, 10, 4),
+                CornerRadius = new CornerRadius(8),
+            };
+            copyBtn.Click += async (_, _) =>
+            {
+                var pkg = new DataPackage();
+                pkg.SetText(value);
+                Clipboard.SetContent(pkg);
+                copyBtn.Content = "已复制";
+                await Task.Delay(1500);
+                copyBtn.Content = "复制";
+            };
+            Grid.SetColumn(copyBtn, 1);
+            row.Children.Add(copyBtn);
+            box.Child = row;
+            Grid.SetRow(box, 1);
+            wrapper.Children.Add(box);
+            return wrapper;
+        }
+
+        // 同时展示 eRTMP（推荐，OBS 选「自定义...」填入服务器 + 推流码）与 WHIP 推流地址
+        var body = new StackPanel { Spacing = 14, Width = 460 };
+
+        var ertmpPanel = new StackPanel { Spacing = 8 };
+        ertmpPanel.Children.Add(new TextBlock
+        {
+            Text = "方式一：自定义推流（推荐）",
+            FontSize = 13,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+        });
+        ertmpPanel.Children.Add(new TextBlock
+        {
+            Text = "在 OBS「设置 → 直播」中将服务选为「自定义...」，分别填入下方服务器与推流码；编码器推荐关闭 B 帧、关键帧间隔 1~2 秒。",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        ertmpPanel.Children.Add(BuildCopyField("服务器", creds.Ertmp.Server));
+        ertmpPanel.Children.Add(BuildCopyField("推流码", creds.Ertmp.StreamKey));
+        body.Children.Add(ertmpPanel);
+
+        var whipPanel = new StackPanel { Spacing = 8 };
+        whipPanel.Children.Add(new TextBlock
+        {
+            Text = "方式二：WHIP 推流",
+            FontSize = 13,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+        });
+        whipPanel.Children.Add(new TextBlock
+        {
+            Text = "在 OBS「设置 → 直播」中将服务选为「WHIP」，粘贴下方地址，Bearer Token 留空。",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        whipPanel.Children.Add(BuildCopyField("WHIP 地址", creds.WhipUrl));
+        body.Children.Add(whipPanel);
+
+        var dialog = new ContentDialog
+        {
+            Title = "电脑开播",
+            Content = new ScrollViewer { MaxHeight = 460, Content = body },
+            PrimaryButtonText = _controller.IsBroadcastingLive ? "结束直播" : "开始直播",
+            CloseButtonText = "关闭",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = XamlRoot,
+        };
+
+        var result = await dialog.ShowAsync();
+        if (result == ContentDialogResult.Primary)
+        {
+            _controller.ToggleBroadcastLive();
+        }
+    }
+}
