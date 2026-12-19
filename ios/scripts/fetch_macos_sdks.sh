@@ -10,6 +10,43 @@ MAC_RES_DIR="$GEN_DIR/MacResources"
 
 mkdir -p "$MAC_FW_DIR" "$MAC_RES_DIR"
 
+# 修复上游 Git 仓库中将 macOS Framework 符号链接拍扁为重复目录/文件的问题，
+# 恢复 Apple 标准 versioned framework 结构（Versions/Current -> A 及顶层符号链接），
+# 确保 Xcode 嵌入与 codesign 校验完全通过且消除重复二进制体积。
+normalize_macos_framework() {
+  local fw="$1"
+  if [ ! -d "$fw/Versions/A" ]; then
+    return
+  fi
+
+  # 先递归规范化内嵌子 Framework（如 AliRTCSdk.framework/Versions/A/Frameworks/openhevc.framework）
+  if [ -d "$fw/Versions/A/Frameworks" ]; then
+    for nested in "$fw/Versions/A/Frameworks"/*.framework; do
+      [ -d "$nested" ] || continue
+      normalize_macos_framework "$nested"
+    done
+  fi
+
+  # 重建 Versions/Current -> A
+  rm -rf "$fw/Versions/Current"
+  ln -s "A" "$fw/Versions/Current"
+
+  # 清理顶层拍扁产物，并为 Versions/A 下的每一项重建相对符号链接
+  local item name
+  for item in "$fw"/*; do
+    name="$(basename "$item")"
+    if [ "$name" = "Versions" ]; then
+      continue
+    fi
+    rm -rf "$item"
+  done
+  for item in "$fw/Versions/A"/*; do
+    [ -e "$item" ] || continue
+    name="$(basename "$item")"
+    ln -s "Versions/Current/$name" "$fw/$name"
+  done
+}
+
 # 1. 拉取官方阿里云 ARTC macOS Framework（AliRTCSdk.framework）
 if [ ! -d "$MAC_FW_DIR/AliRTCSdk.framework" ]; then
   echo "Fetching macOS AliRTCSdk.framework from MediaBox-Demos/amdemos-artc..."
@@ -26,6 +63,8 @@ if [ ! -d "$MAC_FW_DIR/AliRTCSdk.framework" ]; then
 else
   echo "macOS AliRTCSdk.framework already present"
 fi
+
+normalize_macos_framework "$MAC_FW_DIR/AliRTCSdk.framework"
 
 # 2. 准备 RTS 2.0 Web SDK（供 macOS 原生 WKWebView 离线拉取 artc:// 直播流）
 RTS_JS_OUT="$MAC_RES_DIR/aliyun-rts-sdk.js"

@@ -234,8 +234,18 @@ jobs:
             exit 1
           fi
 
-          # 使用 Ad-hoc 签名确保 macOS 上加载内嵌 AliRTCSdk.framework 正常
-          codesign --force --deep --sign - --entitlements macOS/GuaMac.entitlements "$MAC_APP"
+          # 按 Apple 官方规范由内到外 Ad-hoc 签名，确保内嵌 AliRTCSdk.framework 与 openhevc.framework 正常加载
+          if [ -d "$MAC_APP/Contents/Frameworks/AliRTCSdk.framework/Versions/A/Frameworks" ]; then
+            for nested_fw in "$MAC_APP/Contents/Frameworks/AliRTCSdk.framework/Versions/A/Frameworks"/*.framework; do
+              [ -d "$nested_fw" ] || continue
+              codesign --force --sign - "$nested_fw"
+            done
+          fi
+          if [ -d "$MAC_APP/Contents/Frameworks/AliRTCSdk.framework" ]; then
+            codesign --force --sign - "$MAC_APP/Contents/Frameworks/AliRTCSdk.framework"
+          fi
+          codesign --force --sign - --entitlements macOS/GuaMac.entitlements "$MAC_APP"
+          codesign --verify --deep --strict "$MAC_APP"
 
           DMG_STAGE="$RUNNER_TEMP/dmg-stage"
           rm -rf "$DMG_STAGE"
