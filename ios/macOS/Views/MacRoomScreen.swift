@@ -287,13 +287,13 @@ public struct MacRoomScreen: View {
 
     private var desktopInputBar: some View {
         let byteCount = MessageValidator.utf8ByteLength(inputText)
-        let overLimit = byteCount > MessageValidator.maxTextBytes
+        let overLimit = byteCount > MessageValidator.maxTextUtf8Bytes
 
         return VStack(spacing: 4) {
             if byteCount > 520 {
                 HStack {
                     Spacer()
-                    Text("\(byteCount) / \(MessageValidator.maxTextBytes) B")
+                    Text("\(byteCount) / \(MessageValidator.maxTextUtf8Bytes) B")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(overLimit ? GuaColors.liveRed : GuaColors.textSecondary)
                 }
