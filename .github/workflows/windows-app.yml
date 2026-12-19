@@ -120,18 +120,22 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Fetch Third-Party Shared Libraries (Aliyun ARTC 7.6.0 + Native RTS 2.5.0 + FFmpeg 7.1 DLLs)
+      - name: Fetch Third-Party Shared Libraries (Aliyun ARTC 7.6.0 + Native RTS 2.5.0 + FFmpeg 8.1 DLLs)
         shell: pwsh
         env:
           GUA_WIN_ARTC_SDK_URL: ${{ secrets.GUA_WIN_ARTC_SDK_URL }}
           GUA_WIN_RTS_SDK_URL: ${{ secrets.GUA_WIN_RTS_SDK_URL }}
           GUA_WIN_FFMPEG_SDK_URL: ${{ secrets.GUA_WIN_FFMPEG_SDK_URL }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           .\windows\scripts\fetch-third-party.ps1
 
       - name: Build Gua.NativeBridge.dll (MSVC x64 Release)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cmake -S windows/Gua.NativeBridge -B windows/build/native -A x64
           cmake --build windows/build/native --config Release
           Get-Item windows/build/native/Release/Gua.NativeBridge.dll
@@ -151,6 +155,8 @@ jobs:
           GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
           GUA_OSS_PUBLIC_BASE_URL: ${{ secrets.GUA_OSS_PUBLIC_BASE_URL }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $publishDir = Join-Path (Get-Location) "windows\dist\Gua-win-x64\"
           if (Test-Path $publishDir) { Remove-Item -Recurse -Force $publishDir }
           New-Item -ItemType Directory -Force -Path $publishDir | Out-Null
@@ -167,11 +173,26 @@ jobs:
           Get-ChildItem -Path $publishDir -Recurse -Filter "*.pdb" | Remove-Item -Force -ErrorAction SilentlyContinue
           .\windows\scripts\copy-vc-redist.ps1 -TargetDir $publishDir
 
+          # 强制校验关键可执行文件与原生运行库均已落盘，防止产出空包
+          $required = @("Gua.exe", "Gua.NativeBridge.dll", "AliRTCSdk.dll", "RtsSDK.dll", "vcruntime140.dll")
+          foreach ($f in $required) {
+            if (-not (Test-Path (Join-Path $publishDir $f))) {
+              throw "Missing required binary in publish directory: $f"
+            }
+          }
+          foreach ($prefix in @("avcodec-*.dll", "avutil-*.dll", "swscale-*.dll", "swresample-*.dll")) {
+            if (-not (Get-ChildItem -Path $publishDir -Filter $prefix)) {
+              throw "Missing required FFmpeg shared library in publish directory: $prefix"
+            }
+          }
+
       - name: Build Windows Installer (Inno Setup .exe)
         shell: pwsh
         env:
           APP_VERSION: ${{ needs.prepare-release.outputs.app_version }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
           if (-not $iscc) {
             $candidates = @(
