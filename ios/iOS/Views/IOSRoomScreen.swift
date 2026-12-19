@@ -10,7 +10,7 @@ private enum IOSBottomPanel {
     case emoji
 }
 
-private struct IOSPickedTempFile: Transferable {
+private struct IOSPickedTempFile: Transferable, Sendable {
     let url: URL
     let fileName: String
     let mimeType: String?
@@ -255,23 +255,28 @@ public struct IOSRoomScreen: View {
                         .font(.system(size: 12))
                         .foregroundStyle(GuaColors.textSecondary)
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .glassEffect(.regular, in: .capsule)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 8) {
-                HeaderVoiceButton(
-                    systemName: viewModel.micEnabled ? "mic.fill" : "mic.slash.fill",
-                    activeAlert: !viewModel.micEnabled,
-                    alertColor: GuaColors.liveRed,
-                    onClick: { viewModel.toggleMic() }
-                )
-                HeaderVoiceButton(
-                    systemName: "headphones",
-                    showSlash: viewModel.deafened,
-                    activeAlert: viewModel.deafened,
-                    alertColor: GuaColors.deafenAmber,
-                    onClick: { viewModel.toggleDeafen() }
-                )
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    HeaderVoiceButton(
+                        systemName: viewModel.micEnabled ? "mic.fill" : "mic.slash.fill",
+                        activeAlert: !viewModel.micEnabled,
+                        alertColor: GuaColors.liveRed,
+                        onClick: { viewModel.toggleMic() }
+                    )
+                    HeaderVoiceButton(
+                        systemName: "headphones",
+                        showSlash: viewModel.deafened,
+                        activeAlert: viewModel.deafened,
+                        alertColor: GuaColors.deafenAmber,
+                        onClick: { viewModel.toggleDeafen() }
+                    )
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -503,6 +508,7 @@ private struct IOSLiveVideoHostView: UIViewRepresentable {
         coordinator.onDetach(uiView)
     }
 
+    @MainActor
     final class Coordinator {
         let onDetach: (UIView) -> Void
         init(onDetach: @escaping (UIView) -> Void) { self.onDetach = onDetach }
@@ -544,61 +550,69 @@ private struct IOSPortraitLiveSection: View {
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .glassEffect(.clear, in: .capsule)
+
                         Spacer()
+
                         Button(action: onClose) {
                             Image(systemName: "xmark")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .frame(width: 28, height: 28)
-                                .background(GuaColors.glass)
-                                .clipShape(Circle())
+                                .glassEffect(.clear.interactive(), in: .circle)
                         }
                         .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    .background(LinearGradient(colors: [Color.black.opacity(0.68), .clear], startPoint: .top, endPoint: .bottom))
+                    .background(LinearGradient(colors: [Color.black.opacity(0.62), .clear], startPoint: .top, endPoint: .bottom))
 
                     Spacer()
 
-                    HStack {
-                        Button(action: onToggleMixer) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 14))
-                                .foregroundStyle(.white)
-                                .frame(width: 32, height: 32)
-                                .background(GuaColors.glass)
-                                .clipShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Spacer()
-
-                        HStack(spacing: 8) {
-                            Button(action: onToggleLiveMute) {
-                                Image(systemName: liveMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(liveMuted ? GuaColors.liveRed : .white)
-                                    .frame(width: 32, height: 32)
-                                    .background(GuaColors.glass)
-                                    .clipShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button(action: onEnterFullscreen) {
-                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    GlassEffectContainer(spacing: 8) {
+                        HStack {
+                            Button(action: onToggleMixer) {
+                                Image(systemName: "slider.horizontal.3")
                                     .font(.system(size: 14))
                                     .foregroundStyle(.white)
                                     .frame(width: 32, height: 32)
-                                    .background(GuaColors.accent)
-                                    .clipShape(Circle())
+                                    .glassEffect(.clear.interactive(), in: .circle)
                             }
                             .buttonStyle(.plain)
+
+                            Spacer()
+
+                            HStack(spacing: 8) {
+                                Button(action: onToggleLiveMute) {
+                                    Image(systemName: liveMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(liveMuted ? GuaColors.liveRed : .white)
+                                        .frame(width: 32, height: 32)
+                                        .glassEffect(
+                                            liveMuted
+                                                ? .clear.tint(GuaColors.liveRed.opacity(0.32)).interactive()
+                                                : .clear.interactive(),
+                                            in: .circle
+                                        )
+                                }
+                                .buttonStyle(.plain)
+
+                                Button(action: onEnterFullscreen) {
+                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 32, height: 32)
+                                        .glassEffect(.regular.tint(GuaColors.accent.opacity(0.75)).interactive(), in: .circle)
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    .background(LinearGradient(colors: [.clear, Color.black.opacity(0.72)], startPoint: .top, endPoint: .bottom))
+                    .background(LinearGradient(colors: [.clear, Color.black.opacity(0.66)], startPoint: .top, endPoint: .bottom))
                 }
             }
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -700,93 +714,105 @@ private struct IOSLandscapeLiveOverlay: View {
             .padding(.trailing, 12)
 
             VStack {
-                HStack(spacing: 10) {
-                    Button {
-                        viewModel.setLandscapeFullscreen(false)
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .background(GuaColors.glass)
-                            .clipShape(Circle())
+                GlassEffectContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        Button {
+                            viewModel.setLandscapeFullscreen(false)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 34, height: 34)
+                                .glassEffect(.clear.interactive(), in: .circle)
+                        }
+                        .buttonStyle(.plain)
+
+                        HStack(spacing: 6) {
+                            Text("LIVE")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(GuaColors.liveRed)
+                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+                            Text(viewModel.watchingHostName)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .glassEffect(.clear, in: .capsule)
+
+                        Spacer()
                     }
-                    .buttonStyle(.plain)
-
-                    Text("LIVE")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(GuaColors.liveRed)
-                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-
-                    Text(viewModel.watchingHostName)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Spacer()
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .background(LinearGradient(colors: [Color.black.opacity(0.72), .clear], startPoint: .top, endPoint: .bottom))
+                .background(LinearGradient(colors: [Color.black.opacity(0.65), .clear], startPoint: .top, endPoint: .bottom))
 
                 Spacer()
 
-                HStack(spacing: 10) {
-                    Button {
-                        viewModel.toggleDanmaku()
-                    } label: {
-                        Text(viewModel.danmakuEnabled ? "弹幕 开" : "弹幕 关")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(GuaColors.glass)
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    HStack(spacing: 8) {
-                        TextField(
-                            "",
-                            text: $quickInput,
-                            prompt: Text("发条弹幕...").foregroundStyle(.white.opacity(0.6))
-                        )
-                        .font(.system(size: 13))
-                        .foregroundStyle(.white)
-                        .tint(GuaColors.accent)
-                        .submitLabel(.send)
-                        .onSubmit { sendQuickDanmaku() }
-
-                        Button(action: sendQuickDanmaku) {
-                            Image(systemName: "paperplane.fill")
-                                .font(.system(size: 14))
+                GlassEffectContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        Button {
+                            viewModel.toggleDanmaku()
+                        } label: {
+                            Text(viewModel.danmakuEnabled ? "弹幕 开" : "弹幕 关")
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .glassEffect(
+                                    viewModel.danmakuEnabled
+                                        ? .clear.tint(GuaColors.accent.opacity(0.35)).interactive()
+                                        : .clear.interactive(),
+                                    in: .capsule
+                                )
                         }
                         .buttonStyle(.plain)
+
+                        HStack(spacing: 8) {
+                            TextField(
+                                "",
+                                text: $quickInput,
+                                prompt: Text("发条弹幕...").foregroundStyle(.white.opacity(0.6))
+                            )
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white)
+                            .tint(GuaColors.accent)
+                            .submitLabel(.send)
+                            .onSubmit { sendQuickDanmaku() }
+
+                            Button(action: sendQuickDanmaku) {
+                                Image(systemName: "paperplane.fill")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .glassEffect(.clear, in: .capsule)
+
+                        Slider(
+                            value: Binding(get: { viewModel.profile.liveVolume }, set: { viewModel.setLiveVolume($0) }),
+                            in: 0...1
+                        )
+                        .tint(GuaColors.accent)
+                        .frame(width: 100)
+
+                        HeaderVoiceButton(
+                            systemName: viewModel.micEnabled ? "mic.fill" : "mic.slash.fill",
+                            activeAlert: !viewModel.micEnabled,
+                            alertColor: GuaColors.liveRed,
+                            onClick: { viewModel.toggleMic() }
+                        )
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(GuaColors.glass)
-                    .clipShape(Capsule())
-
-                    Slider(
-                        value: Binding(get: { viewModel.profile.liveVolume }, set: { viewModel.setLiveVolume($0) }),
-                        in: 0...1
-                    )
-                    .tint(GuaColors.accent)
-                    .frame(width: 100)
-
-                    HeaderVoiceButton(
-                        systemName: viewModel.micEnabled ? "mic.fill" : "mic.slash.fill",
-                        activeAlert: !viewModel.micEnabled,
-                        alertColor: GuaColors.liveRed,
-                        onClick: { viewModel.toggleMic() }
-                    )
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(LinearGradient(colors: [.clear, Color.black.opacity(0.80)], startPoint: .top, endPoint: .bottom))
+                .background(LinearGradient(colors: [.clear, Color.black.opacity(0.75)], startPoint: .top, endPoint: .bottom))
             }
         }
         .statusBarHidden(true)

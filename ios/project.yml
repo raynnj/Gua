@@ -49,7 +49,7 @@ targets:
         IPHONEOS_DEPLOYMENT_TARGET: "26.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: iOS/Info.plist
-        SWIFT_VERSION: "5.0"
+        SWIFT_VERSION: "6.0"
         SWIFT_OBJC_BRIDGING_HEADER: iOS/Gua-Bridging-Header.h
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited)"
@@ -101,7 +101,7 @@ targets:
         MACOSX_DEPLOYMENT_TARGET: "26.0"
         INFOPLIST_FILE: macOS/Info.plist
         CODE_SIGN_ENTITLEMENTS: macOS/GuaMac.entitlements
-        SWIFT_VERSION: "5.0"
+        SWIFT_VERSION: "6.0"
         SWIFT_OBJC_BRIDGING_HEADER: macOS/GuaMac-Bridging-Header.h
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) GUA_ENABLE_ALIYUN_SDK"

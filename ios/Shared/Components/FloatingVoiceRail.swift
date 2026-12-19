@@ -88,13 +88,11 @@ public struct FloatingVoiceRailView: View {
         }
         .fixedSize(horizontal: true, vertical: false)
         .frame(maxHeight: 280)
-        .background(GuaColors.glass)
-        .background(.ultraThinMaterial.opacity(0.4))
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(GuaColors.border, lineWidth: 1)
+        .glassEffect(
+            .regular.interactive(),
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
         )
+        .animation(.spring(duration: 0.28, bounce: 0.15), value: collapsed)
     }
 
     private func memberButton(_ member: VoiceMemberUi) -> some View {

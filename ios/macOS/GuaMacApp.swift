@@ -3,7 +3,7 @@ import SwiftUI
 
 @MainActor
 final class GuaMacAppDelegate: NSObject, NSApplicationDelegate {
-    var onWillTerminate: (() -> Void)?
+    var onWillTerminate: (@MainActor () -> Void)?
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true

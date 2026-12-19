@@ -143,52 +143,52 @@ public struct MacRoomScreen: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(GuaColors.textSecondary)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 4)
-                .background(GuaColors.elevated)
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(GuaColors.border, lineWidth: 1))
+                .glassEffect(.regular, in: .capsule)
             }
 
             Spacer()
 
-            HStack(spacing: 8) {
-                Button {
-                    showAudioPopover.toggle()
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(showAudioPopover ? Color(hex: 0xC7D2FE) : GuaColors.textPrimary)
-                        .frame(width: 36, height: 36)
-                        .background(showAudioPopover ? GuaColors.accent.opacity(0.24) : GuaColors.elevated)
-                        .clipShape(Circle())
-                        .overlay(
-                            Circle()
-                                .stroke(showAudioPopover ? GuaColors.accent.opacity(0.55) : GuaColors.border, lineWidth: 1)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("音频设备与音量")
-                .popover(isPresented: $showAudioPopover, arrowEdge: .bottom) {
-                    MacAudioDevicePopover(viewModel: viewModel)
-                }
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        showAudioPopover.toggle()
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(showAudioPopover ? Color(hex: 0xC7D2FE) : GuaColors.textPrimary)
+                            .frame(width: 36, height: 36)
+                            .glassEffect(
+                                showAudioPopover
+                                    ? .regular.tint(GuaColors.accent.opacity(0.32)).interactive()
+                                    : .regular.interactive(),
+                                in: .circle
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("音频设备与音量")
+                    .popover(isPresented: $showAudioPopover, arrowEdge: .bottom) {
+                        MacAudioDevicePopover(viewModel: viewModel)
+                    }
 
-                HeaderVoiceButton(
-                    systemName: viewModel.micEnabled ? "mic.fill" : "mic.slash.fill",
-                    activeAlert: !viewModel.micEnabled,
-                    alertColor: GuaColors.liveRed,
-                    onClick: { viewModel.toggleMic() }
-                )
-                .help(viewModel.micEnabled ? "关闭麦克风 (⌘⇧M)" : "开启麦克风 (⌘⇧M)")
+                    HeaderVoiceButton(
+                        systemName: viewModel.micEnabled ? "mic.fill" : "mic.slash.fill",
+                        activeAlert: !viewModel.micEnabled,
+                        alertColor: GuaColors.liveRed,
+                        onClick: { viewModel.toggleMic() }
+                    )
+                    .help(viewModel.micEnabled ? "关闭麦克风 (⌘⇧M)" : "开启麦克风 (⌘⇧M)")
 
-                HeaderVoiceButton(
-                    systemName: "headphones",
-                    showSlash: viewModel.deafened,
-                    activeAlert: viewModel.deafened,
-                    alertColor: GuaColors.deafenAmber,
-                    onClick: { viewModel.toggleDeafen() }
-                )
-                .help(viewModel.deafened ? "恢复语音收听 (⌘⇧D)" : "闭耳 (⌘⇧D)")
+                    HeaderVoiceButton(
+                        systemName: "headphones",
+                        showSlash: viewModel.deafened,
+                        activeAlert: viewModel.deafened,
+                        alertColor: GuaColors.deafenAmber,
+                        onClick: { viewModel.toggleDeafen() }
+                    )
+                    .help(viewModel.deafened ? "恢复语音收听 (⌘⇧D)" : "闭耳 (⌘⇧D)")
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -464,19 +464,25 @@ public struct MacRoomScreen: View {
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             return false
         }
+        let vm = viewModel
         provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
             guard let data,
                   let url = URL(dataRepresentation: data, relativeTo: nil) else {
                 return
             }
             Task { @MainActor in
-                handleImportedDocument(url)
+                MacRoomScreen.importDocument(url, into: vm)
             }
         }
         return true
     }
 
     private func handleImportedDocument(_ sourceUrl: URL) {
+        MacRoomScreen.importDocument(sourceUrl, into: viewModel)
+    }
+
+    @MainActor
+    private static func importDocument(_ sourceUrl: URL, into viewModel: RoomViewModel) {
         let accessed = sourceUrl.startAccessingSecurityScopedResource()
         defer { if accessed { sourceUrl.stopAccessingSecurityScopedResource() } }
         let fileName = sourceUrl.lastPathComponent.isEmpty
@@ -516,7 +522,6 @@ private struct MacLiveVideoHostView: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 
     static func dismantleNSView(_ nsView: NSView, coordinator: ()) {
-        // Detach handled when stage disappears via viewModel
         _ = nsView
     }
 }
@@ -566,108 +571,112 @@ private struct MacLiveStageView: View {
                             .foregroundStyle(.white)
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.60))
-                    .clipShape(Capsule())
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .glassEffect(.clear, in: .capsule)
 
                     Spacer()
 
-                    Button {
-                        showMixerPopover.toggle()
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.white)
-                            .frame(width: 30, height: 30)
-                            .background(Color.black.opacity(0.58))
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("音量混音")
-                    .popover(isPresented: $showMixerPopover, arrowEdge: .bottom) {
-                        VStack(spacing: 10) {
-                            HStack(spacing: 8) {
-                                Text("直播")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color(hex: 0xCBD5E1))
-                                    .frame(width: 36, alignment: .leading)
-                                Slider(
-                                    value: Binding(
-                                        get: { Double(liveMuted ? 0 : liveVolume) },
-                                        set: { onLiveVolumeChange(Float($0)) }
-                                    ),
-                                    in: 0...1
-                                )
-                                .tint(GuaColors.accent)
-                                Text("\(Int(((liveMuted ? 0 : liveVolume) * 100).rounded()))%")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(GuaColors.textSecondary)
-                                    .frame(width: 36, alignment: .trailing)
+                    GlassEffectContainer(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Button {
+                                showMixerPopover.toggle()
+                            } label: {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 30, height: 30)
+                                    .glassEffect(.clear.interactive(), in: .circle)
+                            }
+                            .buttonStyle(.plain)
+                            .help("音量混音")
+                            .popover(isPresented: $showMixerPopover, arrowEdge: .bottom) {
+                                VStack(spacing: 10) {
+                                    HStack(spacing: 8) {
+                                        Text("直播")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(Color(hex: 0xCBD5E1))
+                                            .frame(width: 36, alignment: .leading)
+                                        Slider(
+                                            value: Binding(
+                                                get: { Double(liveMuted ? 0 : liveVolume) },
+                                                set: { onLiveVolumeChange(Float($0)) }
+                                            ),
+                                            in: 0...1
+                                        )
+                                        .tint(GuaColors.accent)
+                                        Text("\(Int(((liveMuted ? 0 : liveVolume) * 100).rounded()))%")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(GuaColors.textSecondary)
+                                            .frame(width: 36, alignment: .trailing)
+                                    }
+
+                                    HStack(spacing: 8) {
+                                        Text("语音")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(Color(hex: 0xCBD5E1))
+                                            .frame(width: 36, alignment: .leading)
+                                        Slider(
+                                            value: Binding(
+                                                get: { Double(voiceVolume) },
+                                                set: { onVoiceVolumeChange(Int($0.rounded())) }
+                                            ),
+                                            in: 0...200
+                                        )
+                                        .tint(GuaColors.speaking)
+                                        Text("\(voiceVolume)%")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(GuaColors.textSecondary)
+                                            .frame(width: 36, alignment: .trailing)
+                                    }
+                                }
+                                .padding(14)
+                                .frame(width: 260)
+                                .background(GuaColors.surface)
                             }
 
-                            HStack(spacing: 8) {
-                                Text("语音")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color(hex: 0xCBD5E1))
-                                    .frame(width: 36, alignment: .leading)
-                                Slider(
-                                    value: Binding(
-                                        get: { Double(voiceVolume) },
-                                        set: { onVoiceVolumeChange(Int($0.rounded())) }
-                                    ),
-                                    in: 0...200
-                                )
-                                .tint(GuaColors.speaking)
-                                Text("\(voiceVolume)%")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(GuaColors.textSecondary)
-                                    .frame(width: 36, alignment: .trailing)
+                            Button(action: onToggleLiveMute) {
+                                Image(systemName: liveMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(liveMuted ? GuaColors.liveRed : .white)
+                                    .frame(width: 30, height: 30)
+                                    .glassEffect(
+                                        liveMuted
+                                            ? .clear.tint(GuaColors.liveRed.opacity(0.32)).interactive()
+                                            : .clear.interactive(),
+                                        in: .circle
+                                    )
                             }
+                            .buttonStyle(.plain)
+                            .help(liveMuted ? "取消静音" : "静音直播")
+
+                            Button(action: onEnterTheater) {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 30, height: 30)
+                                    .glassEffect(.regular.tint(GuaColors.accent.opacity(0.65)).interactive(), in: .circle)
+                            }
+                            .buttonStyle(.plain)
+                            .help("剧场弹幕模式")
+
+                            Button(action: onClose) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 30, height: 30)
+                                    .glassEffect(.clear.interactive(), in: .circle)
+                            }
+                            .buttonStyle(.plain)
+                            .help("退出观看")
                         }
-                        .padding(14)
-                        .frame(width: 260)
-                        .background(GuaColors.surface)
                     }
-
-                    Button(action: onToggleLiveMute) {
-                        Image(systemName: liveMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(liveMuted ? GuaColors.liveRed : .white)
-                            .frame(width: 30, height: 30)
-                            .background(Color.black.opacity(0.58))
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(liveMuted ? "取消静音" : "静音直播")
-
-                    Button(action: onEnterTheater) {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.white)
-                            .frame(width: 30, height: 30)
-                            .background(Color.black.opacity(0.58))
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("剧场弹幕模式")
-
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 30, height: 30)
-                            .background(Color.black.opacity(0.58))
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("退出观看")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .background(
                     LinearGradient(
-                        colors: [Color.black.opacity(0.68), .clear],
+                        colors: [Color.black.opacity(0.62), .clear],
                         startPoint: .top,
                         endPoint: .bottom
                     )
@@ -711,58 +720,57 @@ private struct MacTheaterLiveOverlay: View {
             }
 
             VStack {
-                HStack(spacing: 10) {
-                    Button {
-                        viewModel.setLandscapeFullscreen(false)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text("退出剧场")
-                                .font(.system(size: 12.5, weight: .medium))
+                GlassEffectContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        Button {
+                            viewModel.setLandscapeFullscreen(false)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("退出剧场")
+                                    .font(.system(size: 12.5, weight: .medium))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .glassEffect(.clear.interactive(), in: .capsule)
                         }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
+                        .buttonStyle(.plain)
+
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(GuaColors.liveRed)
+                                .frame(width: 7, height: 7)
+                            Text(viewModel.watchingHostName)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 11)
                         .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.58))
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
+                        .glassEffect(.clear, in: .capsule)
 
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(GuaColors.liveRed)
-                            .frame(width: 7, height: 7)
-                        Text(viewModel.watchingHostName)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.52))
-                    .clipShape(Capsule())
+                        Spacer()
 
-                    Spacer()
-
-                    Button {
-                        viewModel.stopWatchingLive()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 32, height: 32)
-                            .background(Color.black.opacity(0.58))
-                            .clipShape(Circle())
+                        Button {
+                            viewModel.stopWatchingLive()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .glassEffect(.clear.interactive(), in: .circle)
+                        }
+                        .buttonStyle(.plain)
+                        .help("退出观看")
                     }
-                    .buttonStyle(.plain)
-                    .help("退出观看")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .background(
                     LinearGradient(
-                        colors: [Color.black.opacity(0.72), .clear],
+                        colors: [Color.black.opacity(0.68), .clear],
                         startPoint: .top,
                         endPoint: .bottom
                     )
@@ -770,87 +778,90 @@ private struct MacTheaterLiveOverlay: View {
 
                 Spacer()
 
-                HStack(spacing: 10) {
-                    Button {
-                        viewModel.toggleDanmaku()
-                    } label: {
-                        Text(viewModel.danmakuEnabled ? "弹幕开" : "弹幕关")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(viewModel.danmakuEnabled ? Color(hex: 0xC7D2FE) : GuaColors.textSecondary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(viewModel.danmakuEnabled ? GuaColors.accent.opacity(0.32) : Color.black.opacity(0.55))
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    HStack(spacing: 6) {
-                        TextField(
-                            "",
-                            text: $quickText,
-                            prompt: Text("发条弹幕…").foregroundStyle(Color.white.opacity(0.55))
-                        )
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.white)
-                        .onSubmit { sendQuickDanmaku() }
-
-                        Button(action: sendQuickDanmaku) {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 24, height: 24)
-                                .background(GuaColors.accentGradient)
-                                .clipShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .frame(maxWidth: 320)
-                    .background(Color.black.opacity(0.55))
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
-
-                    Spacer()
-
-                    HStack(spacing: 6) {
+                GlassEffectContainer(spacing: 10) {
+                    HStack(spacing: 10) {
                         Button {
-                            viewModel.toggleLiveMute()
+                            viewModel.toggleDanmaku()
                         } label: {
-                            Image(systemName: viewModel.liveMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(viewModel.liveMuted ? GuaColors.liveRed : .white)
+                            Text(viewModel.danmakuEnabled ? "弹幕开" : "弹幕关")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(viewModel.danmakuEnabled ? Color(hex: 0xC7D2FE) : GuaColors.textSecondary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .glassEffect(
+                                    viewModel.danmakuEnabled
+                                        ? .clear.tint(GuaColors.accent.opacity(0.35)).interactive()
+                                        : .clear.interactive(),
+                                    in: .capsule
+                                )
                         }
                         .buttonStyle(.plain)
 
-                        Slider(
-                            value: Binding(
-                                get: { Double(viewModel.liveMuted ? 0 : viewModel.profile.liveVolume) },
-                                set: { viewModel.setLiveVolume(Float($0)) }
-                            ),
-                            in: 0...1
-                        )
-                        .frame(width: 96)
-                        .tint(GuaColors.accent)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.55))
-                    .clipShape(Capsule())
+                        HStack(spacing: 6) {
+                            TextField(
+                                "",
+                                text: $quickText,
+                                prompt: Text("发条弹幕…").foregroundStyle(Color.white.opacity(0.55))
+                            )
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white)
+                            .onSubmit { sendQuickDanmaku() }
 
-                    HeaderVoiceButton(
-                        systemName: viewModel.micEnabled ? "mic.fill" : "mic.slash.fill",
-                        activeAlert: !viewModel.micEnabled,
-                        alertColor: GuaColors.liveRed,
-                        onClick: { viewModel.toggleMic() }
-                    )
+                            Button(action: sendQuickDanmaku) {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 24, height: 24)
+                                    .background(GuaColors.accentGradient)
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: 320)
+                        .glassEffect(.clear, in: .capsule)
+
+                        Spacer()
+
+                        HStack(spacing: 6) {
+                            Button {
+                                viewModel.toggleLiveMute()
+                            } label: {
+                                Image(systemName: viewModel.liveMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(viewModel.liveMuted ? GuaColors.liveRed : .white)
+                            }
+                            .buttonStyle(.plain)
+
+                            Slider(
+                                value: Binding(
+                                    get: { Double(viewModel.liveMuted ? 0 : viewModel.profile.liveVolume) },
+                                    set: { viewModel.setLiveVolume(Float($0)) }
+                                ),
+                                in: 0...1
+                            )
+                            .frame(width: 96)
+                            .tint(GuaColors.accent)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .glassEffect(.clear, in: .capsule)
+
+                        HeaderVoiceButton(
+                            systemName: viewModel.micEnabled ? "mic.fill" : "mic.slash.fill",
+                            activeAlert: !viewModel.micEnabled,
+                            alertColor: GuaColors.liveRed,
+                            onClick: { viewModel.toggleMic() }
+                        )
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .background(
                     LinearGradient(
-                        colors: [.clear, Color.black.opacity(0.75)],
+                        colors: [.clear, Color.black.opacity(0.72)],
                         startPoint: .top,
                         endPoint: .bottom
                     )

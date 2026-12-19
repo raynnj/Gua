@@ -343,27 +343,29 @@ public struct VideoFullscreenModalView: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     Spacer()
-                    Button {
-                        onOpenExternally(file)
-                    } label: {
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 16))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .background(Color.black.opacity(0.55))
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
+                    GlassEffectContainer(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Button {
+                                onOpenExternally(file)
+                            } label: {
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .glassEffect(.clear.interactive(), in: .circle)
+                            }
+                            .buttonStyle(.plain)
 
-                    Button(action: onDismiss) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .background(Color.black.opacity(0.55))
-                            .clipShape(Circle())
+                            Button(action: onDismiss) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .glassEffect(.clear.interactive(), in: .circle)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
@@ -416,14 +418,11 @@ private struct EmbeddedAVPlayerBox: View {
                     .tint(.white)
             } else if showControls || !isPlaying {
                 Button(action: togglePlayPause) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.black.opacity(0.62))
-                            .frame(width: compact ? 42 : 54, height: compact ? 42 : 54)
-                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: compact ? 18 : 24))
-                            .foregroundStyle(.white)
-                    }
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: compact ? 18 : 24))
+                        .foregroundStyle(.white)
+                        .frame(width: compact ? 42 : 54, height: compact ? 42 : 54)
+                        .glassEffect(.clear.interactive(), in: .circle)
                 }
                 .buttonStyle(.plain)
             }
@@ -432,27 +431,27 @@ private struct EmbeddedAVPlayerBox: View {
                 VStack {
                     HStack {
                         Spacer()
-                        HStack(spacing: 6) {
-                            Button(action: toggleMute) {
-                                Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 28, height: 28)
-                                    .background(Color.black.opacity(0.58))
-                                    .clipShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-
-                            if let onExpandFullscreen {
-                                Button(action: onExpandFullscreen) {
-                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                        .font(.system(size: 12))
+                        GlassEffectContainer(spacing: 6) {
+                            HStack(spacing: 6) {
+                                Button(action: toggleMute) {
+                                    Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                        .font(.system(size: 13))
                                         .foregroundStyle(.white)
                                         .frame(width: 28, height: 28)
-                                        .background(Color.black.opacity(0.58))
-                                        .clipShape(Circle())
+                                        .glassEffect(.clear.interactive(), in: .circle)
                                 }
                                 .buttonStyle(.plain)
+
+                                if let onExpandFullscreen {
+                                    Button(action: onExpandFullscreen) {
+                                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.white)
+                                            .frame(width: 28, height: 28)
+                                            .glassEffect(.clear.interactive(), in: .circle)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                         }
                         .padding(6)

@@ -37,11 +37,11 @@ public struct HeaderVoiceButton: View {
                 }
             }
             .frame(width: 36, height: 36)
-            .background(activeAlert ? alertColor.opacity(0.20) : GuaColors.elevated)
-            .clipShape(Circle())
-            .overlay(
-                Circle()
-                    .stroke(activeAlert ? alertColor.opacity(0.55) : GuaColors.border, lineWidth: 1)
+            .glassEffect(
+                activeAlert
+                    ? .regular.tint(alertColor.opacity(0.32)).interactive()
+                    : .regular.interactive(),
+                in: .circle
             )
         }
         .buttonStyle(.plain)
@@ -305,25 +305,27 @@ public struct ImageFullscreenPreviewModal: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     Spacer()
-                    Button(action: onOpenExternally) {
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 16))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .background(Color.black.opacity(0.55))
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
+                    GlassEffectContainer(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Button(action: onOpenExternally) {
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .glassEffect(.clear.interactive(), in: .circle)
+                            }
+                            .buttonStyle(.plain)
 
-                    Button(action: onDismiss) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .background(Color.black.opacity(0.55))
-                            .clipShape(Circle())
+                            Button(action: onDismiss) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .glassEffect(.clear.interactive(), in: .circle)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
@@ -353,10 +355,8 @@ public struct ToastOverlayView: View {
                 .foregroundStyle(GuaColors.textPrimary)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(GuaColors.elevated)
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(GuaColors.border, lineWidth: 1))
-                .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
+                .glassEffect(.regular, in: .capsule)
+                .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
                 .padding(.bottom, 84)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .task(id: toast) {
