@@ -1,10 +1,13 @@
 package com.gua.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -13,6 +16,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gua.app.ui.join.JoinScreen
@@ -34,7 +38,22 @@ class MainActivity : ComponentActivity() {
         if (micGranted && room != null) {
             viewModel.enterRoom(room)
         } else if (!micGranted) {
-            Toast.makeText(this, "需要麦克风权限才能进入语音房间", Toast.LENGTH_SHORT).show()
+            val permanentlyDenied = !ActivityCompat.shouldShowRequestPermissionRationale(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            )
+            if (permanentlyDenied) {
+                Toast.makeText(this, "请在系统设置中开启麦克风权限", Toast.LENGTH_LONG).show()
+                runCatching {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", packageName, null)
+                    )
+                    startActivity(intent)
+                }
+            } else {
+                Toast.makeText(this, "需要麦克风权限才能进入语音房间", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 

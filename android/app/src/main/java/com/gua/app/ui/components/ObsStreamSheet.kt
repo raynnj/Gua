@@ -94,10 +94,10 @@ fun ObsStreamSheet(
                     TextButton(
                         enabled = whipUrl != null,
                         onClick = {
-                            val fresh = getFreshWhipUrl()
-                            if (fresh != null) {
-                                whipUrl = fresh
-                                clipboard.setText(AnnotatedString(fresh))
+                            val target = whipUrl ?: getFreshWhipUrl()
+                            if (target != null) {
+                                if (whipUrl == null) whipUrl = target
+                                clipboard.setText(AnnotatedString(target))
                                 copied = true
                             }
                         },
