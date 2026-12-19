@@ -4,7 +4,7 @@ import SQLite3
 
 /// 纯端侧本地 SQLite 消息库（主键 id 幂等去重，支持按房间观察与最近 10 分钟 / 100 条历史查询）。
 public actor MessageStore {
-    private let db: OpaquePointer?
+    nonisolated(unsafe) private let db: OpaquePointer?
     private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     public init(databaseURL: URL? = nil) {
