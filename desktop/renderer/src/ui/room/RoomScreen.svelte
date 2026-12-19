@@ -277,7 +277,7 @@
               }}
             >
               <ImageIcon class="w-4 h-4 text-sky-400" />
-              <span>图片</span>
+              <span>图片/视频</span>
             </Button>
             <Button
               variant="secondary"
@@ -459,7 +459,7 @@
       class="fixed inset-0 z-50 bg-indigo-950/60 backdrop-blur-sm border-2 border-dashed border-indigo-400 flex items-center justify-center pointer-events-none"
     >
       <div class="px-5 py-3 rounded-2xl bg-card border border-indigo-400/40 text-sm text-indigo-100 font-medium">
-        松开鼠标即可发送图片或文件
+        松开鼠标即可发送图片、视频或文件
       </div>
     </div>
   {/if}

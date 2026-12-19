@@ -1,7 +1,11 @@
 <script lang="ts">
   import { Download, FileText } from '@lucide/svelte';
   import type { CloudConfig } from '../../config/cloudConfig';
-  import { extractOssObjectTarget, resolveSignedOssGetUrl } from '../../core/media/ossUploader';
+  import {
+    extractOssObjectTarget,
+    resolveFileKind,
+    resolveSignedOssGetUrl,
+  } from '../../core/media/ossUploader';
   import { FileKinds, type FileBody } from '../../core/protocol/protocolModels';
 
   interface Props {
@@ -12,11 +16,16 @@
 
   let { body, config, onOpenLightbox }: Props = $props();
 
+  let effectiveKind = $derived(
+    body.kind === FileKinds.FILE ? resolveFileKind(body.mime, body.fileName) : body.kind,
+  );
   let needsSigning = $derived(extractOssObjectTarget(config, body.url) !== null);
   let resolvedUrl = $state<string | null>(null);
+  let videoError = $state(false);
 
   $effect(() => {
     const raw = body.url;
+    videoError = false;
     if (!needsSigning) {
       resolvedUrl = raw;
       return;
@@ -55,7 +64,7 @@
   }
 </script>
 
-{#if body.kind === FileKinds.IMAGE || body.kind === FileKinds.GIF}
+{#if effectiveKind === FileKinds.IMAGE || effectiveKind === FileKinds.GIF}
   <button
     type="button"
     onclick={handleOpenLightbox}
@@ -72,17 +81,19 @@
       <div class="w-44 h-28 bg-white/5 animate-pulse"></div>
     {/if}
   </button>
-{:else if body.kind === FileKinds.VIDEO}
+{:else if effectiveKind === FileKinds.VIDEO && !videoError}
   {#if resolvedUrl}
     <!-- svelte-ignore a11y_media_has_caption -->
     <video
       src={resolvedUrl}
       controls
+      playsinline
       preload="metadata"
-      class="mt-1 max-w-xs max-h-64 rounded-xl border border-white/10 bg-black"
+      onerror={() => (videoError = true)}
+      class="mt-1 max-w-sm max-h-72 rounded-xl border border-white/10 bg-black"
     ></video>
   {:else}
-    <div class="mt-1 w-56 h-32 rounded-xl border border-white/10 bg-white/5 animate-pulse"></div>
+    <div class="mt-1 w-64 h-36 rounded-xl border border-white/10 bg-white/5 animate-pulse"></div>
   {/if}
 {:else}
   <a
@@ -99,7 +110,7 @@
         {body.fileName}
       </div>
       <div class="text-[11px] text-slate-400">
-        {formatFileSize(body.size)}
+        {formatFileSize(body.size)}{videoError ? ' · 当前格式需下载播放' : ''}
       </div>
     </div>
     <Download class="w-4 h-4 text-slate-400 shrink-0" />

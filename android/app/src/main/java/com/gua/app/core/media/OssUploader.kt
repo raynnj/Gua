@@ -134,8 +134,8 @@ class OssUploader(
             return@withContext Result.failure(IllegalStateException("暂未启用文件上传功能"))
         }
 
-        val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
         val ext = sanitizeFileExtension(fileName)
+        val resolvedMime = inferMimeType(mimeType, fileName)
         val objectKey = generateObjectKey(ext)
         val uploadUrl = buildObjectUrl(objectKey)
         val gmtDate = formatRfc1123Date(Date())
@@ -195,8 +195,8 @@ class OssUploader(
             return@withContext Result.failure(IllegalStateException("暂未启用文件上传功能"))
         }
 
-        val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
         val ext = sanitizeFileExtension(fileName)
+        val resolvedMime = inferMimeType(mimeType, fileName)
 
         try {
             val (finalKey, finalSize) = if (fileSize in 1 until MULTIPART_THRESHOLD_BYTES) {
@@ -878,11 +878,54 @@ class OssUploader(
             return "<CompleteMultipartUpload>$partsXml</CompleteMultipartUpload>"
         }
 
-        fun resolveFileKind(mime: String, ext: String): String = when {
-            mime.equals("image/gif", ignoreCase = true) || ext == "gif" -> FileKinds.GIF
-            mime.startsWith("image/", ignoreCase = true) -> FileKinds.IMAGE
-            mime.startsWith("video/", ignoreCase = true) -> FileKinds.VIDEO
-            else -> FileKinds.FILE
+        private val IMAGE_EXTENSION_MIME_MAP = mapOf(
+            "gif" to "image/gif",
+            "jpg" to "image/jpeg",
+            "jpeg" to "image/jpeg",
+            "png" to "image/png",
+            "webp" to "image/webp",
+            "bmp" to "image/bmp",
+            "avif" to "image/avif",
+            "heic" to "image/heic",
+            "heif" to "image/heif"
+        )
+
+        private val VIDEO_EXTENSION_MIME_MAP = mapOf(
+            "mp4" to "video/mp4",
+            "m4v" to "video/x-m4v",
+            "webm" to "video/webm",
+            "mov" to "video/quicktime",
+            "mkv" to "video/x-matroska",
+            "ogv" to "video/ogg",
+            "3gp" to "video/3gpp",
+            "avi" to "video/x-msvideo",
+            "flv" to "video/x-flv",
+            "mpeg" to "video/mpeg",
+            "mpg" to "video/mpeg"
+        )
+
+        fun inferMimeType(rawMime: String?, fileName: String): String {
+            val trimmed = rawMime?.trim().orEmpty()
+            if (trimmed.isNotEmpty() && !trimmed.equals("application/octet-stream", ignoreCase = true)) {
+                return trimmed
+            }
+            val ext = sanitizeFileExtension(fileName)
+            if (ext.isNotEmpty()) {
+                IMAGE_EXTENSION_MIME_MAP[ext]?.let { return it }
+                VIDEO_EXTENSION_MIME_MAP[ext]?.let { return it }
+            }
+            return "application/octet-stream"
+        }
+
+        fun resolveFileKind(mime: String, ext: String): String {
+            val cleanMime = mime.trim()
+            val cleanExt = ext.trim().lowercase(Locale.ROOT)
+            return when {
+                cleanMime.equals("image/gif", ignoreCase = true) || cleanExt == "gif" -> FileKinds.GIF
+                cleanMime.startsWith("image/", ignoreCase = true) || IMAGE_EXTENSION_MIME_MAP.containsKey(cleanExt) -> FileKinds.IMAGE
+                cleanMime.startsWith("video/", ignoreCase = true) || VIDEO_EXTENSION_MIME_MAP.containsKey(cleanExt) -> FileKinds.VIDEO
+                else -> FileKinds.FILE
+            }
         }
 
         internal fun buildOssV1Authorization(

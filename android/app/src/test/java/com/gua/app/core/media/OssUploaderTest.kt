@@ -129,4 +129,22 @@ class OssUploaderTest {
             xml
         )
     }
+
+    @Test
+    fun `resolveFileKind and inferMimeType support video and image extension fallbacks`() {
+        assertEquals("gif", OssUploader.resolveFileKind("image/gif", "gif"))
+        assertEquals("image", OssUploader.resolveFileKind("image/webp", "webp"))
+        assertEquals("video", OssUploader.resolveFileKind("video/mp4", "mp4"))
+        assertEquals("video", OssUploader.resolveFileKind("", "MOV"))
+        assertEquals("video", OssUploader.resolveFileKind("application/octet-stream", "mkv"))
+        assertEquals("image", OssUploader.resolveFileKind("application/octet-stream", "png"))
+        assertEquals("file", OssUploader.resolveFileKind("application/zip", "zip"))
+        assertEquals("file", OssUploader.resolveFileKind("", "ts"))
+
+        assertEquals("video/mp4", OssUploader.inferMimeType(null, "clip.mp4"))
+        assertEquals("video/quicktime", OssUploader.inferMimeType("application/octet-stream", "clip.MOV"))
+        assertEquals("video/webm", OssUploader.inferMimeType("video/webm", "clip.mp4"))
+        assertEquals("image/webp", OssUploader.inferMimeType("", "shot.webp"))
+        assertEquals("application/octet-stream", OssUploader.inferMimeType("", "readme.pdf"))
+    }
 }

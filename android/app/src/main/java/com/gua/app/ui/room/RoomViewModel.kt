@@ -2,18 +2,22 @@ package com.gua.app.ui.room
 
 import android.app.Application
 import android.content.ContentResolver
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.gua.app.GuaApplication
+import com.gua.app.core.media.OssUploader
 import com.gua.app.core.media.UploadProgress
 import com.gua.app.core.protocol.ChatItem
 import com.gua.app.core.protocol.ChatTypes
 import com.gua.app.core.protocol.DataChannelSender
 import com.gua.app.core.protocol.DcPacket
 import com.gua.app.core.protocol.FileBody
+import com.gua.app.core.protocol.FileKinds
 import com.gua.app.core.protocol.JsonPacketCodec
 import com.gua.app.core.protocol.MessageValidator
 import com.gua.app.core.protocol.PacketKinds
@@ -475,13 +479,22 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     val cr = app.contentResolver
                     val mime = cr.getType(uri)
                     val (fileName, fileSize) = queryFileMeta(cr, uri)
+                    val effectiveMime = OssUploader.inferMimeType(mime, fileName)
+                    val kind = OssUploader.resolveFileKind(
+                        effectiveMime,
+                        OssUploader.sanitizeFileExtension(fileName)
+                    )
+                    val (mediaW, mediaH, mediaDur) = extractLocalMediaMeta(cr, uri, kind)
                     ossUploader.uploadUri(
                         contentResolver = cr,
                         uri = uri,
                         fileName = fileName,
-                        mimeType = mime,
+                        mimeType = effectiveMime,
                         fileSize = fileSize,
                         fingerprintToken = uri.toString(),
+                        width = mediaW,
+                        height = mediaH,
+                        durationMs = mediaDur,
                         onProgress = { progress ->
                             _uiState.update { it.copy(uploadProgress = progress) }
                         }
@@ -692,6 +705,46 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             }.getOrDefault(-1L)
         }
         return (name?.takeIf { it.isNotBlank() } ?: "file_${System.currentTimeMillis()}") to size
+    }
+
+    private fun extractLocalMediaMeta(
+        cr: ContentResolver,
+        uri: Uri,
+        kind: String
+    ): Triple<Int?, Int?, Long?> {
+        return when (kind) {
+            FileKinds.IMAGE, FileKinds.GIF -> {
+                val bounds = runCatching {
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                    if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
+                }.getOrNull()
+                Triple(bounds?.first, bounds?.second, null)
+            }
+            FileKinds.VIDEO -> {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(app, uri)
+                    val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+                    val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+                    val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    val dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                    val swapped = rot == 90 || rot == 270
+                    val finalW = if (swapped) rawH else rawW
+                    val finalH = if (swapped) rawW else rawH
+                    Triple(
+                        finalW?.takeIf { it > 0 },
+                        finalH?.takeIf { it > 0 },
+                        dur?.takeIf { it > 0L }
+                    )
+                } catch (_: Throwable) {
+                    Triple(null, null, null)
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }
+            else -> Triple(null, null, null)
+        }
     }
 
     override fun onCleared() {

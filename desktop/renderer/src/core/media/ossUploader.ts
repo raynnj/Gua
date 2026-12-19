@@ -25,12 +25,50 @@ export interface UploadCheckpoint {
   updatedAt: number;
 }
 
+const IMAGE_EXTENSION_MIME_MAP: Record<string, string> = {
+  gif: 'image/gif',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  bmp: 'image/bmp',
+  avif: 'image/avif',
+  heic: 'image/heic',
+  heif: 'image/heif',
+};
+
+const VIDEO_EXTENSION_MIME_MAP: Record<string, string> = {
+  mp4: 'video/mp4',
+  m4v: 'video/x-m4v',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  mkv: 'video/x-matroska',
+  ogv: 'video/ogg',
+  '3gp': 'video/3gpp',
+  avi: 'video/x-msvideo',
+  flv: 'video/x-flv',
+  mpeg: 'video/mpeg',
+  mpg: 'video/mpeg',
+};
+
+export function inferMimeType(rawMime: string | null | undefined, fileName: string): string {
+  const trimmed = (rawMime ?? '').trim();
+  if (trimmed && trimmed.toLowerCase() !== 'application/octet-stream') {
+    return trimmed;
+  }
+  const ext = sanitizeFileExtension(fileName);
+  if (ext) {
+    return IMAGE_EXTENSION_MIME_MAP[ext] ?? VIDEO_EXTENSION_MIME_MAP[ext] ?? 'application/octet-stream';
+  }
+  return 'application/octet-stream';
+}
+
 export function resolveFileKind(mime: string, fileName: string): FileKind {
-  const lowerMime = mime.toLowerCase();
-  const ext = fileName.includes('.') ? fileName.split('.').pop()!.toLowerCase() : '';
+  const lowerMime = mime.trim().toLowerCase();
+  const ext = sanitizeFileExtension(fileName);
   if (lowerMime === 'image/gif' || ext === 'gif') return FileKinds.GIF;
-  if (lowerMime.startsWith('image/')) return FileKinds.IMAGE;
-  if (lowerMime.startsWith('video/')) return FileKinds.VIDEO;
+  if (lowerMime.startsWith('image/') || ext in IMAGE_EXTENSION_MIME_MAP) return FileKinds.IMAGE;
+  if (lowerMime.startsWith('video/') || ext in VIDEO_EXTENSION_MIME_MAP) return FileKinds.VIDEO;
   return FileKinds.FILE;
 }
 
@@ -505,7 +543,7 @@ export async function uploadFileToOss(
   }
 
   const { signal, onProgress } = options;
-  const mime = file.type || 'application/octet-stream';
+  const mime = inferMimeType(file.type, file.name);
   const kind = resolveFileKind(mime, file.name);
   const ext = sanitizeFileExtension(file.name);
   const suffix = ext ? `.${ext}` : '';

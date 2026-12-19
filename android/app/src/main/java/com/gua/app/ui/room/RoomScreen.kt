@@ -7,6 +7,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -83,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
+import com.gua.app.core.media.OssUploader
 import com.gua.app.core.protocol.ChatItem
 import com.gua.app.core.protocol.ChatTypes
 import com.gua.app.core.protocol.FileBody
@@ -95,8 +97,10 @@ import com.gua.app.ui.components.CustomEmojiIcon
 import com.gua.app.ui.components.CustomEmojis
 import com.gua.app.ui.components.EmojiRichText
 import com.gua.app.ui.components.FloatingVoiceRail
+import com.gua.app.ui.components.InlineVideoAttachment
 import com.gua.app.ui.components.ObsStreamSheet
 import com.gua.app.ui.components.PresetAvatar
+import com.gua.app.ui.components.VideoFullscreenDialog
 import com.gua.app.ui.components.VoiceMemberUi
 import com.gua.app.ui.theme.GuaColors
 import java.text.SimpleDateFormat
@@ -148,16 +152,18 @@ fun RoomScreen(
     var railCollapsed by remember { mutableStateOf(false) }
     var mixerExpanded by remember { mutableStateOf(false) }
     var showObsSheet by remember { mutableStateOf(false) }
+    var fullscreenVideo by remember { mutableStateOf<FileBody?>(null) }
 
     BackHandler {
         when {
+            fullscreenVideo != null -> fullscreenVideo = null
             showObsSheet -> showObsSheet = false
             bottomPanel != BottomPanel.NONE -> bottomPanel = BottomPanel.NONE
             else -> onLeaveRoom()
         }
     }
 
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) onPickFile(uri)
     }
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -296,7 +302,8 @@ fun RoomScreen(
                     LeftAlignedMessageRow(
                         item = item,
                         isSelf = item.uid == state.profile.uid,
-                        resolveMediaUrl = resolveMediaUrl
+                        resolveMediaUrl = resolveMediaUrl,
+                        onOpenFullscreenVideo = { fullscreenVideo = it }
                     )
                 }
             }
@@ -538,11 +545,13 @@ fun RoomScreen(
                 PlusActionTile(
                     icon = Icons.Rounded.Image,
                     tint = Color(0xFF38BDF8),
-                    label = "图片",
+                    label = "图片/视频",
                     showDot = false,
                     onClick = {
                         bottomPanel = BottomPanel.NONE
-                        imagePicker.launch("image/*")
+                        mediaPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                        )
                     }
                 )
                 PlusActionTile(
@@ -608,6 +617,25 @@ fun RoomScreen(
             isBroadcasting = state.isBroadcastingLive,
             onToggleBroadcast = onToggleBroadcast,
             onDismiss = { showObsSheet = false }
+        )
+    }
+
+    val activeFullscreenVideo = fullscreenVideo
+    if (activeFullscreenVideo != null) {
+        val context = LocalContext.current
+        VideoFullscreenDialog(
+            file = activeFullscreenVideo,
+            resolveMediaUrl = resolveMediaUrl,
+            onOpenExternally = { target ->
+                val freshUrl = resolveMediaUrl(target.url)
+                runCatching {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(freshUrl)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                }
+            },
+            onDismiss = { fullscreenVideo = null }
         )
     }
 }
@@ -683,7 +711,8 @@ private fun PlusActionTile(
 private fun LeftAlignedMessageRow(
     item: ChatItem,
     isSelf: Boolean,
-    resolveMediaUrl: (String) -> String
+    resolveMediaUrl: (String) -> String,
+    onOpenFullscreenVideo: (FileBody) -> Unit
 ) {
     val timeText = remember(item.ts) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.ts))
@@ -742,7 +771,8 @@ private fun LeftAlignedMessageRow(
                     if (file != null) {
                         FileAttachmentCard(
                             file = file,
-                            resolveMediaUrl = resolveMediaUrl
+                            resolveMediaUrl = resolveMediaUrl,
+                            onOpenFullscreenVideo = onOpenFullscreenVideo
                         )
                     }
                 }
@@ -761,9 +791,20 @@ private fun LeftAlignedMessageRow(
 @Composable
 private fun FileAttachmentCard(
     file: FileBody,
-    resolveMediaUrl: (String) -> String
+    resolveMediaUrl: (String) -> String,
+    onOpenFullscreenVideo: (FileBody) -> Unit
 ) {
     val context = LocalContext.current
+    val effectiveKind = remember(file.kind, file.mime, file.fileName) {
+        if (file.kind == FileKinds.FILE) {
+            OssUploader.resolveFileKind(
+                file.mime.orEmpty(),
+                OssUploader.sanitizeFileExtension(file.fileName)
+            )
+        } else {
+            file.kind
+        }
+    }
     val signedUrl = remember(file.url) { resolveMediaUrl(file.url) }
     val openExternally = {
         val freshUrl = resolveMediaUrl(file.url)
@@ -776,7 +817,7 @@ private fun FileAttachmentCard(
         Unit
     }
 
-    if (file.kind == FileKinds.IMAGE || file.kind == FileKinds.GIF) {
+    if (effectiveKind == FileKinds.IMAGE || effectiveKind == FileKinds.GIF) {
         val aspect = if ((file.w ?: 0) > 0 && (file.h ?: 0) > 0) {
             (file.w!!.toFloat() / file.h!!.toFloat()).coerceIn(0.6f, 2.2f)
         } else {
@@ -795,6 +836,13 @@ private fun FileAttachmentCard(
                 .background(GuaColors.Surface)
                 .border(1.dp, GuaColors.Border, RoundedCornerShape(14.dp))
                 .clickable(onClick = openExternally)
+        )
+    } else if (effectiveKind == FileKinds.VIDEO) {
+        InlineVideoAttachment(
+            file = file,
+            resolveMediaUrl = resolveMediaUrl,
+            onOpenFullscreen = onOpenFullscreenVideo,
+            onOpenExternally = openExternally
         )
     } else {
         Row(

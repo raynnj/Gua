@@ -7,6 +7,7 @@ import {
   buildOssPresignedUrl,
   computeChunkSize,
   extractUploadIdFromXml,
+  inferMimeType,
   resolveFileKind,
   resolveSignedOssGetUrl,
   sanitizeFileExtension,
@@ -91,11 +92,21 @@ describe('ossUploader multipart helpers & OSS V1 signatures', () => {
     );
   });
 
-  it('resolves file kinds cleanly', () => {
+  it('resolves file kinds and infers MIME types from extensions when MIME is missing or generic', () => {
     expect(resolveFileKind('image/gif', 'a.gif')).toBe('gif');
     expect(resolveFileKind('image/webp', 'a.webp')).toBe('image');
     expect(resolveFileKind('video/mp4', 'clip.mp4')).toBe('video');
+    expect(resolveFileKind('', 'recording.MOV')).toBe('video');
+    expect(resolveFileKind('application/octet-stream', 'highlight.mkv')).toBe('video');
+    expect(resolveFileKind('application/octet-stream', 'shot.png')).toBe('image');
     expect(resolveFileKind('application/zip', 'modpack.zip')).toBe('file');
+    expect(resolveFileKind('', 'notes.ts')).toBe('file');
+
+    expect(inferMimeType('', 'clip.mp4')).toBe('video/mp4');
+    expect(inferMimeType('application/octet-stream', 'clip.MOV')).toBe('video/quicktime');
+    expect(inferMimeType('video/webm', 'clip.mp4')).toBe('video/webm');
+    expect(inferMimeType('', 'shot.webp')).toBe('image/webp');
+    expect(inferMimeType('', 'readme.pdf')).toBe('application/octet-stream');
   });
 
   it('signs private OSS bucket GET URLs with 30-min quantized expiry and ignores external URLs', async () => {
