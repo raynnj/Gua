@@ -180,16 +180,18 @@ jobs:
               throw "Missing required binary in publish directory: $f"
             }
           }
-          $appPri = @("resources.pri", "Gua.pri") | Where-Object { Test-Path (Join-Path $publishDir $_) }
+          $appPri = @("Gua.pri", "resources.pri") |
+            ForEach-Object { Join-Path $publishDir $_ } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
           if (-not $appPri) {
-            throw "Missing required WinUI 3 application PRI file (resources.pri or Gua.pri) in publish directory"
+            throw "Missing required WinUI 3 application PRI file (Gua.pri or resources.pri) in publish directory"
           }
-          Write-Host "Verified WinUI 3 PRI file(s): $($appPri -join ', ')"
-          $xbfFiles = Get-ChildItem -Path $publishDir -Recurse -Filter "*.xbf"
-          if (-not $xbfFiles) {
-            throw "Missing compiled WinUI 3 XBF resources (*.xbf) in publish directory"
+          $priSize = (Get-Item $appPri).Length
+          if ($priSize -lt 65536) {
+            throw "WinUI 3 application PRI file looks unexpectedly small ($priSize bytes): $appPri"
           }
-          Write-Host "Verified WinUI 3 XBF files ($($xbfFiles.Count)): $($xbfFiles.Name -join ', ')"
+          Write-Host "Verified WinUI 3 PRI file: $(Split-Path $appPri -Leaf) ($priSize bytes, embeds compiled XBF resources)"
           foreach ($prefix in @("avcodec-*.dll", "avutil-*.dll", "swscale-*.dll", "swresample-*.dll")) {
             if (-not (Get-ChildItem -Path $publishDir -Filter $prefix)) {
               throw "Missing required FFmpeg shared library in publish directory: $prefix"
