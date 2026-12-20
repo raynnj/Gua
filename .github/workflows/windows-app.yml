@@ -173,13 +173,23 @@ jobs:
           Get-ChildItem -Path $publishDir -Recurse -Filter "*.pdb" | Remove-Item -Force -ErrorAction SilentlyContinue
           .\windows\scripts\copy-vc-redist.ps1 -TargetDir $publishDir
 
-          # 强制校验关键可执行文件与原生运行库均已落盘，防止产出空包
+          # 强制校验关键可执行文件、WinUI 3 资源索引（PRI / XBF）与原生运行库均已落盘，防止产出无法启动的空包
           $required = @("Gua.exe", "Gua.NativeBridge.dll", "AliRTCSdk.dll", "RtsSDK.dll", "vcruntime140.dll")
           foreach ($f in $required) {
             if (-not (Test-Path (Join-Path $publishDir $f))) {
               throw "Missing required binary in publish directory: $f"
             }
           }
+          $appPri = @("resources.pri", "Gua.pri") | Where-Object { Test-Path (Join-Path $publishDir $_) }
+          if (-not $appPri) {
+            throw "Missing required WinUI 3 application PRI file (resources.pri or Gua.pri) in publish directory"
+          }
+          Write-Host "Verified WinUI 3 PRI file(s): $($appPri -join ', ')"
+          $xbfFiles = Get-ChildItem -Path $publishDir -Recurse -Filter "*.xbf"
+          if (-not $xbfFiles) {
+            throw "Missing compiled WinUI 3 XBF resources (*.xbf) in publish directory"
+          }
+          Write-Host "Verified WinUI 3 XBF files ($($xbfFiles.Count)): $($xbfFiles.Name -join ', ')"
           foreach ($prefix in @("avcodec-*.dll", "avutil-*.dll", "swscale-*.dll", "swresample-*.dll")) {
             if (-not (Get-ChildItem -Path $publishDir -Filter $prefix)) {
               throw "Missing required FFmpeg shared library in publish directory: $prefix"
