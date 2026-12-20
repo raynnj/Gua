@@ -111,6 +111,7 @@ class MainActivity : ComponentActivity() {
                         onMemberClick = viewModel::watchStreamer,
                         onCloseLive = viewModel::stopWatchingLive,
                         onAttachSurface = viewModel::attachVideoSurface,
+                        onSurfaceChanged = viewModel::onVideoSurfaceChanged,
                         onDetachSurface = viewModel::detachVideoSurface,
                         onSetFullscreen = viewModel::setLandscapeFullscreen,
                         onLiveVolumeChange = viewModel::setLiveVolume,

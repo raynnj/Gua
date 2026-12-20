@@ -1,6 +1,7 @@
 package com.gua.app.live
 
 import android.content.Context
+import android.util.Log
 import android.view.Surface
 import com.aliyun.player.AliPlayer
 import com.aliyun.player.AliPlayerFactory
@@ -17,6 +18,8 @@ class AliRtsLivePlayer(
     context: Context
 ) : LiveStreamPlayer {
 
+    private var attachedSurface: Surface? = null
+
     private val player: AliPlayer = AliPlayerFactory.createAliPlayer(context.applicationContext).apply {
         val config = config
         config.mMaxDelayTime = 1000
@@ -25,19 +28,46 @@ class AliRtsLivePlayer(
         this.config = config
         scaleMode = IPlayer.ScaleMode.SCALE_ASPECT_FIT
         isAutoPlay = true
+
+        setOnPreparedListener {
+            Log.i(TAG, "onPrepared -> start()")
+            start()
+        }
+        setOnRenderingStartListener {
+            Log.i(TAG, "onRenderingStart")
+        }
+        setOnVideoSizeChangedListener { width, height ->
+            Log.i(TAG, "onVideoSizeChanged ${width}x${height}")
+        }
+        setOnErrorListener { errorInfo ->
+            Log.e(TAG, "onError code=${errorInfo.code} msg=${errorInfo.msg}")
+        }
     }
 
     override fun attachSurface(surface: Surface?) {
+        attachedSurface = surface
         player.setSurface(surface)
+        if (surface != null) {
+            player.surfaceChanged()
+        }
+    }
+
+    override fun onSurfaceChanged() {
+        if (attachedSurface != null) {
+            player.surfaceChanged()
+        }
     }
 
     override fun start(url: String, volume: Float, muted: Boolean) {
+        Log.i(TAG, "start url=${sanitizeUrl(url)} vol=$volume muted=$muted hasSurface=${attachedSurface != null}")
         player.stop()
         player.volume = volume.coerceIn(0f, 1.5f)
         player.isMute = muted
+        attachedSurface?.let { player.setSurface(it) }
         val source = UrlSource().apply { uri = url }
         player.setDataSource(source)
         player.prepare()
+        player.start()
     }
 
     override fun stop() {
@@ -53,8 +83,18 @@ class AliRtsLivePlayer(
     }
 
     override fun release() {
+        attachedSurface = null
         player.stop()
         player.setSurface(null)
         player.release()
+    }
+
+    private companion object {
+        const val TAG = "GuaLivePlayer"
+
+        fun sanitizeUrl(raw: String): String {
+            val idx = raw.indexOf('?')
+            return if (idx >= 0) raw.substring(0, idx) + "?<redacted>" else raw
+        }
     }
 }

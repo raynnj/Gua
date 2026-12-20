@@ -4,6 +4,7 @@ import android.view.Surface
 
 interface LiveStreamPlayer {
     fun attachSurface(surface: Surface?)
+    fun onSurfaceChanged() {}
     fun start(url: String, volume: Float, muted: Boolean)
     fun stop()
     fun setVolume(volume: Float)

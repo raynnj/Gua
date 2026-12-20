@@ -7,6 +7,9 @@ import WebKit
 /// - 与语音引擎通过 macOS CoreAudio 天然多路混音，独立控制直播音量与静音
 @MainActor
 public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigationDelegate {
+    private static let fallbackCdnUrl = "https://g.alicdn.com/apsara-media-box/imp-web-rts-sdk/2.15.0/aliyun-rts-sdk.js"
+    private static let logMessageHandlerName = "guaLog"
+
     private var webView: WKWebView?
     private weak var containerView: NSView?
     private var pageLoaded = false
@@ -25,11 +28,9 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
             return
         }
         let wv = ensureWebView()
-        if wv.superview !== view {
-            wv.removeFromSuperview()
-            wv.frame = view.bounds
-            wv.autoresizingMask = [.width, .height]
-            view.addSubview(wv)
+        pinWebView(wv, into: view)
+        if pageLoaded, pendingUrl != nil {
+            wv.evaluateJavaScript("window.guaEnsurePlaying && window.guaEnsurePlaying();", completionHandler: nil)
         }
     }
 
@@ -37,12 +38,11 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         currentVolume = min(max(volume, 0), 1)
         currentMuted = muted
         pendingUrl = url
+        appendDiagnosticLog("start requested url=\(Self.sanitizeUrlForLog(url)) vol=\(currentVolume) muted=\(currentMuted)")
 
         let wv = ensureWebView()
-        if let containerView, wv.superview !== containerView {
-            wv.frame = containerView.bounds
-            wv.autoresizingMask = [.width, .height]
-            containerView.addSubview(wv)
+        if let containerView {
+            pinWebView(wv, into: containerView)
         }
 
         if pageLoaded {
@@ -79,11 +79,28 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
 
     public func releasePlayer() {
         stop()
-        webView?.navigationDelegate = nil
-        webView?.removeFromSuperview()
+        if let wv = webView {
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.logMessageHandlerName)
+            wv.navigationDelegate = nil
+            wv.removeFromSuperview()
+        }
         webView = nil
         containerView = nil
         pageLoaded = false
+    }
+
+    private func pinWebView(_ wv: WKWebView, into view: NSView) {
+        guard wv.superview !== view else { return }
+        wv.removeFromSuperview()
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            wv.topAnchor.constraint(equalTo: view.topAnchor),
+            wv.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+        view.layoutSubtreeIfNeeded()
     }
 
     private func ensureWebView() -> WKWebView {
@@ -94,6 +111,26 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsAirPlayForMediaPlayback = false
 
+        let userContentController = WKUserContentController()
+        userContentController.add(ScriptMessageProxy(owner: self), name: Self.logMessageHandlerName)
+
+        var injectedLocalSdk = false
+        if let localJsUrl = Bundle.main.url(forResource: "aliyun-rts-sdk", withExtension: "js"),
+           let jsText = try? String(contentsOf: localJsUrl, encoding: .utf8),
+           jsText.utf8.count >= 50_000 {
+            let script = WKUserScript(
+                source: jsText,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+            userContentController.addUserScript(script)
+            injectedLocalSdk = true
+            appendDiagnosticLog("loaded bundled aliyun-rts-sdk.js (\(jsText.utf8.count) bytes)")
+        } else {
+            appendDiagnosticLog("bundled aliyun-rts-sdk.js unavailable; falling back to CDN \(Self.fallbackCdnUrl)")
+        }
+        config.userContentController = userContentController
+
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.navigationDelegate = self
         wv.setValue(false, forKey: "drawsBackground")
@@ -101,7 +138,7 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         wv.layer?.backgroundColor = NSColor.black.cgColor
         webView = wv
 
-        let html = buildPlayerHTML()
+        let html = buildPlayerHTML(useCdnFallback: !injectedLocalSdk)
         wv.loadHTMLString(html, baseURL: URL(string: "https://gua.local/"))
         return wv
     }
@@ -112,26 +149,68 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
             return
         }
         let js = "window.guaPlay && window.guaPlay(\(urlLiteral), \(volume), \(muted ? "true" : "false"));"
-        webView?.evaluateJavaScript(js, completionHandler: nil)
+        webView?.evaluateJavaScript(js) { [weak self] _, error in
+            if let error {
+                Task { @MainActor in
+                    self?.appendDiagnosticLog("evaluateJavaScript(guaPlay) error: \(error.localizedDescription)")
+                }
+            }
+        }
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         pageLoaded = true
+        appendDiagnosticLog("WKWebView didFinish navigation")
         if let url = pendingUrl {
             dispatchPlay(url: url, volume: currentVolume, muted: currentMuted)
         }
     }
 
-    private func buildPlayerHTML() -> String {
-        let sdkScriptTag: String
-        if let localJsUrl = Bundle.main.url(forResource: "aliyun-rts-sdk", withExtension: "js"),
-           let jsText = try? String(contentsOf: localJsUrl, encoding: .utf8),
-           !jsText.isEmpty {
-            let safeJs = jsText.replacingOccurrences(of: "</script>", with: "<\\/script>")
-            sdkScriptTag = "<script>\(safeJs)</script>"
-        } else {
-            sdkScriptTag = "<script src=\"https://g.alicdn.com/apsara-media-box/imp-web-rts-sdk/2.2.10/aliyun-rts-sdk.js\"></script>"
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        appendDiagnosticLog("WKWebView didFail navigation: \(error.localizedDescription)")
+    }
+
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        appendDiagnosticLog("WKWebView didFailProvisionalNavigation: \(error.localizedDescription)")
+    }
+
+    fileprivate func handleScriptLog(_ message: String) {
+        appendDiagnosticLog("JS: \(message)")
+    }
+
+    private static func sanitizeUrlForLog(_ raw: String) -> String {
+        guard let idx = raw.firstIndex(of: "?") else { return raw }
+        return String(raw[..<idx]) + "?<redacted>"
+    }
+
+    private func appendDiagnosticLog(_ line: String) {
+        let formatter = ISO8601DateFormatter()
+        let entry = "[\(formatter.string(from: Date()))] \(line)\n"
+        guard let data = entry.data(using: .utf8),
+              let logsDir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
+                .appendingPathComponent("Logs/Gua", isDirectory: true) else {
+            return
         }
+        do {
+            try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            let logFile = logsDir.appendingPathComponent("live.log")
+            if FileManager.default.fileExists(atPath: logFile.path) {
+                let handle = try FileHandle(forWritingTo: logFile)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+            } else {
+                try data.write(to: logFile, options: .atomic)
+            }
+        } catch {
+            // 诊断日志写入失败不影响播放主流程
+        }
+    }
+
+    private func buildPlayerHTML(useCdnFallback: Bool) -> String {
+        let sdkScriptTag = useCdnFallback
+            ? "<script src=\"\(Self.fallbackCdnUrl)\"></script>"
+            : ""
 
         return """
         <!doctype html>
@@ -154,11 +233,54 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
               let currentVolume = 0.65;
               let currentMuted = false;
 
+              function log(msg) {
+                try {
+                  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.guaLog) {
+                    window.webkit.messageHandlers.guaLog.postMessage(String(msg));
+                  }
+                } catch (_) {}
+              }
+
+              function sanitizeUrl(u) {
+                const s = String(u || '');
+                const i = s.indexOf('?');
+                return i >= 0 ? s.slice(0, i) + '?<redacted>' : s;
+              }
+
+              function resolveSdk() {
+                if (window.AliRTS && typeof window.AliRTS.createClient === 'function') return window.AliRTS;
+                if (window.AliRTS && window.AliRTS.AliRTS && typeof window.AliRTS.AliRTS.createClient === 'function') return window.AliRTS.AliRTS;
+                return null;
+              }
+
+              videoEl.addEventListener('loadedmetadata', function() {
+                log('video loadedmetadata ' + videoEl.videoWidth + 'x' + videoEl.videoHeight);
+              });
+              videoEl.addEventListener('playing', function() {
+                log('video playing ' + videoEl.videoWidth + 'x' + videoEl.videoHeight);
+              });
+              videoEl.addEventListener('resize', function() {
+                log('video resize ' + videoEl.videoWidth + 'x' + videoEl.videoHeight);
+              });
+              videoEl.addEventListener('error', function() {
+                const err = videoEl.error;
+                log('video error code=' + (err ? err.code : 'unknown') + ' msg=' + (err ? err.message : ''));
+              });
+
               function disposeClient(c) {
                 if (!c) return;
                 try { c.unsubscribe(); } catch (_) {}
                 try { c.dispose(); } catch (_) {}
               }
+
+              window.guaEnsurePlaying = function() {
+                if (videoEl && videoEl.srcObject && videoEl.paused) {
+                  const p = videoEl.play();
+                  if (p && typeof p.catch === 'function') {
+                    p.catch(function(e) { log('ensurePlaying failed: ' + (e && e.message ? e.message : e)); });
+                  }
+                }
+              };
 
               window.guaStop = function() {
                 playSeq++;
@@ -186,20 +308,44 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
                 videoEl.muted = currentMuted;
                 videoEl.volume = currentMuted ? 0 : currentVolume;
 
-                const SDK = window.AliRTS;
-                if (!SDK || typeof SDK.createClient !== 'function') return;
+                const SDK = resolveSdk();
+                if (!SDK) {
+                  log('AliRTS SDK missing (window.AliRTS=' + typeof window.AliRTS + ')');
+                  return;
+                }
+                log('subscribe start url=' + sanitizeUrl(url));
                 const c = SDK.createClient();
                 client = c;
+                if (typeof c.on === 'function') {
+                  c.on('onError', function(err) {
+                    log('client onError: ' + JSON.stringify(err || {}));
+                  });
+                  c.on('onConnectStatusChange', function(ev) {
+                    log('connectStatus: ' + JSON.stringify(ev || {}));
+                  });
+                }
                 try {
                   const remoteStream = await c.subscribe(url);
                   if (playSeq !== seq || client !== c) {
                     disposeClient(c);
                     return;
                   }
+                  const ms = remoteStream && remoteStream.mediaStream ? remoteStream.mediaStream : null;
+                  const vTracks = ms && typeof ms.getVideoTracks === 'function' ? ms.getVideoTracks().length : -1;
+                  const aTracks = ms && typeof ms.getAudioTracks === 'function' ? ms.getAudioTracks().length : -1;
+                  log('subscribe resolved videoTracks=' + vTracks + ' audioTracks=' + aTracks);
+
                   remoteStream.play(videoEl);
                   videoEl.muted = currentMuted;
                   videoEl.volume = currentMuted ? 0 : currentVolume;
-                } catch (_) {
+                  const playPromise = videoEl.play();
+                  if (playPromise && typeof playPromise.catch === 'function') {
+                    playPromise.catch(function(err) {
+                      log('videoEl.play() rejected: ' + (err && err.name ? err.name + ': ' + err.message : err));
+                    });
+                  }
+                } catch (err) {
+                  log('subscribe failed: ' + (err && err.message ? err.message : JSON.stringify(err || {})));
                   if (playSeq === seq && client === c) {
                     window.guaStop();
                   } else {
@@ -207,11 +353,26 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
                   }
                 }
               };
+
+              log('player page ready sdk=' + (resolveSdk() ? 'ok' : 'missing'));
             })();
           </script>
         </body>
         </html>
         """
+    }
+}
+
+@MainActor
+private final class ScriptMessageProxy: NSObject, WKScriptMessageHandler {
+    private weak var owner: MacWebRtsLivePlayer?
+
+    init(owner: MacWebRtsLivePlayer) {
+        self.owner = owner
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        owner?.handleScriptLog(String(describing: message.body))
     }
 }
 

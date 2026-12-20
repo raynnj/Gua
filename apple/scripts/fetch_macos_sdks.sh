@@ -68,21 +68,42 @@ normalize_macos_framework "$MAC_FW_DIR/AliRTCSdk.framework"
 
 # 2. 准备 RTS 2.0 Web SDK（供 macOS 原生 WKWebView 离线拉取 artc:// 直播流）
 RTS_JS_OUT="$MAC_RES_DIR/aliyun-rts-sdk.js"
-if [ ! -s "$RTS_JS_OUT" ]; then
+RTS_SDK_VERSION="2.15.0"
+MIN_RTS_JS_BYTES=50000
+
+rts_js_size() {
+  if [ -f "$1" ]; then
+    wc -c < "$1" | tr -d '[:space:]'
+  else
+    echo 0
+  fi
+}
+
+if [ "$(rts_js_size "$RTS_JS_OUT")" -lt "$MIN_RTS_JS_BYTES" ]; then
+  rm -f "$RTS_JS_OUT"
   LOCAL_NPM_JS="$REPO_ROOT/electron/renderer/node_modules/aliyun-rts-sdk/dist/aliyun-rts-sdk-without-polyfill.js"
   LOCAL_NPM_JS_ALT="$REPO_ROOT/electron/renderer/node_modules/aliyun-rts-sdk/dist/aliyun-rts-sdk.js"
-  if [ -f "$LOCAL_NPM_JS" ]; then
+  if [ -f "$LOCAL_NPM_JS" ] && [ "$(rts_js_size "$LOCAL_NPM_JS")" -ge "$MIN_RTS_JS_BYTES" ]; then
     cp "$LOCAL_NPM_JS" "$RTS_JS_OUT"
-  elif [ -f "$LOCAL_NPM_JS_ALT" ]; then
+  elif [ -f "$LOCAL_NPM_JS_ALT" ] && [ "$(rts_js_size "$LOCAL_NPM_JS_ALT")" -ge "$MIN_RTS_JS_BYTES" ]; then
     cp "$LOCAL_NPM_JS_ALT" "$RTS_JS_OUT"
   else
-    echo "Downloading aliyun-rts-sdk.js for macOS RTS player..."
-    curl -fsSL "https://g.alicdn.com/apsara-media-box/imp-web-rts-sdk/2.2.10/aliyun-rts-sdk.js" -o "$RTS_JS_OUT" || true
-  fi
-  # 若离线环境未获取到脚本，仍写入空占位以便 XcodeGen 资源引用稳定，运行期自动回退在线脚本
-  if [ ! -f "$RTS_JS_OUT" ]; then
-    : > "$RTS_JS_OUT"
+    echo "Downloading aliyun-rts-sdk.js v${RTS_SDK_VERSION} for macOS RTS player..."
+    if ! curl -fsSL --retry 3 --retry-delay 2 \
+      "https://g.alicdn.com/apsara-media-box/imp-web-rts-sdk/${RTS_SDK_VERSION}/aliyun-rts-sdk.js" \
+      -o "$RTS_JS_OUT"; then
+      echo "Primary CDN failed, trying unpkg mirror for aliyun-rts-sdk@${RTS_SDK_VERSION}..."
+      curl -fsSL --retry 3 --retry-delay 2 \
+        "https://unpkg.com/aliyun-rts-sdk@${RTS_SDK_VERSION}/dist/aliyun-rts-sdk.js" \
+        -o "$RTS_JS_OUT"
+    fi
   fi
 fi
 
+FINAL_RTS_SIZE="$(rts_js_size "$RTS_JS_OUT")"
+if [ "$FINAL_RTS_SIZE" -lt "$MIN_RTS_JS_BYTES" ]; then
+  echo "ERROR: aliyun-rts-sdk.js is missing or too small (${FINAL_RTS_SIZE} bytes)" >&2
+  exit 1
+fi
+echo "Prepared aliyun-rts-sdk.js (${FINAL_RTS_SIZE} bytes)"
 echo "Prepared macOS SDKs in apple/Generated/"

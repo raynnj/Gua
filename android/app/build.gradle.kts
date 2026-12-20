@@ -16,7 +16,9 @@ val localProps = Properties().apply {
 }
 
 fun rawProp(key: String, default: String = ""): String =
-    localProps.getProperty(key) ?: System.getenv(key) ?: default
+    localProps.getProperty(key)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(key)?.takeIf { it.isNotBlank() }
+        ?: default
 
 fun prop(key: String, default: String = ""): String =
     rawProp(key, default).replace("\\", "\\\\").replace("\"", "\\\"")

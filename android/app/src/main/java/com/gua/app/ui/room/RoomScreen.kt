@@ -118,6 +118,7 @@ fun RoomScreen(
     onMemberClick: (VoiceMemberUi) -> Unit,
     onCloseLive: () -> Unit,
     onAttachSurface: (Surface?) -> Unit,
+    onSurfaceChanged: () -> Unit = {},
     onDetachSurface: (Surface) -> Unit = { onAttachSurface(null) },
     onSetFullscreen: (Boolean) -> Unit,
     onLiveVolumeChange: (Float) -> Unit,
@@ -137,6 +138,7 @@ fun RoomScreen(
             state = state,
             onExitFullscreen = { onSetFullscreen(false) },
             onAttachSurface = onAttachSurface,
+            onSurfaceChanged = onSurfaceChanged,
             onDetachSurface = onDetachSurface,
             onMemberClick = onMemberClick,
             onToggleDanmaku = onToggleDanmaku,
@@ -268,6 +270,7 @@ fun RoomScreen(
                 liveMuted = state.liveMuted,
                 mixerExpanded = mixerExpanded,
                 onAttachSurface = onAttachSurface,
+                onSurfaceChanged = onSurfaceChanged,
                 onDetachSurface = onDetachSurface,
                 onToggleMixer = { mixerExpanded = !mixerExpanded },
                 onLiveVolumeChange = onLiveVolumeChange,
@@ -898,6 +901,7 @@ private fun PortraitLiveSection(
     liveMuted: Boolean,
     mixerExpanded: Boolean,
     onAttachSurface: (Surface?) -> Unit,
+    onSurfaceChanged: () -> Unit,
     onDetachSurface: (Surface) -> Unit,
     onToggleMixer: () -> Unit,
     onLiveVolumeChange: (Float) -> Unit,
@@ -918,6 +922,7 @@ private fun PortraitLiveSection(
         ) {
             LiveSurfaceView(
                 onAttachSurface = onAttachSurface,
+                onSurfaceChanged = onSurfaceChanged,
                 onDetachSurface = onDetachSurface,
                 modifier = Modifier.fillMaxSize()
             )
@@ -1078,6 +1083,7 @@ private fun LandscapeLiveOverlay(
     state: GuaUiState,
     onExitFullscreen: () -> Unit,
     onAttachSurface: (Surface?) -> Unit,
+    onSurfaceChanged: () -> Unit,
     onDetachSurface: (Surface) -> Unit,
     onMemberClick: (VoiceMemberUi) -> Unit,
     onToggleDanmaku: () -> Unit,
@@ -1094,6 +1100,7 @@ private fun LandscapeLiveOverlay(
     ) {
         LiveSurfaceView(
             onAttachSurface = onAttachSurface,
+            onSurfaceChanged = onSurfaceChanged,
             onDetachSurface = onDetachSurface,
             modifier = Modifier.fillMaxSize()
         )
@@ -1278,6 +1285,7 @@ private fun LandscapeLiveOverlay(
 @Composable
 private fun LiveSurfaceView(
     onAttachSurface: (Surface?) -> Unit,
+    onSurfaceChanged: () -> Unit,
     onDetachSurface: (Surface) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1290,7 +1298,9 @@ private fun LiveSurfaceView(
                         onAttachSurface(holder.surface)
                     }
 
-                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        onSurfaceChanged()
+                    }
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
                         onDetachSurface(holder.surface)

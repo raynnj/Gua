@@ -380,6 +380,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         livePlayer?.attachSurface(surface)
     }
 
+    fun onVideoSurfaceChanged() {
+        livePlayer?.onSurfaceChanged()
+    }
+
     fun detachVideoSurface(surface: Surface) {
         if (currentSurface === surface) {
             currentSurface = null
