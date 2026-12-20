@@ -98,6 +98,10 @@ public:
     int32_t Join(const char* token, const char* channel, const char* uid, const char* name, bool mic_enabled) {
         std::lock_guard<std::mutex> lock(mu_);
         if (!engine_) return -1;
+        // 每次进房重置闭耳状态，避免上一房间闭耳后退房导致新房间无声
+        deafened_ = false;
+        engine_->MuteAllRemoteAudio(false);
+        engine_->SetPlayoutVolume(last_volume_);
         // 进房前保持推音频流开启，闭麦仅通过 MuteLocalMic(true) 推静音帧以维持 DataChannel 活跃
         engine_->PublishLocalAudioStream(true);
         engine_->MuteLocalMic(!mic_enabled, AliRTCSdk::AliEngineMuteLocalAudioModeDefault);
@@ -107,6 +111,8 @@ public:
     int32_t Leave() {
         std::lock_guard<std::mutex> lock(mu_);
         if (!engine_) return -1;
+        deafened_ = false;
+        engine_->MuteAllRemoteAudio(false);
         return engine_->LeaveChannel();
     }
 

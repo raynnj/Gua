@@ -196,8 +196,9 @@ public:
         mix_sample_rate_ = static_cast<int>(mix->nSamplesPerSec);
         mix_channels_ = static_cast<int>(mix->nChannels);
 
-        // 20ms 低延迟音频缓冲
-        constexpr REFERENCE_TIME hns_buffer = 200000;
+        // 100ms 共享模式环形缓冲容量：单帧 48kHz AAC 为 1024 采样（21.3ms），
+        // 20ms 缓冲会截断每帧尾部样本导致杂音；增大容量不会增加 RTS 播放延迟
+        constexpr REFERENCE_TIME hns_buffer = 1000000;
         hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns_buffer, 0, mix, nullptr);
         CoTaskMemFree(mix);
         if (FAILED(hr)) return false;
@@ -419,6 +420,21 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         logged_first_present_ = false;
         logged_present_err_ = false;
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!device_ || !context_ || !swap_chain_) return;
+        ComPtr<ID3D11Texture2D> back_buffer;
+        if (FAILED(swap_chain_->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(back_buffer.GetAddressOf()))) || !back_buffer) {
+            return;
+        }
+        ComPtr<ID3D11RenderTargetView> rtv;
+        if (SUCCEEDED(device_->CreateRenderTargetView(back_buffer.Get(), nullptr, rtv.GetAddressOf())) && rtv) {
+            const float bg[4] = { 0x05 / 255.0f, 0x07 / 255.0f, 0x0B / 255.0f, 1.0f };
+            context_->ClearRenderTargetView(rtv.Get(), bg);
+            swap_chain_->Present(0, 0);
+        }
     }
 
     // 必须在 XAML UI 线程调用
@@ -658,6 +674,9 @@ public:
         if (worker_.joinable()) {
             worker_.join();
         }
+#ifdef _WIN32
+        presenter_.Clear();
+#endif
         NotifyState(StateIdle, "");
         return 0;
     }

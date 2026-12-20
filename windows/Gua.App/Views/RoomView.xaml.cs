@@ -43,6 +43,7 @@ public sealed partial class RoomView : UserControl
     private bool _wasWatching;
     private readonly List<MemberRailEntry> _voiceRailEntries = [];
     private readonly List<MemberRailEntry> _fullscreenHostEntries = [];
+    private readonly List<MediaPlayerElement> _chatVideoPlayers = [];
 
     private sealed class MemberRailEntry
     {
@@ -76,6 +77,33 @@ public sealed partial class RoomView : UserControl
         _controller.LiveVideoSizeChanged += OnLiveVideoSizeChanged;
 
         Loaded += OnLoaded;
+        PreviewKeyDown += OnRoomPreviewKeyDown;
+    }
+
+    private void OnRoomPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Escape && _isFullscreen)
+        {
+            e.Handled = true;
+            SetFullscreenMode(false);
+        }
+    }
+
+    private void ReleaseChatVideoPlayers()
+    {
+        foreach (var player in _chatVideoPlayers)
+        {
+            try
+            {
+                player.MediaPlayer?.Pause();
+                player.Source = null;
+            }
+            catch
+            {
+                // ignore media teardown errors
+            }
+        }
+        _chatVideoPlayers.Clear();
     }
 
     private void OnLiveVideoSizeChanged(int width, int height)
@@ -135,6 +163,7 @@ public sealed partial class RoomView : UserControl
         _isFullscreen = false;
         _wasWatching = false;
         _renderedMessageCount = 0;
+        ReleaseChatVideoPlayers();
         MessagesStack.Children.Clear();
         RebuildAllMessages();
         AttachSwapChainPanel();
@@ -150,6 +179,7 @@ public sealed partial class RoomView : UserControl
             SetFullscreenMode(false);
         }
         _wasWatching = false;
+        ReleaseChatVideoPlayers();
         DanmakuCanvas.Children.Clear();
     }
 
@@ -282,7 +312,7 @@ public sealed partial class RoomView : UserControl
         {
             LivePlayerState.Connecting => "正在连接画面...",
             LivePlayerState.Reconnecting => "画面重连中...",
-            LivePlayerState.Error => _controller.StatusHint ?? "暂时无法连接画面",
+            LivePlayerState.Error => _controller.LiveErrorMessage ?? "暂时无法连接画面",
             _ => string.Empty,
         };
 
@@ -476,6 +506,7 @@ public sealed partial class RoomView : UserControl
 
     private void RebuildAllMessages()
     {
+        ReleaseChatVideoPlayers();
         MessagesStack.Children.Clear();
         foreach (var item in _controller.Messages)
         {
@@ -652,6 +683,7 @@ public sealed partial class RoomView : UserControl
                 AutoPlay = false,
                 Source = MediaSource.CreateFromUri(mediaUri),
             };
+            _chatVideoPlayers.Add(player);
             return new Border
             {
                 CornerRadius = new CornerRadius(12),

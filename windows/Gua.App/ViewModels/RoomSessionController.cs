@@ -67,6 +67,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
     public bool IsOssConfigured => _config.IsOssConfigured;
     public VoiceConnectionState ConnectionState { get; private set; } = VoiceConnectionState.Disconnected;
     public LivePlayerState LiveState { get; private set; } = LivePlayerState.Idle;
+    public string? LiveErrorMessage { get; private set; }
     public string? StatusHint { get; private set; }
 
     public ObservableCollection<ChatItem> Messages { get; } = [];
@@ -106,10 +107,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
             RunOnUi(() =>
             {
                 LiveState = state;
-                if (!string.IsNullOrWhiteSpace(msg) && state == LivePlayerState.Error)
-                {
-                    StatusHint = msg;
-                }
+                LiveErrorMessage = state == LivePlayerState.Error ? msg : null;
                 StateChanged?.Invoke();
             });
         };
@@ -318,14 +316,20 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
     public void WatchMemberLive(RoomMemberItem member)
     {
         if (string.IsNullOrWhiteSpace(member.LiveStream)) return;
+        if (string.Equals(_watchingStream, member.LiveStream, StringComparison.Ordinal) &&
+            LiveState is LivePlayerState.Playing or LivePlayerState.Connecting or LivePlayerState.Reconnecting)
+        {
+            return;
+        }
         if (!_config.IsLiveConfigured)
         {
-            StatusHint = "当前版本暂未开启直播功能";
+            LiveErrorMessage = "当前版本暂未开启直播功能";
             StateChanged?.Invoke();
             return;
         }
 
         _watchingStream = member.LiveStream;
+        LiveErrorMessage = null;
         var playUrl = AliyunSigner.BuildRtsPlayUrl(
             _config.LivePlayDomain,
             _config.LiveAppName,
@@ -338,8 +342,9 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
 
     public void StopWatchingLive()
     {
-        if (_watchingStream is null && LiveState == LivePlayerState.Idle) return;
+        if (_watchingStream is null && LiveState == LivePlayerState.Idle && LiveErrorMessage is null) return;
         _watchingStream = null;
+        LiveErrorMessage = null;
         _livePlayer.Stop();
         LiveState = LivePlayerState.Idle;
         StateChanged?.Invoke();
@@ -383,7 +388,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
             return false;
         }
 
-        PersistAndAppendMessages([item], emitDanmaku: true);
+        PersistAndAppendMessages(new[] { item }, emitDanmaku: true);
         return true;
     }
 
@@ -422,7 +427,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
             {
                 if (_roomSessionSeq == sessionSeq && string.Equals(_roomId, targetRoomId, StringComparison.Ordinal))
                 {
-                    PersistAndAppendMessages([item], emitDanmaku: false);
+                    PersistAndAppendMessages(new[] { item }, emitDanmaku: false);
                 }
             });
         }
@@ -484,7 +489,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
 
     public Task<IReadOnlyList<ChatItem>> QueryLocalHistoryAsync(long sinceTs, int limit) =>
         Task.FromResult(string.IsNullOrEmpty(_roomId)
-            ? (IReadOnlyList<ChatItem>)[]
+            ? (IReadOnlyList<ChatItem>)Array.Empty<ChatItem>()
             : _store.QueryMessagesSince(_roomId, sinceTs, limit));
 
     public Task<long?> GetLatestLocalTsAsync() =>
@@ -492,7 +497,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
 
     public Task OnIncomingChatAsync(ChatItem item)
     {
-        RunOnUi(() => PersistAndAppendMessages([item], emitDanmaku: true));
+        RunOnUi(() => PersistAndAppendMessages(new[] { item }, emitDanmaku: true));
         return Task.CompletedTask;
     }
 
