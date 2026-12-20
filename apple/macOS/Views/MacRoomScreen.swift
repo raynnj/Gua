@@ -37,7 +37,7 @@ public struct MacRoomScreen: View {
                 onToggleBroadcast: { viewModel.toggleMyLiveBroadcast() },
                 onDismiss: { showObsSheet = false }
             )
-            .frame(width: 480)
+            .frame(width: 500)
         }
         .fileImporter(
             isPresented: $showMediaImporter,

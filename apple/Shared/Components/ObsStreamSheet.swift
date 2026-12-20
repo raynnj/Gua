@@ -20,18 +20,62 @@ public struct ObsStreamSheetView: View {
         self.isBroadcasting = isBroadcasting
         self.onToggleBroadcast = onToggleBroadcast
         self.onDismiss = onDismiss
+        // 必须在 init 阶段同步计算首帧凭据，避免 macOS .sheet 首次测量高度时误按空态锁定过小高度
+        self._credentials = State(initialValue: getFreshCredentials())
     }
 
     public var body: some View {
+        #if os(macOS)
+        sheetContent
+            .fixedSize(horizontal: false, vertical: true)
+            .background(GuaColors.surface)
+            .onAppear {
+                credentials = getFreshCredentials()
+                copiedField = nil
+            }
+        #else
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
+            sheetContent
+        }
+        .background(GuaColors.surface)
+        .onAppear {
+            credentials = getFreshCredentials()
+            copiedField = nil
+        }
+        #endif
+    }
+
+    private var sheetContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
                 Text("OBS 推流")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(GuaColors.textPrimary)
+                Spacer()
+                #if os(macOS)
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(GuaColors.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(GuaColors.elevated)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("关闭")
+                #endif
+            }
 
-                if let creds = credentials {
+            if let creds = credentials {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("方式一：OBS 自定义推流（eRTMP 推荐）")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(GuaColors.textPrimary)
+                    Text("在 OBS「设置 → 直播」中将服务选为「自定义...」，分别填入下方服务器与推流码。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(GuaColors.textSecondary)
                     copyRow(
-                        label: "推荐：OBS 自定义推流 — 服务器",
+                        label: "服务器（eRTMP）",
                         value: creds.ertmp.server,
                         fieldId: "ertmp_server"
                     )
@@ -40,52 +84,56 @@ public struct ObsStreamSheetView: View {
                         value: creds.ertmp.streamKey,
                         fieldId: "ertmp_key"
                     )
+                }
+
+                Divider()
+                    .overlay(GuaColors.border)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("方式二：OBS WHIP 推流（备选）")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(GuaColors.textPrimary)
                     copyRow(
-                        label: "备选：OBS WHIP 地址",
+                        label: "WHIP 地址（Bearer Token 留空）",
                         value: creds.whipUrl,
                         fieldId: "whip"
                     )
-                } else {
-                    Text("当前版本暂未开启直播功能")
-                        .font(.system(size: 13))
-                        .foregroundStyle(GuaColors.textSecondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 12)
-                        .background(GuaColors.inputBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(GuaColors.border, lineWidth: 1)
-                        )
                 }
-
-                Button {
-                    onToggleBroadcast()
-                    onDismiss()
-                } label: {
-                    Text(isBroadcasting ? "结束直播" : "开启直播")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
-                        .background(isBroadcasting ? GuaColors.liveRed : GuaColors.accent)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(credentials == nil && !isBroadcasting)
-                .opacity((credentials == nil && !isBroadcasting) ? 0.5 : 1)
+            } else {
+                Text("当前版本暂未开启直播功能")
+                    .font(.system(size: 13))
+                    .foregroundStyle(GuaColors.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 12)
+                    .background(GuaColors.inputBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(GuaColors.border, lineWidth: 1)
+                    )
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 20)
-            .padding(.bottom, 28)
-            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                onToggleBroadcast()
+                onDismiss()
+            } label: {
+                Text(isBroadcasting ? "结束直播" : "开启直播")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(isBroadcasting ? GuaColors.liveRed : GuaColors.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(credentials == nil && !isBroadcasting)
+            .opacity((credentials == nil && !isBroadcasting) ? 0.5 : 1)
         }
-        .background(GuaColors.surface)
-        .onAppear {
-            credentials = getFreshCredentials()
-            copiedField = nil
-        }
+        .padding(.horizontal, 20)
+        .padding(.top, 20)
+        .padding(.bottom, 24)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func copyRow(label: String, value: String, fieldId: String) -> some View {

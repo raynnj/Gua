@@ -78,7 +78,7 @@ fun ObsStreamSheet(
                 )
             } else {
                 Text(
-                    text = "方式一：自定义推流（推荐，OBS 服务选「自定义...」）",
+                    text = "方式一：自定义推流（eRTMP 推荐，OBS 服务选「自定义...」）",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     color = GuaColors.TextPrimary

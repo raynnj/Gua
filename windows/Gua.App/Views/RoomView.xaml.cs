@@ -1000,7 +1000,7 @@ public sealed partial class RoomView : UserControl
         var ertmpPanel = new StackPanel { Spacing = 8 };
         ertmpPanel.Children.Add(new TextBlock
         {
-            Text = "方式一：自定义推流（推荐）",
+            Text = "方式一：自定义推流（eRTMP 推荐）",
             FontSize = 13,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
         });
