@@ -4,14 +4,14 @@ on:
   push:
     branches: [ main ]
     paths:
-      - 'ios/**'
+      - 'apple/**'
       - 'shared/**'
       - '.github/workflows/ios-ipa.yml'
       - '.github/scripts/upload-to-oss.mjs'
   pull_request:
     branches: [ main ]
     paths:
-      - 'ios/**'
+      - 'apple/**'
       - 'shared/**'
   workflow_dispatch:
     inputs:
@@ -50,7 +50,7 @@ jobs:
           swift --version
 
       - name: Run GuaCore Swift Package Unit Tests
-        working-directory: ios/Packages/GuaCore
+        working-directory: apple/Packages/GuaCore
         run: swift test
 
       - name: Install XcodeGen & verify CocoaPods
@@ -78,12 +78,12 @@ jobs:
           GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
           GUA_OSS_PUBLIC_BASE_URL: ${{ secrets.GUA_OSS_PUBLIC_BASE_URL }}
         run: |
-          bash ios/scripts/sync_shared_assets.sh
-          bash ios/scripts/fetch_macos_sdks.sh
-          bash ios/scripts/generate_cloud_config.sh
+          bash apple/scripts/sync_shared_assets.sh
+          bash apple/scripts/fetch_macos_sdks.sh
+          bash apple/scripts/generate_cloud_config.sh
 
       - name: Generate Xcode Project & Install CocoaPods
-        working-directory: ios
+        working-directory: apple
         run: |
           xcodegen generate
           pod install --repo-update
@@ -135,7 +135,7 @@ jobs:
 
       - name: Build & Package iOS IPA + macOS SwiftUI DMG
         id: build_apple
-        working-directory: ios
+        working-directory: apple
         env:
           SIGNED: ${{ steps.signing.outputs.signed }}
           TEAM_ID: ${{ secrets.GUA_IOS_TEAM_ID }}

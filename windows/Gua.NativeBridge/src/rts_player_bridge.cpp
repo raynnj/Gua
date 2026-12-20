@@ -302,12 +302,12 @@ public:
     }
 
     void PresentBgra(const uint8_t* bgra_data, int stride, int width, int height) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock<std::mutex> lock(mu_);
         if (!bgra_data || width <= 0 || height <= 0) return;
         if (!swap_chain_ || width != width_ || height != height_) {
-            mu_.unlock();
+            lock.unlock();
             const bool ok = EnsureSwapChain(width, height);
-            mu_.lock();
+            lock.lock();
             if (!ok || !swap_chain_) return;
         }
 
@@ -391,7 +391,7 @@ public:
         Stop();
         if (!artc_url || artc_url[0] == '\0') return -1;
 
-        volume_.store(std::clamp(volume, 0.0f, 1.5f));
+        volume_.store(std::clamp(volume, 0.0f, 1.0f));
         muted_.store(muted);
         url_ = artc_url;
         stop_requested_.store(false);
@@ -410,7 +410,7 @@ public:
         return 0;
     }
 
-    void SetVolume(float volume) { volume_.store(std::clamp(volume, 0.0f, 1.5f)); }
+    void SetVolume(float volume) { volume_.store(std::clamp(volume, 0.0f, 1.0f)); }
     void SetMuted(bool muted) { muted_.store(muted); }
 
 private:

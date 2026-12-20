@@ -67,6 +67,15 @@ data class FileBody(
 )
 
 @Serializable
+data class ChatData(
+    val id: String,
+    val name: String,
+    val avatar: Int = 0,
+    val type: String,
+    val body: JsonObject
+)
+
+@Serializable
 data class ChatItem(
     val id: String,
     val uid: String = "",
@@ -75,7 +84,15 @@ data class ChatItem(
     val avatar: Int = 0,
     val type: String,
     val body: JsonObject
-)
+) {
+    fun toChatData(): ChatData = ChatData(
+        id = id,
+        name = name,
+        avatar = avatar,
+        type = type,
+        body = body
+    )
+}
 
 @Serializable
 data class SyncReqData(

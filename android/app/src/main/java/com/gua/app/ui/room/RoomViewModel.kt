@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.gua.app.GuaApplication
 import com.gua.app.core.media.OssUploader
 import com.gua.app.core.media.UploadProgress
+import com.gua.app.core.protocol.ChatData
 import com.gua.app.core.protocol.ChatItem
 import com.gua.app.core.protocol.ChatTypes
 import com.gua.app.core.protocol.DataChannelSender
@@ -27,6 +28,7 @@ import com.gua.app.core.protocol.SendPriority
 import com.gua.app.core.protocol.TextBody
 import com.gua.app.core.protocol.toJsonObject
 import com.gua.app.core.signing.AliyunSigner
+import com.gua.app.core.signing.ErtmpPushTarget
 import com.gua.app.core.storage.LocalMessageEntity
 import com.gua.app.core.storage.UserProfile
 import com.gua.app.live.AliRtsLivePlayer
@@ -40,6 +42,7 @@ import com.gua.app.ui.components.VoiceMemberUi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,6 +50,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+
+data class BroadcastCredentials(
+    val ertmp: ErtmpPushTarget,
+    val whipUrl: String
+)
 
 data class GuaUiState(
     val profile: UserProfile = UserProfile(
@@ -70,7 +78,6 @@ data class GuaUiState(
     val members: List<VoiceMemberUi> = emptyList(),
     val messages: List<ChatItem> = emptyList(),
     val danmakuQueue: List<ChatItem> = emptyList(),
-    val whipPushUrl: String? = null,
     val uploadingFile: Boolean = false,
     val uploadProgress: UploadProgress? = null,
     val toastMessage: String? = null
@@ -98,12 +105,16 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private var uploadJob: Job? = null
     private var joinedAtMs: Long = 0L
     private var currentSurface: Surface? = null
+    private var lastNonZeroLiveVolume: Float = 0.65f
     @Volatile private var roomSessionSeq: Int = 0
 
     init {
         viewModelScope.launch {
             prefs.ensureUid()
             prefs.profileFlow.collect { profile ->
+                if (profile.liveVolume > 0f) {
+                    lastNonZeroLiveVolume = profile.liveVolume
+                }
                 _uiState.update { it.copy(profile = profile) }
                 refreshMembersUi()
             }
@@ -128,15 +139,25 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(toastMessage = null) }
     }
 
-    fun buildFreshWhipPushUrl(): String? {
+    fun buildFreshBroadcastCredentials(): BroadcastCredentials? {
         val uid = _uiState.value.profile.uid
         if (!config.isLiveConfigured || uid.isBlank()) return null
-        return AliyunSigner.buildWhipPushUrl(
+        val expireAt = (System.currentTimeMillis() / 1000L) + 3600L
+        val ertmp = AliyunSigner.buildErtmpPushTarget(
             pushDomain = config.livePushDomain,
             appName = config.liveAppName,
             streamName = uid,
-            authKey = config.liveAuthKey
+            authKey = config.liveAuthKey,
+            expireAtSeconds = expireAt
         )
+        val whip = AliyunSigner.buildWhipPushUrl(
+            pushDomain = config.livePushDomain,
+            appName = config.liveAppName,
+            streamName = uid,
+            authKey = config.liveAuthKey,
+            expireAtSeconds = expireAt
+        )
+        return BroadcastCredentials(ertmp = ertmp, whipUrl = whip)
     }
 
     fun enterRoom(roomCode: String) {
@@ -196,17 +217,6 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             )
             syncEngine = sync
 
-            val whipUrl = if (config.isLiveConfigured) {
-                AliyunSigner.buildWhipPushUrl(
-                    pushDomain = config.livePushDomain,
-                    appName = config.liveAppName,
-                    streamName = uid,
-                    authKey = config.liveAuthKey
-                )
-            } else {
-                null
-            }
-
             _uiState.update {
                 it.copy(
                     profile = profile,
@@ -218,7 +228,6 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     watchingStream = null,
                     watchingHostName = "",
                     isLandscapeFullscreen = false,
-                    whipPushUrl = whipUrl,
                     danmakuQueue = emptyList()
                 )
             }
@@ -237,12 +246,6 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 ""
             }
 
-            VoiceKeepAliveService.startOrUpdate(
-                context = app,
-                roomCode = cleanRoom,
-                micMuted = !profile.joinMicEnabled
-            )
-
             engine.joinRoom(
                 base64Token = base64Token,
                 displayName = profile.nickname,
@@ -252,9 +255,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     override fun onJoinResult(success: Boolean, errorMessage: String?) {
                         if (roomSessionSeq != sessionSeq) return
                         if (success) {
+                            VoiceKeepAliveService.startOrUpdate(
+                                context = app,
+                                roomCode = cleanRoom,
+                                micMuted = !_uiState.value.micEnabled
+                            )
                             sync.start(viewModelScope)
-                        } else if (errorMessage != null) {
-                            _uiState.update { it.copy(toastMessage = errorMessage) }
+                        } else {
+                            VoiceKeepAliveService.stop(app)
+                            if (errorMessage != null) {
+                                _uiState.update { it.copy(toastMessage = errorMessage) }
+                            }
                         }
                     }
 
@@ -290,7 +301,6 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         syncEngine = null
         sender?.stop()
         sender = null
-        rtcEngine?.leaveRoom()
         rtcEngine?.release()
         rtcEngine = null
         livePlayer?.release()
@@ -335,12 +345,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleMyLiveBroadcast() {
         val next = !_uiState.value.isBroadcastingLive
-        val refreshedWhip = buildFreshWhipPushUrl() ?: _uiState.value.whipPushUrl
         _uiState.update {
-            it.copy(
-                isBroadcastingLive = next,
-                whipPushUrl = refreshedWhip
-            )
+            it.copy(isBroadcastingLive = next)
         }
         reconcileWatchingHost()
         refreshMembersUi()
@@ -363,7 +369,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 watchingStream = null,
                 watchingHostName = "",
-                isLandscapeFullscreen = false
+                isLandscapeFullscreen = false,
+                danmakuQueue = emptyList()
             )
         }
     }
@@ -381,15 +388,29 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setLandscapeFullscreen(fullscreen: Boolean) {
-        _uiState.update { it.copy(isLandscapeFullscreen = fullscreen) }
+        _uiState.update {
+            it.copy(
+                isLandscapeFullscreen = fullscreen,
+                danmakuQueue = emptyList()
+            )
+        }
     }
 
     fun toggleDanmaku() {
-        _uiState.update { it.copy(danmakuEnabled = !it.danmakuEnabled) }
+        _uiState.update {
+            val next = !it.danmakuEnabled
+            it.copy(
+                danmakuEnabled = next,
+                danmakuQueue = if (next) it.danmakuQueue else emptyList()
+            )
+        }
     }
 
     fun setLiveVolume(volume: Float) {
         val clamped = volume.coerceIn(0f, 1f)
+        if (clamped > 0f) {
+            lastNonZeroLiveVolume = clamped
+        }
         _uiState.update {
             it.copy(
                 profile = it.profile.copy(liveVolume = clamped),
@@ -402,7 +423,21 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleLiveMute() {
-        val nextMuted = !_uiState.value.liveMuted
+        val cur = _uiState.value
+        val nextMuted = !cur.liveMuted
+        if (!nextMuted && cur.profile.liveVolume <= 0f) {
+            val restored = lastNonZeroLiveVolume.coerceIn(0.05f, 1f)
+            _uiState.update {
+                it.copy(
+                    profile = it.profile.copy(liveVolume = restored),
+                    liveMuted = false
+                )
+            }
+            livePlayer?.setVolume(restored)
+            livePlayer?.setMuted(false)
+            viewModelScope.launch { prefs.updateLiveVolume(restored) }
+            return
+        }
         _uiState.update { it.copy(liveMuted = nextMuted) }
         livePlayer?.setMuted(nextMuted)
     }
@@ -424,6 +459,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
         val profile = _uiState.value.profile
         val now = System.currentTimeMillis()
+        val bodyObj = codec.json.toJsonObject(TextBody(trimmed))
         val item = ChatItem(
             id = UUID.randomUUID().toString(),
             uid = profile.uid,
@@ -431,7 +467,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             name = profile.nickname,
             avatar = profile.avatarId,
             type = ChatTypes.TEXT,
-            body = codec.json.toJsonObject(TextBody(trimmed))
+            body = bodyObj
         )
 
         val packet = DcPacket(
@@ -439,7 +475,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             k = PacketKinds.CHAT,
             uid = profile.uid,
             ts = now,
-            d = codec.json.toJsonObject(item)
+            d = codec.json.toJsonObject(item.toChatData())
         )
         val queued = sender?.enqueue(packet, SendPriority.HIGH) ?: false
         if (!queued) {
@@ -510,7 +546,15 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (err: Throwable) {
                 if (roomSessionSeq == sessionSeq) {
-                    _uiState.update { it.copy(toastMessage = err.message ?: "发送失败") }
+                    val safeMsg = when {
+                        err is IllegalStateException && err.message in setOf(
+                            "暂未启用文件上传功能",
+                            "无法读取所选文件",
+                            "仅支持上传最大 200MB 的文件"
+                        ) -> err.message!!
+                        else -> "上传失败，请检查网络后重试"
+                    }
+                    _uiState.update { it.copy(toastMessage = safeMsg) }
                 }
             } finally {
                 _uiState.update { it.copy(uploadingFile = false, uploadProgress = null) }
@@ -526,10 +570,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         ts: Long
     ): FileBody {
         fun encodedSize(body: FileBody): Int {
-            val item = ChatItem(
+            val chatData = ChatData(
                 id = id,
-                uid = profile.uid,
-                ts = ts,
                 name = profile.nickname,
                 avatar = profile.avatarId,
                 type = ChatTypes.FILE,
@@ -540,7 +582,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 k = PacketKinds.CHAT,
                 uid = profile.uid,
                 ts = ts,
-                d = codec.json.toJsonObject(item)
+                d = codec.json.toJsonObject(chatData)
             )
             return codec.encode(packet).size
         }
@@ -582,7 +624,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             k = PacketKinds.CHAT,
             uid = profile.uid,
             ts = now,
-            d = codec.json.toJsonObject(item)
+            d = codec.json.toJsonObject(item.toChatData())
         )
         val queued = sender?.enqueue(packet, SendPriority.HIGH) ?: false
         if (!queued) {
@@ -681,10 +723,18 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun pushDanmakuIfEligible(item: ChatItem) {
+        val snapshot = _uiState.value
+        if (!snapshot.isLandscapeFullscreen || !snapshot.danmakuEnabled) return
         if (!MessageValidator.isDanmakuEligible(item)) return
         _uiState.update { cur ->
             val updated = (cur.danmakuQueue + item).takeLast(12)
             cur.copy(danmakuQueue = updated)
+        }
+        viewModelScope.launch {
+            delay(7_000L)
+            _uiState.update { cur ->
+                cur.copy(danmakuQueue = cur.danmakuQueue.filterNot { it.id == item.id })
+            }
         }
     }
 

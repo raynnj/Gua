@@ -185,5 +185,13 @@ class RoomSyncEngineTest {
         assertTrue(codec.encode(batches[0]).size <= MessageValidator.SYNC_BATCH_MAX_BYTES)
         val unpacked = json.fromJsonObject<SyncResData>(batches[0].d).items
         assertEquals(listOf("m_ok"), unpacked.map { it.id })
+
+        // 4) 若历史条目全部超 900B 被跳过，也必须返回 1 个空 ACK 防止请求端白等超时
+        val emptyAck = engine.packSyncBatches("req_3", "u_new", listOf(hugeItem), now)
+        assertEquals(1, emptyAck.size)
+        val ackRes = json.fromJsonObject<SyncResData>(emptyAck[0].d)
+        assertEquals(1, ackRes.idx)
+        assertEquals(1, ackRes.tot)
+        assertTrue(ackRes.items.isEmpty())
     }
 }

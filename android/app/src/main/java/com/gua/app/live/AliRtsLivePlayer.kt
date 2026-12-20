@@ -38,7 +38,6 @@ class AliRtsLivePlayer(
         val source = UrlSource().apply { uri = url }
         player.setDataSource(source)
         player.prepare()
-        player.start()
     }
 
     override fun stop() {

@@ -140,6 +140,33 @@ class ProtocolAndValidatorTest {
         }
     }
 
+    @Test
+    fun chatPacket_usesCleanChatDataAndFitsWorstCase900Bytes() {
+        val item = ChatItem(
+            id = "550e8400-e29b-41d4-a716-446655440000",
+            uid = "u_12345678",
+            ts = 1_765_800_000_000L,
+            name = "测".repeat(16),
+            avatar = AvatarSpec.MAX_AVATAR_ID,
+            type = ChatTypes.TEXT,
+            body = json.toJsonObject(TextBody("中".repeat(226)))
+        )
+        val chatData = item.toChatData()
+        val dObj = json.toJsonObject(chatData)
+        assertFalse("ChatData should not duplicate uid", dObj.containsKey("uid"))
+        assertFalse("ChatData should not duplicate ts", dObj.containsKey("ts"))
+
+        val packet = DcPacket(
+            v = 1,
+            k = PacketKinds.CHAT,
+            uid = item.uid,
+            ts = item.ts,
+            d = dObj
+        )
+        val encoded = codec.encode(packet)
+        assertTrue("Worst-case 680B text packet must be <= 900B, got ${encoded.size}", encoded.size <= MessageValidator.MAX_PACKET_BYTES)
+    }
+
     private fun resolveSharedDir(): File =
         File("../shared").takeIf { it.exists() }
             ?: File("../../shared")

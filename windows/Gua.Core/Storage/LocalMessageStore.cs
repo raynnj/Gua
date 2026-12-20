@@ -95,8 +95,8 @@ public sealed class LocalMessageStore : IDisposable
                         Nickname: reader.GetString(1),
                         AvatarId: Math.Clamp(reader.GetInt32(2), 0, ProtocolConstants.MaxAvatarId),
                         DefaultMicOn: reader.GetInt32(3) != 0,
-                        VoiceVolume: (float)reader.GetDouble(4),
-                        LiveVolume: (float)reader.GetDouble(5));
+                        VoiceVolume: Math.Clamp((float)reader.GetDouble(4), 0f, 2.0f),
+                        LiveVolume: Math.Clamp((float)reader.GetDouble(5), 0f, 1.0f));
                 }
             }
 
@@ -106,7 +106,7 @@ public sealed class LocalMessageStore : IDisposable
                 AvatarId: RandomNumberGenerator.GetInt32(0, ProtocolConstants.MaxAvatarId + 1),
                 DefaultMicOn: true,
                 VoiceVolume: 1.0f,
-                LiveVolume: 0.7f);
+                LiveVolume: 0.65f);
 
             SaveProfileInternal(conn, created);
             return created;
@@ -141,8 +141,8 @@ public sealed class LocalMessageStore : IDisposable
         cmd.Parameters.AddWithValue("$nickname", profile.Nickname);
         cmd.Parameters.AddWithValue("$avatar_id", Math.Clamp(profile.AvatarId, 0, ProtocolConstants.MaxAvatarId));
         cmd.Parameters.AddWithValue("$default_mic_on", profile.DefaultMicOn ? 1 : 0);
-        cmd.Parameters.AddWithValue("$voice_volume", Math.Clamp(profile.VoiceVolume, 0f, 1.5f));
-        cmd.Parameters.AddWithValue("$live_volume", Math.Clamp(profile.LiveVolume, 0f, 1.5f));
+        cmd.Parameters.AddWithValue("$voice_volume", Math.Clamp(profile.VoiceVolume, 0f, 2.0f));
+        cmd.Parameters.AddWithValue("$live_volume", Math.Clamp(profile.LiveVolume, 0f, 1.0f));
         cmd.ExecuteNonQuery();
     }
 

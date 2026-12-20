@@ -205,4 +205,71 @@ public sealed class RoomSyncAndStorageTests
         Assert.Contains("Signature=", signed);
         Assert.Equal(signed, uploader.ResolveSignedGetUrl(config, "https://mybucket.oss-cn-hangzhou.aliyuncs.com/gua/20261219/test.webp", nowSec: 1_765_800_010L));
     }
+
+    [Fact]
+    public void RoomSyncEngine_AllowsSingleItemUpTo900BytesAndReturnsEmptyAckWhenAllSkipped()
+    {
+        var codec = new JsonPacketCodec();
+        using var sender = new DataChannelSender(codec, _ => true);
+        var cb = new FakeCallbacks();
+        using var engine = new RoomSyncEngine("u_host", sender, codec, cb, () => 1_765_800_600_000L);
+
+        // 构造单条打包后介于 881..900 B 的消息
+        var itemInFallbackRange = new ChatItem(
+            Id: "01JEXX9K2M8F3A000",
+            Uid: "u_host",
+            Ts: 1_765_800_000_000L,
+            Name: "测试昵称",
+            Avatar: 0,
+            Type: ChatTypes.Text,
+            Body: codec.SerializeToElement(new TextBody(new string('a', 640))));
+        var singleProbe = codec.Encode(1, PacketKinds.SyncRes, "u_host", 1_765_800_600_000L,
+            new SyncResData("s_1", "u_new", 100, 100, [itemInFallbackRange]));
+        Assert.InRange(singleProbe.Length, MessageValidator.MaxSyncBatchUtf8Bytes + 1, MessageValidator.MaxPacketUtf8Bytes);
+
+        var batches = engine.PackSyncBatches("s_1", "u_new", [itemInFallbackRange]);
+        var batch = Assert.Single(batches);
+        Assert.Single(batch.Items);
+        Assert.Equal(itemInFallbackRange.Id, batch.Items[0].Id);
+
+        // 全部超 900B 时返回 1 个空 ACK
+        var oversized = itemInFallbackRange with { Body = codec.SerializeToElement(new TextBody(new string('x', 950))) };
+        var ackBatches = engine.PackSyncBatches("s_2", "u_new", [oversized]);
+        var ack = Assert.Single(ackBatches);
+        Assert.Equal(1, ack.Idx);
+        Assert.Equal(1, ack.Tot);
+        Assert.Empty(ack.Items);
+    }
+
+    [Fact]
+    public void MessageValidator_TrimsBeforeChecking680Bytes()
+    {
+        var exactly680 = new string('a', 680);
+        var padded = "   " + exactly680 + "\n  ";
+        var res = MessageValidator.ValidateTextMessage(padded);
+        Assert.True(res.Ok);
+        Assert.Equal(680, res.ByteLength);
+    }
+
+    [Fact]
+    public void SharedAssetsCatalog_ReadsAvatarLabelFromSharedManifest()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? sharedDir = null;
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, "shared");
+            if (File.Exists(Path.Combine(candidate, "avatars", "manifest.json")))
+            {
+                sharedDir = candidate;
+                break;
+            }
+            dir = dir.Parent;
+        }
+        Assert.NotNull(sharedDir);
+
+        var catalog = Gua.Core.Assets.SharedAssetsCatalog.LoadFromDirectory(sharedDir!);
+        Assert.Equal(ProtocolConstants.MaxAvatarId + 1, catalog.Avatars.Count);
+        Assert.All(catalog.Avatars, a => Assert.False(string.IsNullOrWhiteSpace(a.Name)));
+    }
 }

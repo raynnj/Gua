@@ -18,6 +18,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gua.app.ui.join.JoinScreen
 import com.gua.app.ui.room.RoomScreen
@@ -71,6 +74,14 @@ class MainActivity : ComponentActivity() {
                     } else {
                         ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                     }
+                    val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+                    insetsController.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    if (state.isLandscapeFullscreen) {
+                        insetsController.hide(WindowInsetsCompat.Type.systemBars())
+                    } else {
+                        insetsController.show(WindowInsetsCompat.Type.systemBars())
+                    }
                 }
 
                 LaunchedEffect(state.toastMessage) {
@@ -110,7 +121,7 @@ class MainActivity : ComponentActivity() {
                         onPickFile = viewModel::sendFileFromUri,
                         onCancelUpload = viewModel::cancelUpload,
                         onToggleBroadcast = viewModel::toggleMyLiveBroadcast,
-                        getFreshWhipUrl = viewModel::buildFreshWhipPushUrl,
+                        getFreshCredentials = viewModel::buildFreshBroadcastCredentials,
                         resolveMediaUrl = viewModel::resolveMediaUrl
                     )
                 }

@@ -219,7 +219,7 @@ public sealed class NativeVoiceEngine : IVoiceEngine
         var rc = NativeBridgeDll.gua_artc_join_channel(_handle, token, roomId, userId, userName, micEnabled ? 1 : 0);
         if (rc != 0)
         {
-            ConnectionStateChanged?.Invoke(VoiceConnectionState.Disconnected, $"加入语音失败 ({rc})");
+            ConnectionStateChanged?.Invoke(VoiceConnectionState.Disconnected, "进入语音房间失败，请稍后重试");
         }
         return Task.CompletedTask;
     }
@@ -230,7 +230,11 @@ public sealed class NativeVoiceEngine : IVoiceEngine
         {
             NativeBridgeDll.gua_artc_leave_channel(_handle);
         }
-        lock (_gate) _speaking.Clear();
+        lock (_gate)
+        {
+            _speaking.Clear();
+            _pendingSpeaking.Clear();
+        }
         ConnectionStateChanged?.Invoke(VoiceConnectionState.Disconnected, null);
         return Task.CompletedTask;
     }
@@ -255,7 +259,7 @@ public sealed class NativeVoiceEngine : IVoiceEngine
     {
         if (_handle != nint.Zero && IsNativeAvailable)
         {
-            var pct = (int)Math.Round(Math.Clamp(volume, 0f, 1.5f) * 100f);
+            var pct = (int)Math.Round(Math.Clamp(volume, 0f, 2.0f) * 100f);
             NativeBridgeDll.gua_artc_set_playout_volume(_handle, pct);
         }
     }
@@ -316,7 +320,7 @@ public sealed class NativeVoiceEngine : IVoiceEngine
         }
         else
         {
-            ConnectionStateChanged?.Invoke(VoiceConnectionState.Disconnected, $"语音连接失败 ({result})");
+            ConnectionStateChanged?.Invoke(VoiceConnectionState.Disconnected, "进入语音房间失败，请稍后重试");
         }
     }
 
@@ -340,19 +344,39 @@ public sealed class NativeVoiceEngine : IVoiceEngine
         DataChannelMessageReceived?.Invoke(uid, bytes);
     }
 
+    private readonly Dictionary<string, bool> _pendingSpeaking = new(StringComparer.Ordinal);
+
     private void OnAudioVolume(nint _, string uid, int isSpeaking, int volume)
     {
         if (string.IsNullOrWhiteSpace(uid)) return;
+        if (uid == "__reset__")
+        {
+            lock (_gate) _pendingSpeaking.Clear();
+            return;
+        }
+        if (uid == "__commit__")
+        {
+            Dictionary<string, bool> snapshot;
+            lock (_gate)
+            {
+                _speaking.Clear();
+                foreach (var kv in _pendingSpeaking)
+                {
+                    _speaking[kv.Key] = kv.Value;
+                }
+                snapshot = new Dictionary<string, bool>(_speaking, StringComparer.Ordinal);
+            }
+            SpeakingStatesChanged?.Invoke(snapshot);
+            return;
+        }
+
         var normalizedUid = uid == "0" ? _localUid : uid;
         if (normalizedUid == "1") return; // 忽略远端混音汇总伪 uid
 
-        Dictionary<string, bool> snapshot;
         lock (_gate)
         {
-            _speaking[normalizedUid] = isSpeaking != 0;
-            snapshot = new Dictionary<string, bool>(_speaking, StringComparer.Ordinal);
+            _pendingSpeaking[normalizedUid] = isSpeaking != 0;
         }
-        SpeakingStatesChanged?.Invoke(snapshot);
     }
 
     public void Dispose()

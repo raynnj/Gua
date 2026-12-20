@@ -411,6 +411,10 @@ public sealed class RoomSyncEngine : IDisposable
                 {
                     current = singleList;
                 }
+                else if (singleLen <= MessageValidator.MaxPacketUtf8Bytes)
+                {
+                    rawBatches.Add(singleList);
+                }
             }
         }
 

@@ -17,6 +17,12 @@ data class ArtcTokenPayload(
     val token: String
 )
 
+data class ErtmpPushTarget(
+    val server: String,
+    val streamKey: String,
+    val fullUrl: String
+)
+
 /**
  * 阿里云 ARTC Token 与 视频直播 A 类 URL 鉴权签名器。
  * 算法与测试向量定义见仓库根目录 specs/signing.md。
@@ -79,6 +85,37 @@ object AliyunSigner {
     }
 
     /**
+     * 生成 PC OBS 29.1+ eRTMP 自定义推流目标（rtmp://<pushDomain>/<appName> + <streamName>?auth_key=...）。
+     */
+    fun buildErtmpPushTarget(
+        pushDomain: String,
+        appName: String,
+        streamName: String,
+        authKey: String,
+        expireAtSeconds: Long = (System.currentTimeMillis() / 1000L) + 3600L,
+        rand: String = "0"
+    ): ErtmpPushTarget {
+        val domain = pushDomain
+            .trim()
+            .replace(Regex("^(rtmps?|https?)://", RegexOption.IGNORE_CASE), "")
+            .trimEnd('/')
+        val uri = "/$appName/$streamName"
+        val signedKey = computeLiveTypeAAuthKey(
+            uri = uri,
+            authKey = authKey,
+            expireAtSeconds = expireAtSeconds,
+            rand = rand
+        )
+        val server = "rtmp://$domain/$appName"
+        val streamKey = "$streamName?auth_key=$signedKey"
+        return ErtmpPushTarget(
+            server = server,
+            streamKey = streamKey,
+            fullUrl = "$server/$streamKey"
+        )
+    }
+
+    /**
      * 生成 PC OBS 30+ 原生 WHIP 推流地址（https://<pushDomain>/<appName>/<streamName>?auth_key=...）。
      */
     fun buildWhipPushUrl(
@@ -91,7 +128,7 @@ object AliyunSigner {
     ): String {
         val domain = pushDomain
             .trim()
-            .replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^(rtmps?|https?)://", RegexOption.IGNORE_CASE), "")
             .trimEnd('/')
         val uri = "/$appName/$streamName"
         val signedKey = computeLiveTypeAAuthKey(

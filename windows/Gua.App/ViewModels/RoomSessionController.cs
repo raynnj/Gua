@@ -41,14 +41,16 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
 
     private string _roomId = string.Empty;
     private long _joinedAt;
+    private int _roomSessionSeq;
+    private bool _syncStarted;
     private bool _micMuted;
     private bool _deafened;
     private bool _isBroadcastingLive;
     private string? _watchingStream;
     private bool _liveMuted;
+    private float _lastNonZeroLiveVolume = 0.65f;
     private IReadOnlyList<PeerPresence> _peers = [];
     private IReadOnlyDictionary<string, bool> _speaking = new Dictionary<string, bool>();
-    private BroadcastCredentials? _stableBroadcastCredentials;
 
     public SharedAssetsCatalog Assets { get; }
     public UserProfile Profile { get; private set; }
@@ -73,6 +75,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
     public event Action? StateChanged;
     public event Action<string, string>? DanmakuArrived; // senderName, plainText (strictly type == "text")
     public event Action<UploadProgressInfo?>? UploadProgressChanged;
+    public event Action<int, int>? LiveVideoSizeChanged;
 
     public RoomSessionController(
         DispatcherQueue dispatcher,
@@ -91,6 +94,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
         _livePlayer = livePlayer;
         _oss = oss;
         Profile = _store.LoadOrCreateProfile();
+        _lastNonZeroLiveVolume = Profile.LiveVolume > 0f ? Profile.LiveVolume : 0.65f;
 
         _voice.ConnectionStateChanged += OnVoiceConnectionStateChanged;
         _voice.RemoteUserOffline += OnRemoteUserOffline;
@@ -109,13 +113,22 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
                 StateChanged?.Invoke();
             });
         };
+        _livePlayer.VideoSizeChanged += (w, h) =>
+        {
+            if (w > 0 && h > 0)
+            {
+                RunOnUi(() => LiveVideoSizeChanged?.Invoke(w, h));
+            }
+        };
     }
 
     public void UpdateProfile(string nickname, int avatarId, bool defaultMicOn)
     {
+        var trimmedNick = nickname.Trim();
+        if (trimmedNick.Length > 16) trimmedNick = trimmedNick[..16];
         Profile = Profile with
         {
-            Nickname = nickname.Trim(),
+            Nickname = trimmedNick,
             AvatarId = Math.Clamp(avatarId, 0, ProtocolConstants.MaxAvatarId),
             DefaultMicOn = defaultMicOn,
         };
@@ -132,14 +145,16 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
 
         await LeaveRoomAsync();
 
+        _roomSessionSeq++;
+        _syncStarted = false;
         _roomId = cleanRoom;
         _joinedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         _micMuted = !defaultMicOn;
         _deafened = false;
         _isBroadcastingLive = false;
         _watchingStream = null;
-        _stableBroadcastCredentials = null;
         _peers = [];
+        _speaking = new Dictionary<string, bool>();
         StatusHint = null;
 
         Messages.Clear();
@@ -151,8 +166,8 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
         _sender = new DataChannelSender(_codec, bytes => _voice.SendDataChannelMessage(bytes));
         _sender.Start();
 
+        // 遵守 specs/protocol.md：等待入房成功回调后再启动心跳与历史同步
         _syncEngine = new RoomSyncEngine(Profile.Uid, _sender, _codec, this);
-        _syncEngine.Start();
 
         RebuildMembers();
         StateChanged?.Invoke();
@@ -170,13 +185,15 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
         }
         else
         {
-            StatusHint = "本地演示模式（未注入语音配置）";
+            StatusHint = "当前版本暂未开启语音服务";
             StateChanged?.Invoke();
         }
     }
 
     public async Task LeaveRoomAsync()
     {
+        _roomSessionSeq++;
+        _syncStarted = false;
         CancelUpload();
         StopWatchingLive();
 
@@ -189,8 +206,8 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
 
         _roomId = string.Empty;
         _isBroadcastingLive = false;
-        _stableBroadcastCredentials = null;
         _peers = [];
+        _speaking = new Dictionary<string, bool>();
         Messages.Clear();
         Members.Clear();
         StatusHint = null;
@@ -201,6 +218,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
     {
         _micMuted = !_micMuted;
         _voice.SetMicMuted(_micMuted);
+        RebuildMembers();
         StateChanged?.Invoke();
     }
 
@@ -213,7 +231,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
 
     public void SetVoiceVolume(float volume)
     {
-        var clamped = Math.Clamp(volume, 0f, 1.5f);
+        var clamped = Math.Clamp(volume, 0f, 2.0f);
         Profile = Profile with { VoiceVolume = clamped };
         _store.SaveProfile(Profile);
         _voice.SetPlayoutVolume(clamped);
@@ -222,17 +240,39 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
 
     public void SetLiveVolume(float volume)
     {
-        var clamped = Math.Clamp(volume, 0f, 1.5f);
+        var clamped = Math.Clamp(volume, 0f, 1.0f);
+        if (clamped > 0f)
+        {
+            _lastNonZeroLiveVolume = clamped;
+        }
         Profile = Profile with { LiveVolume = clamped };
+        _liveMuted = clamped == 0f;
         _store.SaveProfile(Profile);
         _livePlayer.SetVolume(clamped);
+        _livePlayer.SetMuted(_liveMuted);
         StateChanged?.Invoke();
     }
 
     public void ToggleLiveMuted()
     {
-        _liveMuted = !_liveMuted;
-        _livePlayer.SetMuted(_liveMuted);
+        if (_liveMuted)
+        {
+            var restored = Profile.LiveVolume > 0f ? Profile.LiveVolume : _lastNonZeroLiveVolume;
+            Profile = Profile with { LiveVolume = restored };
+            _liveMuted = false;
+            _store.SaveProfile(Profile);
+            _livePlayer.SetVolume(restored);
+            _livePlayer.SetMuted(false);
+        }
+        else
+        {
+            if (Profile.LiveVolume > 0f)
+            {
+                _lastNonZeroLiveVolume = Profile.LiveVolume;
+            }
+            _liveMuted = true;
+            _livePlayer.SetMuted(true);
+        }
         StateChanged?.Invoke();
     }
 
@@ -242,35 +282,34 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
     public void ResizeLiveSurface(int width, int height) =>
         _livePlayer.ResizeSurface(width, height);
 
-    public BroadcastCredentials? GetOrCreateBroadcastCredentials()
+    public BroadcastCredentials? BuildFreshBroadcastCredentials()
     {
-        if (!_config.IsLiveConfigured) return null;
-        // 在弹窗打开与点击复制期间保持地址稳定，不重复刷新
-        if (_stableBroadcastCredentials is null)
-        {
-            var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 3600;
-            var ertmp = AliyunSigner.BuildErtmpPushTarget(
-                _config.LivePushDomain,
-                _config.LiveAppName,
-                Profile.Uid,
-                _config.LiveAuthKey,
-                ts);
-            var whip = AliyunSigner.BuildWhipPushUrl(
-                _config.LivePushDomain,
-                _config.LiveAppName,
-                Profile.Uid,
-                _config.LiveAuthKey,
-                ts);
-            _stableBroadcastCredentials = new BroadcastCredentials(ertmp, whip);
-        }
-        return _stableBroadcastCredentials;
+        if (!_config.IsLiveConfigured || string.IsNullOrWhiteSpace(Profile.Uid)) return null;
+        var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 3600;
+        var ertmp = AliyunSigner.BuildErtmpPushTarget(
+            _config.LivePushDomain,
+            _config.LiveAppName,
+            Profile.Uid,
+            _config.LiveAuthKey,
+            ts);
+        var whip = AliyunSigner.BuildWhipPushUrl(
+            _config.LivePushDomain,
+            _config.LiveAppName,
+            Profile.Uid,
+            _config.LiveAuthKey,
+            ts);
+        return new BroadcastCredentials(ertmp, whip);
     }
 
-    public void ResetBroadcastCredentials() => _stableBroadcastCredentials = null;
+    public BroadcastCredentials? GetOrCreateBroadcastCredentials() => BuildFreshBroadcastCredentials();
 
     public void ToggleBroadcastLive()
     {
         _isBroadcastingLive = !_isBroadcastingLive;
+        if (!_isBroadcastingLive && string.Equals(_watchingStream, Profile.Uid, StringComparison.Ordinal))
+        {
+            StopWatchingLive();
+        }
         // 遵守 specs/protocol.md：不做额外补发心跳，由 3 秒定时心跳自然同步 liveStream 状态
         RebuildMembers();
         StateChanged?.Invoke();
@@ -281,7 +320,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
         if (string.IsNullOrWhiteSpace(member.LiveStream)) return;
         if (!_config.IsLiveConfigured)
         {
-            StatusHint = "当前版本尚未启用直播观看服务";
+            StatusHint = "当前版本暂未开启直播功能";
             StateChanged?.Invoke();
             return;
         }
@@ -322,7 +361,8 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
             return false;
         }
 
-        var check = MessageValidator.ValidateTextMessage(text);
+        var trimmed = text.Trim();
+        var check = MessageValidator.ValidateTextMessage(trimmed);
         if (!check.Ok)
         {
             error = check.Error == TextValidationError.TooLong
@@ -333,7 +373,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
 
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var id = UlidGenerator.NewUlid(now);
-        var bodyElem = _codec.SerializeToElement(new TextBody(text));
+        var bodyElem = _codec.SerializeToElement(new TextBody(trimmed));
         var chatData = new ChatData(id, Profile.Nickname, Profile.AvatarId, ChatTypes.Text, bodyElem);
         var item = new ChatItem(id, Profile.Uid, now, Profile.Nickname, Profile.AvatarId, ChatTypes.Text, bodyElem);
 
@@ -350,26 +390,74 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
     public async Task SendFileAsync(string localFilePath, MediaMetadata? metadata = null)
     {
         if (!IsInRoom) return;
+        var sessionSeq = _roomSessionSeq;
+        var targetRoomId = _roomId;
+
         CancelUpload();
         _uploadCts = new CancellationTokenSource();
 
-        var progress = new Progress<UploadProgressInfo>(p => RunOnUi(() => UploadProgressChanged?.Invoke(p)));
+        var progress = new Progress<UploadProgressInfo>(p => RunOnUi(() =>
+        {
+            if (_roomSessionSeq == sessionSeq) UploadProgressChanged?.Invoke(p);
+        }));
         try
         {
             var fileBody = await _oss.UploadFileAsync(_config, localFilePath, null, metadata, progress, _uploadCts.Token);
+            if (_roomSessionSeq != sessionSeq || !string.Equals(_roomId, targetRoomId, StringComparison.Ordinal))
+            {
+                return;
+            }
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var id = UlidGenerator.NewUlid(now);
-            var bodyElem = _codec.SerializeToElement(fileBody);
+            var fittedBody = FitFileBodyToPacketLimit(fileBody, id, now);
+            var bodyElem = _codec.SerializeToElement(fittedBody);
             var chatData = new ChatData(id, Profile.Nickname, Profile.AvatarId, ChatTypes.File, bodyElem);
             var item = new ChatItem(id, Profile.Uid, now, Profile.Nickname, Profile.AvatarId, ChatTypes.File, bodyElem);
 
-            _sender?.Enqueue(ProtocolConstants.Version, PacketKinds.Chat, Profile.Uid, now, chatData, SendPriority.High);
-            RunOnUi(() => PersistAndAppendMessages([item], emitDanmaku: false));
+            if (_sender is not null && !_sender.Enqueue(ProtocolConstants.Version, PacketKinds.Chat, Profile.Uid, now, chatData, SendPriority.High))
+            {
+                throw new InvalidOperationException("文件信息过长，未能发送到房间");
+            }
+            RunOnUi(() =>
+            {
+                if (_roomSessionSeq == sessionSeq && string.Equals(_roomId, targetRoomId, StringComparison.Ordinal))
+                {
+                    PersistAndAppendMessages([item], emitDanmaku: false);
+                }
+            });
         }
         finally
         {
-            RunOnUi(() => UploadProgressChanged?.Invoke(null));
+            RunOnUi(() =>
+            {
+                if (_roomSessionSeq == sessionSeq) UploadProgressChanged?.Invoke(null);
+            });
         }
+    }
+
+    private FileBody FitFileBodyToPacketLimit(FileBody fileBody, string id, long ts)
+    {
+        int EncodedSize(FileBody body)
+        {
+            var bodyElem = _codec.SerializeToElement(body);
+            var chatData = new ChatData(id, Profile.Nickname, Profile.AvatarId, ChatTypes.File, bodyElem);
+            return _codec.Encode(ProtocolConstants.Version, PacketKinds.Chat, Profile.Uid, ts, chatData).Length;
+        }
+
+        if (EncodedSize(fileBody) <= MessageValidator.MaxPacketUtf8Bytes) return fileBody;
+
+        var name = fileBody.FileName;
+        var dotIdx = name.LastIndexOf('.');
+        var ext = dotIdx > 0 && name.Length - dotIdx <= 12 ? name[dotIdx..] : string.Empty;
+        var stem = dotIdx > 0 && ext.Length > 0 ? name[..dotIdx] : name;
+
+        var baseSize = EncodedSize(fileBody with { FileName = ext });
+        var avail = Math.Max(0, MessageValidator.MaxPacketUtf8Bytes - baseSize - 3);
+        var shortened = avail > 0
+            ? MessageValidator.TrimToUtf8Bytes(stem, avail) + ext
+            : MessageValidator.TrimToUtf8Bytes(name, 48);
+        if (string.IsNullOrWhiteSpace(shortened)) shortened = "file";
+        return fileBody with { FileName = shortened };
     }
 
     public void CancelUpload()
@@ -438,6 +526,11 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
         {
             ConnectionState = state;
             StatusHint = hint;
+            if (state == VoiceConnectionState.Connected && !_syncStarted && _syncEngine is not null)
+            {
+                _syncStarted = true;
+                _syncEngine.Start();
+            }
             StateChanged?.Invoke();
         });
     }
@@ -517,7 +610,7 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
             AvatarId: Profile.AvatarId,
             LiveStream: _isBroadcastingLive ? Profile.Uid : null,
             IsSelf: true,
-            IsSpeaking: _speaking.TryGetValue(Profile.Uid, out var selfSpeak) && selfSpeak));
+            IsSpeaking: !_micMuted && _speaking.TryGetValue(Profile.Uid, out var selfSpeak) && selfSpeak));
 
         foreach (var peer in _peers)
         {

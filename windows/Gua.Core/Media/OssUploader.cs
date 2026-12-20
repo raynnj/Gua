@@ -424,7 +424,7 @@ public sealed partial class OssUploader
                 H: metadata?.Height,
                 Dur: metadata?.DurationMs);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             RemoveCheckpoint(fingerprint);
             _ = AbortMultipartAsync(config, checkpoint.ObjectKey, checkpoint.UploadId);
@@ -464,7 +464,9 @@ public sealed partial class OssUploader
             "POST", config.OssEndpoint, config.OssBucket, cp.ObjectKey, "application/xml",
             config.OssAccessKeyId, config.OssAccessKeySecret, subResource: $"uploadId={cp.UploadId}");
 
-        using var content = new StringContent(xml, Encoding.UTF8, "application/xml");
+        // 严禁使用 StringContent(..., Encoding.UTF8, "application/xml")，避免附带 `; charset=utf-8` 导致 V1 签名不匹配 403
+        using var content = new ByteArrayContent(Encoding.UTF8.GetBytes(xml));
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/xml");
         using var resp = await _http.PostAsync(signedUrl, content, ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
         {
@@ -589,28 +591,44 @@ public sealed partial class OssUploader
     private static string RandomHex12() =>
         Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
 
-    private sealed class ProgressStreamContent(Stream stream, long length, string contentType, Action<long> onProgress)
-        : HttpContent
+    private sealed class ProgressStreamContent : HttpContent
     {
         private const int BufferSize = 64 * 1024;
+        private readonly Stream _stream;
+        private readonly long _length;
+        private readonly Action<long> _onProgress;
+
+        public ProgressStreamContent(Stream stream, long length, string contentType, Action<long> onProgress)
+        {
+            _stream = stream;
+            _length = length;
+            _onProgress = onProgress;
+            // 必须在构造期就写入 Content-Type，确保 HttpClient 发送请求头前即可携带且与 V1 签名完全一致
+            Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
+        }
 
         protected override bool TryComputeLength(out long computedLength)
         {
-            computedLength = length;
+            computedLength = _length;
             return true;
         }
 
-        protected override async Task SerializeToStreamAsync(Stream target, System.Net.TransportContext? context)
+        protected override Task SerializeToStreamAsync(Stream target, System.Net.TransportContext? context)
+            => SerializeToStreamAsync(target, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(
+            Stream target,
+            System.Net.TransportContext? context,
+            CancellationToken cancellationToken)
         {
-            Headers.ContentType ??= new MediaTypeHeaderValue(contentType);
             var buffer = new byte[BufferSize];
             long totalRead = 0;
             int read;
-            while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length)).ConfigureAwait(false)) > 0)
+            while ((read = await _stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
             {
-                await target.WriteAsync(buffer.AsMemory(0, read)).ConfigureAwait(false);
+                await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
                 totalRead += read;
-                onProgress(totalRead);
+                _onProgress(totalRead);
             }
         }
     }

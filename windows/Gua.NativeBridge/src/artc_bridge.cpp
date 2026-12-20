@@ -127,7 +127,7 @@ public:
     int32_t SetPlayoutVolume(int32_t volume_percent) {
         std::lock_guard<std::mutex> lock(mu_);
         if (!engine_) return -1;
-        last_volume_ = std::clamp(volume_percent, 0, 150);
+        last_volume_ = std::clamp(volume_percent, 0, 200);
         if (deafened_) return 0;
         return engine_->SetPlayoutVolume(last_volume_);
     }
@@ -221,12 +221,16 @@ public:
     }
 
     void OnAudioVolumeCallback(const AliRTCSdk::AliEngineUserVolumeInfo* volumeInfo, int volumeInfoCount, int /*totalVolume*/) override {
-        if (destroyed_.load() || !callbacks_.on_audio_volume || !volumeInfo) return;
-        for (int i = 0; i < volumeInfoCount; ++i) {
-            const char* uid_c = volumeInfo[i].uid.c_str();
-            const int32_t speaking = (volumeInfo[i].speechState || volumeInfo[i].volume > 12) ? 1 : 0;
-            callbacks_.on_audio_volume(callbacks_.user_data, uid_c ? uid_c : "", speaking, volumeInfo[i].volume);
+        if (destroyed_.load() || !callbacks_.on_audio_volume) return;
+        callbacks_.on_audio_volume(callbacks_.user_data, "__reset__", 0, 0);
+        if (volumeInfo && volumeInfoCount > 0) {
+            for (int i = 0; i < volumeInfoCount; ++i) {
+                const char* uid_c = volumeInfo[i].uid.c_str();
+                const int32_t speaking = (volumeInfo[i].speechState || volumeInfo[i].volume > 12) ? 1 : 0;
+                callbacks_.on_audio_volume(callbacks_.user_data, uid_c ? uid_c : "", speaking, volumeInfo[i].volume);
+            }
         }
+        callbacks_.on_audio_volume(callbacks_.user_data, "__commit__", 0, 0);
     }
 
 private:

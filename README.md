@@ -17,7 +17,7 @@
 ```mermaid
 flowchart LR
     OBS["PC OBS Studio (30+ · eRTMP H.265 / WHIP)"] --> RTS["阿里云视频直播 RTS 2.0"]
-    RTS -->|"artc:// 200~400ms"| Client["Gua 客户端 (Android / Windows / Desktop / iOS)"]
+    RTS -->|"artc:// 200~400ms"| Client["Gua 原生客户端 (Android / Windows / iOS / macOS)"]
     Client <-->|"语音流 + DataChannel 聊天/状态"| ARTC["阿里云实时音视频 ARTC"]
     Client -. "图片 / 动图 / 视频 / 文件" .-> OSS["阿里云 OSS"]
 ```
@@ -28,7 +28,7 @@ flowchart LR
 
 ## 平台支持与项目结构
 
-项目采用多端 Monorepo 结构，包含 **Android 原生端**、**Windows 11 原生端（.NET 10 + WinUI 3）**、**Apple 原生端（iOS 26.0+ / macOS 26.0+）** 与 **Electron 桌面过渡端**，全端共用同一套协议与静态资产：
+项目采用多端 Monorepo 结构，包含 **Android 原生端**、**Windows 11 原生端（.NET 10 + WinUI 3）** 与 **Apple 原生端（iOS 26.0+ / macOS 26.0+）** 四套全原生客户端，共用同一套协议与静态资产（`electron/` Electron 方案已预期废弃）：
 
 ```text
 Gua/
@@ -37,8 +37,8 @@ Gua/
 ├── shared/                 # 跨端共享预设头像、自定义表情与测试样例
 ├── android/                # Android 原生客户端 (Kotlin + Jetpack Compose)
 ├── windows/                # Windows 11 原生客户端 (.NET 10 WinUI 3 + C++ NativeBridge)
-├── desktop/                # 桌面端客户端 (Electron · Windows / macOS，内置 renderer/)
-└── ios/                    # Apple 原生客户端 (Swift + SwiftUI · 同时构建 iOS 26.0+ 与 macOS 26.0+)
+├── apple/                  # Apple 原生客户端 (Swift + SwiftUI · 同时构建 iOS 26.0+ 与 macOS 26.0+)
+└── electron/               # [预期废弃] 早期 Electron 桌面端（仅历史保留）
 ```
 
 ## 阿里云前置准备

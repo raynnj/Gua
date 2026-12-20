@@ -4,14 +4,14 @@ on:
   push:
     branches: [ main ]
     paths:
-      - 'desktop/**'
+      - 'electron/**'
       - 'shared/**'
       - '.github/workflows/desktop-app.yml'
       - '.github/scripts/upload-to-oss.mjs'
   pull_request:
     branches: [ main ]
     paths:
-      - 'desktop/**'
+      - 'electron/**'
       - 'shared/**'
   workflow_dispatch:
     inputs:
@@ -54,10 +54,10 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: desktop/renderer/package-lock.json
+          cache-dependency-path: electron/renderer/package-lock.json
 
       - name: Verify Desktop Renderer TypeCheck & Unit Tests
-        working-directory: desktop/renderer
+        working-directory: electron/renderer
         run: |
           npm ci
           npm run typecheck
@@ -85,7 +85,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_PUBLISH: ${{ inputs.publish_prerelease }}
         run: |
-          VERSION=$(node -p "require('./desktop/package.json').version")
+          VERSION=$(node -p "require('./electron/package.json').version")
           TAG="desktop-v${VERSION}-pre.${GITHUB_RUN_NUMBER}"
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -132,18 +132,18 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: |
-            desktop/renderer/package-lock.json
-            desktop/package-lock.json
+            electron/renderer/package-lock.json
+            electron/package-lock.json
 
       - name: Install Desktop & Renderer dependencies
         shell: bash
         run: |
-          npm --prefix desktop/renderer ci
-          npm --prefix desktop ci
+          npm --prefix electron/renderer ci
+          npm --prefix electron ci
 
       - name: Build Desktop Renderer bundle with build-time cloud secrets
         shell: bash
-        working-directory: desktop/renderer
+        working-directory: electron/renderer
         env:
           VITE_GUA_ARTC_APP_ID: ${{ secrets.GUA_ARTC_APP_ID }}
           VITE_GUA_ARTC_APP_KEY: ${{ secrets.GUA_ARTC_APP_KEY }}
@@ -160,7 +160,7 @@ jobs:
 
       - name: Package Electron Desktop App (${{ matrix.platform }})
         shell: bash
-        working-directory: desktop
+        working-directory: electron
         run: |
           if [ "${{ matrix.platform }}" = "win" ]; then
             CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --win --config electron-builder.yml --publish never
@@ -172,7 +172,7 @@ jobs:
       - name: Publish & Upload Desktop Installers to GitHub Pre-release
         if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
         shell: bash
-        working-directory: desktop
+        working-directory: electron
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.release_tag }}
@@ -184,7 +184,7 @@ jobs:
             FILES=(dist/*.dmg)
           fi
           if [ "${#FILES[@]}" -eq 0 ]; then
-            echo "No installer files found in desktop/dist/" >&2
+            echo "No installer files found in electron/dist/" >&2
             exit 1
           fi
 
@@ -211,7 +211,7 @@ jobs:
       - name: Upload Desktop Installers to Aliyun OSS (downloads/)
         if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
         shell: bash
-        working-directory: desktop
+        working-directory: electron
         env:
           GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
           GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
@@ -225,7 +225,7 @@ jobs:
             FILES=(dist/*.dmg)
           fi
           if [ "${#FILES[@]}" -eq 0 ]; then
-            echo "No installer files found in desktop/dist/" >&2
+            echo "No installer files found in electron/dist/" >&2
             exit 1
           fi
           node ../.github/scripts/upload-to-oss.mjs downloads "${FILES[@]}"

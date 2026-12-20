@@ -9,7 +9,7 @@ public sealed record AvatarCategory(
 
 public sealed record AvatarEntry(
     [property: JsonPropertyName("id")] int Id,
-    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("label")] string Name,
     [property: JsonPropertyName("category")] string Category,
     [property: JsonPropertyName("file")] string File,
     [property: JsonPropertyName("bg")] string Bg);

@@ -128,7 +128,7 @@ fun RoomScreen(
     onPickFile: (android.net.Uri) -> Unit,
     onCancelUpload: () -> Unit,
     onToggleBroadcast: () -> Unit,
-    getFreshWhipUrl: () -> String? = { state.whipPushUrl },
+    getFreshCredentials: () -> BroadcastCredentials? = { null },
     resolveMediaUrl: (String) -> String = { it }
 ) {
     if (state.isLandscapeFullscreen && state.watchingStream != null) {
@@ -613,7 +613,7 @@ fun RoomScreen(
 
     if (showObsSheet) {
         ObsStreamSheet(
-            getFreshWhipUrl = getFreshWhipUrl,
+            getFreshCredentials = getFreshCredentials,
             isBroadcasting = state.isBroadcastingLive,
             onToggleBroadcast = onToggleBroadcast,
             onDismiss = { showObsSheet = false }
@@ -1045,16 +1045,17 @@ private fun PortraitLiveSection(
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                val displayLiveVol = if (liveMuted) 0f else liveVolume
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("直播音量", color = GuaColors.TextSecondary, fontSize = 12.sp, modifier = Modifier.width(60.dp))
                     Slider(
-                        value = liveVolume,
+                        value = displayLiveVol,
                         onValueChange = onLiveVolumeChange,
                         valueRange = 0f..1f,
                         colors = SliderDefaults.colors(thumbColor = GuaColors.Accent, activeTrackColor = GuaColors.Accent),
                         modifier = Modifier.weight(1f)
                     )
-                    Text("${(liveVolume * 100).toInt()}%", color = GuaColors.TextPrimary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                    Text("${(displayLiveVol * 100).toInt()}%", color = GuaColors.TextPrimary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("语音音量", color = GuaColors.TextSecondary, fontSize = 12.sp, modifier = Modifier.width(60.dp))
@@ -1201,6 +1202,8 @@ private fun LandscapeLiveOverlay(
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000))))
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1255,7 +1258,7 @@ private fun LandscapeLiveOverlay(
             }
 
             Slider(
-                value = state.profile.liveVolume,
+                value = if (state.liveMuted) 0f else state.profile.liveVolume,
                 onValueChange = onLiveVolumeChange,
                 valueRange = 0f..1f,
                 colors = SliderDefaults.colors(thumbColor = GuaColors.Accent, activeTrackColor = GuaColors.Accent),

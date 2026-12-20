@@ -51,7 +51,7 @@
                 <TextBox
                     x:Name="NicknameBox"
                     PlaceholderText="输入你的昵称"
-                    MaxLength="24"
+                    MaxLength="16"
                     HorizontalContentAlignment="Center"
                     FontSize="15"
                     Padding="14,10"

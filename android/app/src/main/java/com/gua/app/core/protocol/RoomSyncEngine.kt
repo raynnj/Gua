@@ -291,6 +291,20 @@ class RoomSyncEngine(
             grouped += currentBatch.toList()
         }
 
+        if (grouped.isEmpty()) {
+            return listOf(
+                DcPacket(
+                    v = PROTOCOL_VERSION,
+                    k = PacketKinds.SYNC_RES,
+                    uid = myUid,
+                    ts = ts,
+                    d = json.toJsonObject(
+                        SyncResData(reqId = reqId, toUid = toUid, idx = 1, tot = 1, items = emptyList())
+                    )
+                )
+            )
+        }
+
         val total = grouped.size
         return grouped.mapIndexed { index, batchItems ->
             DcPacket(

@@ -97,4 +97,23 @@ class AliyunSignerTest {
         assertEquals("https://push.gua.cn/gua/laowang?auth_key=$expectedAuthKey", whip)
         assertEquals("artc://play.gua.cn/gua/laowang?auth_key=$expectedAuthKey", rts)
     }
+
+    @Test
+    fun ertmpPushTarget_splitsServerAndStreamKeyWithTypeASigning() {
+        val ts = 1765803600L
+        val expectedHash = AliyunSigner.md5Hex("/gua/laowang-1765803600-0-0-testLiveKey123")
+        val expectedAuthKey = "$ts-0-0-$expectedHash"
+
+        val target = AliyunSigner.buildErtmpPushTarget(
+            pushDomain = "rtmp://push.gua.cn/",
+            appName = "gua",
+            streamName = "laowang",
+            authKey = "testLiveKey123",
+            expireAtSeconds = ts
+        )
+
+        assertEquals("rtmp://push.gua.cn/gua", target.server)
+        assertEquals("laowang?auth_key=$expectedAuthKey", target.streamKey)
+        assertEquals("rtmp://push.gua.cn/gua/laowang?auth_key=$expectedAuthKey", target.fullUrl)
+    }
 }

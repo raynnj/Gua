@@ -36,8 +36,7 @@ class AliRtcVoiceEngine(
             AliRtcEngine.AliRtcAudioProfile.AliRtcEngineHighQualityMode,
             AliRtcEngine.AliRtcAudioScenario.AliRtcSceneMusicMode
         )
-        rtc.setChannelProfile(AliRtcEngine.AliRTCSdkChannelProfile.AliRTCSdkInteractiveLive)
-        rtc.setClientRole(AliRtcEngine.AliRTCSdkClientRole.AliRTCSdkInteractive)
+        rtc.setChannelProfile(AliRtcEngine.AliRTCSdkChannelProfile.AliRTCSdkCommunication)
 
         // 开启双向自定义消息通道（DataChannel）
         rtc.setParameter("{\"data\":{\"enablePubDataChannel\":true,\"enableSubDataChannel\":true}}")
@@ -61,7 +60,7 @@ class AliRtcVoiceEngine(
 
         val code = rtc.joinChannel(base64Token, null, null, displayName)
         if (code != 0) {
-            listener.onJoinResult(false, "进房失败 ($code)")
+            listener.onJoinResult(false, "进入语音房间失败，请稍后重试")
         }
     }
 
@@ -113,8 +112,6 @@ class AliRtcVoiceEngine(
 
     private fun ensureEngine(): AliRtcEngine {
         engine?.let { return it }
-        // 开启 H5 互通兼容模式，确保 Android 与 Web 端在同一房间内语音与 DataChannel 正常互通
-        AliRtcEngine.setH5CompatibleMode(1)
         val created = AliRtcEngine.getInstance(context.applicationContext)
         created.setRtcEngineEventListener(eventListener)
         created.setRtcEngineNotify(engineNotify)
@@ -124,7 +121,7 @@ class AliRtcVoiceEngine(
 
     private val eventListener = object : AliRtcEngineEventListener() {
         override fun onJoinChannelResult(result: Int, channel: String?, userId: String?, elapsed: Int) {
-            listener?.onJoinResult(result == 0, if (result == 0) null else "进房失败 ($result)")
+            listener?.onJoinResult(result == 0, if (result == 0) null else "进入语音房间失败，请稍后重试")
         }
 
         override fun onOccurError(error: Int, message: String?) {

@@ -23,27 +23,27 @@ android/captures/
 android/.cxx/
 android/app/release/
 
-# Desktop (Electron + Renderer)
-desktop/node_modules/
-desktop/dist/
-desktop/out/
-desktop/renderer/node_modules/
-desktop/renderer/dist/
-desktop/renderer/.vite/
+# Electron (Deprecated Desktop + Renderer)
+electron/node_modules/
+electron/dist/
+electron/out/
+electron/renderer/node_modules/
+electron/renderer/dist/
+electron/renderer/.vite/
 *.tsbuildinfo
 
-# iOS
-ios/Config/LocalSecrets.xcconfig
-ios/Generated/
-ios/Gua.xcodeproj/
-ios/Gua.xcworkspace/
-ios/Podfile.lock
-ios/Pods/
-ios/DerivedData/
-ios/Packages/GuaCore/.build/
-ios/Packages/GuaCore/.swiftpm/
-ios/*.xcworkspace/xcuserdata/
-ios/*.xcodeproj/xcuserdata/
+# Apple (iOS & macOS)
+apple/Config/LocalSecrets.xcconfig
+apple/Generated/
+apple/Gua.xcodeproj/
+apple/Gua.xcworkspace/
+apple/Podfile.lock
+apple/Pods/
+apple/DerivedData/
+apple/Packages/GuaCore/.build/
+apple/Packages/GuaCore/.swiftpm/
+apple/*.xcworkspace/xcuserdata/
+apple/*.xcodeproj/xcuserdata/
 
 # Windows (WinUI 3 + C++ NativeBridge)
 windows/local.secrets.props

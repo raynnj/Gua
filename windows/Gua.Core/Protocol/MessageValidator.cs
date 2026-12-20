@@ -66,7 +66,8 @@ public static partial class MessageValidator
             return new TextValidationResult(false, TextValidationError.Empty, 0);
         }
 
-        var byteLen = GetUtf8ByteLength(text);
+        var trimmed = text.Trim();
+        var byteLen = GetUtf8ByteLength(trimmed);
         if (byteLen > MaxTextUtf8Bytes)
         {
             return new TextValidationResult(false, TextValidationError.TooLong, byteLen);

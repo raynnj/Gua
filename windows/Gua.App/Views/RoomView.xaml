@@ -102,11 +102,13 @@
             Background="#05070B"
             Height="360">
 
-            <SwapChainPanel
-                x:Name="LiveSwapChainPanel"
-                HorizontalAlignment="Stretch"
-                VerticalAlignment="Stretch"
-                SizeChanged="OnLivePanelSizeChanged" />
+            <Viewbox Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center">
+                <SwapChainPanel
+                    x:Name="LiveSwapChainPanel"
+                    Width="1280"
+                    Height="720"
+                    SizeChanged="OnLivePanelSizeChanged" />
+            </Viewbox>
 
             <!-- 弹幕层（仅全屏时启用，严格只消费 type == "text" 纯文字消息） -->
             <Canvas
@@ -201,14 +203,14 @@
                                                 <TextBlock Text="直播音量" FontSize="12" Foreground="{StaticResource GuaTextPrimaryBrush}" />
                                                 <TextBlock x:Name="LiveVolumeLabel" HorizontalAlignment="Right" FontSize="12" Foreground="{StaticResource GuaTextMutedBrush}" />
                                             </Grid>
-                                            <Slider x:Name="LiveVolumeSlider" Minimum="0" Maximum="150" ValueChanged="OnLiveVolumeChanged" />
+                                            <Slider x:Name="LiveVolumeSlider" Minimum="0" Maximum="100" ValueChanged="OnLiveVolumeChanged" />
                                         </StackPanel>
                                         <StackPanel Spacing="4">
                                             <Grid>
                                                 <TextBlock Text="语音音量" FontSize="12" Foreground="{StaticResource GuaTextPrimaryBrush}" />
                                                 <TextBlock x:Name="VoiceVolumeLabel" HorizontalAlignment="Right" FontSize="12" Foreground="{StaticResource GuaTextMutedBrush}" />
                                             </Grid>
-                                            <Slider x:Name="VoiceVolumeSlider" Minimum="0" Maximum="150" ValueChanged="OnVoiceVolumeChanged" />
+                                            <Slider x:Name="VoiceVolumeSlider" Minimum="0" Maximum="200" ValueChanged="OnVoiceVolumeChanged" />
                                         </StackPanel>
                                     </StackPanel>
                                 </Flyout>
@@ -374,7 +376,18 @@
                         BorderBrush="{StaticResource GuaBorderBrush}"
                         BorderThickness="1"
                         ToolTipService.ToolTip="更多功能">
-                        <FontIcon Glyph="&#xE710;" FontSize="15" Foreground="{StaticResource GuaTextPrimaryBrush}" />
+                        <Grid Width="36" Height="36">
+                            <FontIcon Glyph="&#xE710;" FontSize="15" Foreground="{StaticResource GuaTextPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            <Ellipse
+                                x:Name="PlusBroadcastDot"
+                                Width="7"
+                                Height="7"
+                                Fill="{StaticResource GuaLiveRedBrush}"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Top"
+                                Margin="0,5,5,0"
+                                Visibility="Collapsed" />
+                        </Grid>
                         <Button.Flyout>
                             <MenuFlyout Placement="TopEdgeAlignedLeft">
                                 <MenuFlyoutItem Text="图片 / 视频" Click="OnPickMediaClick">

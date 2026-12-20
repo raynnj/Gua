@@ -7,7 +7,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -30,22 +32,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.gua.app.ui.room.BroadcastCredentials
 import com.gua.app.ui.theme.GuaColors
 
 /**
- * 房内底部开播弹窗（无直播标题输入，直接复制 OBS WHIP 地址与开关直播状态）。
+ * 房内底部开播弹窗（无直播标题输入，支持 OBS 自定义推流与 WHIP 推流复制及开关直播状态）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ObsStreamSheet(
-    getFreshWhipUrl: () -> String?,
+    getFreshCredentials: () -> BroadcastCredentials?,
     isBroadcasting: Boolean,
     onToggleBroadcast: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
-    var whipUrl by remember { mutableStateOf(getFreshWhipUrl()) }
-    var copied by remember { mutableStateOf(false) }
+    val credentials = remember { getFreshCredentials() }
+    var copiedKey by remember { mutableStateOf<String?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -55,9 +58,10 @@ fun ObsStreamSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
                 text = "OBS 推流",
@@ -66,52 +70,53 @@ fun ObsStreamSheet(
                 color = GuaColors.TextPrimary
             )
 
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (credentials == null) {
                 Text(
-                    text = "推流地址（OBS 服务选 WHIP）",
-                    fontSize = 12.sp,
+                    text = "当前版本暂未开启直播功能",
+                    fontSize = 13.sp,
                     color = GuaColors.TextSecondary
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = whipUrl ?: "暂未启用直播推流功能",
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = Color(0xFFA5B4FC),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(GuaColors.InputBg)
-                            .border(1.dp, GuaColors.Border, RoundedCornerShape(12.dp))
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
-                    )
-                    TextButton(
-                        enabled = whipUrl != null,
-                        onClick = {
-                            val target = whipUrl ?: getFreshWhipUrl()
-                            if (target != null) {
-                                if (whipUrl == null) whipUrl = target
-                                clipboard.setText(AnnotatedString(target))
-                                copied = true
-                            }
-                        },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(GuaColors.Elevated)
-                    ) {
-                        Text(
-                            text = if (copied) "已复制" else "复制",
-                            fontSize = 12.sp,
-                            color = GuaColors.TextPrimary
-                        )
+            } else {
+                Text(
+                    text = "方式一：自定义推流（推荐，OBS 服务选「自定义...」）",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = GuaColors.TextPrimary
+                )
+                CopyableFieldRow(
+                    label = "服务器",
+                    value = credentials.ertmp.server,
+                    copied = copiedKey == "server",
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(credentials.ertmp.server))
+                        copiedKey = "server"
                     }
-                }
+                )
+                CopyableFieldRow(
+                    label = "推流码",
+                    value = credentials.ertmp.streamKey,
+                    copied = copiedKey == "key",
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(credentials.ertmp.streamKey))
+                        copiedKey = "key"
+                    }
+                )
+
+                Text(
+                    text = "方式二：WHIP 推流（OBS 服务选 WHIP，Bearer Token 留空）",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = GuaColors.TextPrimary
+                )
+                CopyableFieldRow(
+                    label = "推流地址",
+                    value = credentials.whipUrl,
+                    copied = copiedKey == "whip",
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(credentials.whipUrl))
+                        copiedKey = "whip"
+                    }
+                )
             }
 
             Button(
@@ -131,6 +136,54 @@ fun ObsStreamSheet(
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CopyableFieldRow(
+    label: String,
+    value: String,
+    copied: Boolean,
+    onCopy: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            color = GuaColors.TextSecondary
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = value,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+                color = Color(0xFFA5B4FC),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(GuaColors.InputBg)
+                    .border(1.dp, GuaColors.Border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            )
+            TextButton(
+                onClick = onCopy,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(GuaColors.Elevated)
+            ) {
+                Text(
+                    text = if (copied) "已复制" else "复制",
+                    fontSize = 12.sp,
+                    color = GuaColors.TextPrimary
                 )
             }
         }

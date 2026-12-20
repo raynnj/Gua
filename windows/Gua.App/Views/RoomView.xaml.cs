@@ -55,8 +55,18 @@ public sealed partial class RoomView : UserControl
         _controller.Messages.CollectionChanged += OnMessagesCollectionChanged;
         _controller.DanmakuArrived += OnDanmakuArrived;
         _controller.UploadProgressChanged += OnUploadProgressChanged;
+        _controller.LiveVideoSizeChanged += OnLiveVideoSizeChanged;
 
         Loaded += OnLoaded;
+    }
+
+    private void OnLiveVideoSizeChanged(int width, int height)
+    {
+        if (width > 0 && height > 0)
+        {
+            LiveSwapChainPanel.Width = width;
+            LiveSwapChainPanel.Height = height;
+        }
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -181,6 +191,7 @@ public sealed partial class RoomView : UserControl
             : Color.FromArgb(255, 0xE2, 0xE8, 0xF0));
 
         BroadcastMenuItem.Text = _controller.IsBroadcastingLive ? "直播设置（直播中）" : "开播";
+        PlusBroadcastDot.Visibility = _controller.IsBroadcastingLive ? Visibility.Visible : Visibility.Collapsed;
 
         // 直播看播区
         var isWatching = !string.IsNullOrWhiteSpace(_controller.WatchingStream);
@@ -208,9 +219,9 @@ public sealed partial class RoomView : UserControl
             _ => string.Empty,
         };
 
-        // 双轨独立音量滑块同步
+        // 双轨独立音量滑块同步（静音时直播滑块显示为 0%）
         _updatingSliders = true;
-        var livePct = Math.Round(_controller.LiveVolume * 100);
+        var livePct = _controller.LiveMuted ? 0 : Math.Round(_controller.LiveVolume * 100);
         var voicePct = Math.Round(_controller.VoiceVolume * 100);
         LiveVolumeSlider.Value = livePct;
         VoiceVolumeSlider.Value = voicePct;
@@ -565,19 +576,58 @@ public sealed partial class RoomView : UserControl
         var width = DanmakuCanvas.ActualWidth > 0 ? DanmakuCanvas.ActualWidth : 1080;
         var laneY = 58 + (_danmakuLane++ % 6) * 36;
 
-        var tb = new TextBlock
+        // 弹幕层支持行内 ::code:: 动图表情，不做单表情放大（遵守 specs/design.md）
+        var rtb = new RichTextBlock
         {
-            Text = $"{senderName}: {text}",
-            FontSize = 16,
+            FontSize = 15,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = new SolidColorBrush(Colors.White),
+            TextWrapping = TextWrapping.NoWrap,
+            IsTextSelectionEnabled = false,
         };
+        var para = new Paragraph();
+        para.Inlines.Add(new Run
+        {
+            Text = $"{senderName}: ",
+            Foreground = new SolidColorBrush(Color.FromArgb(220, 0xC7, 0xD2, 0xFE)),
+        });
+        foreach (var seg in MessageValidator.TokenizeEmojiText(text.Replace('\r', ' ').Replace('\n', ' ')))
+        {
+            switch (seg)
+            {
+                case PlainTextSegment p:
+                    para.Inlines.Add(new Run { Text = p.Value });
+                    break;
+                case EmojiSegment e:
+                    var emojiPath = _controller.Assets.GetEmojiFilePath(e.Code);
+                    if (!string.IsNullOrEmpty(emojiPath) && File.Exists(emojiPath))
+                    {
+                        para.Inlines.Add(new InlineUIContainer
+                        {
+                            Child = new Image
+                            {
+                                Width = 20,
+                                Height = 20,
+                                Margin = new Thickness(1, 0, 1, -4),
+                                Source = new BitmapImage(new Uri(emojiPath)),
+                            },
+                        });
+                    }
+                    else
+                    {
+                        para.Inlines.Add(new Run { Text = e.Raw });
+                    }
+                    break;
+            }
+        }
+        rtb.Blocks.Add(para);
+
         var pill = new Border
         {
             Background = new SolidColorBrush(Color.FromArgb(110, 0x0D, 0x0F, 0x16)),
             CornerRadius = new CornerRadius(12),
             Padding = new Thickness(10, 4, 10, 4),
-            Child = tb,
+            Child = rtb,
         };
 
         var tt = new TranslateTransform { X = width + 20, Y = laneY };
@@ -806,7 +856,8 @@ public sealed partial class RoomView : UserControl
 
         try
         {
-            await _controller.SendFileAsync(file.Path);
+            var metadata = await ExtractLocalMediaMetadataAsync(file);
+            await _controller.SendFileAsync(file.Path, metadata);
         }
         catch (OperationCanceledException)
         {
@@ -814,10 +865,17 @@ public sealed partial class RoomView : UserControl
         }
         catch (Exception ex)
         {
+            var safeMsg = ex is InvalidOperationException && ex.Message is
+                "暂未启用文件上传功能" or
+                "文件信息过长，未能发送到房间"
+                ? ex.Message
+                : ex is FileNotFoundException
+                    ? "无法读取所选文件"
+                    : "上传失败，请检查网络后重试";
             var errDialog = new ContentDialog
             {
                 Title = "发送失败",
-                Content = ex.Message,
+                Content = safeMsg,
                 CloseButtonText = "确定",
                 XamlRoot = XamlRoot,
             };
@@ -825,15 +883,50 @@ public sealed partial class RoomView : UserControl
         }
     }
 
+    private static async Task<Gua.Core.Media.MediaMetadata?> ExtractLocalMediaMetadataAsync(Windows.Storage.StorageFile file)
+    {
+        try
+        {
+            var mime = Gua.Core.Media.OssUploader.InferMimeType(file.ContentType, file.Name);
+            var kind = Gua.Core.Media.OssUploader.ResolveFileKind(mime, file.Name);
+            if (kind is FileKinds.Image or FileKinds.Gif)
+            {
+                var props = await file.Properties.GetImagePropertiesAsync();
+                if (props.Width > 0 && props.Height > 0)
+                {
+                    return new Gua.Core.Media.MediaMetadata((int)props.Width, (int)props.Height, null);
+                }
+            }
+            else if (kind == FileKinds.Video)
+            {
+                var props = await file.Properties.GetVideoPropertiesAsync();
+                int? w = props.Width > 0 ? (int)props.Width : null;
+                int? h = props.Height > 0 ? (int)props.Height : null;
+                int? durMs = props.Duration.TotalMilliseconds > 0
+                    ? (int)Math.Round(props.Duration.TotalMilliseconds)
+                    : null;
+                if (w is not null || h is not null || durMs is not null)
+                {
+                    return new Gua.Core.Media.MediaMetadata(w, h, durMs);
+                }
+            }
+        }
+        catch
+        {
+            // ignore metadata extraction failure
+        }
+        return null;
+    }
+
     private async void OnOpenBroadcastDialogClick(object sender, RoutedEventArgs e)
     {
-        var creds = _controller.GetOrCreateBroadcastCredentials();
+        var creds = _controller.BuildFreshBroadcastCredentials();
         if (creds is null)
         {
             var unconfigured = new ContentDialog
             {
                 Title = "电脑开播",
-                Content = "当前版本尚未启用直播推流服务，请联系房主配置后重新构建。",
+                Content = "当前版本暂未开启直播功能。",
                 CloseButtonText = "关闭",
                 XamlRoot = XamlRoot,
             };
