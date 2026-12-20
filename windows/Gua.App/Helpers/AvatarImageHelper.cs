@@ -24,6 +24,28 @@ internal static class AvatarImageHelper
         return fallback;
     }
 
+    private static readonly Dictionary<int, SvgImageSource> SvgCache = new();
+    private static readonly SolidColorBrush SpeakingBorderBrush = new(Color.FromArgb(255, 0x22, 0xC5, 0x5E));
+    private static readonly SolidColorBrush IdleBorderBrush = new(Color.FromArgb(64, 255, 255, 255));
+
+    public static SvgImageSource? GetAvatarSvgSource(SharedAssetsCatalog catalog, int avatarId)
+    {
+        if (SvgCache.TryGetValue(avatarId, out var cached))
+        {
+            return cached;
+        }
+
+        var filePath = catalog.GetAvatarFilePath(avatarId);
+        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+        {
+            return null;
+        }
+
+        var source = new SvgImageSource(new Uri(filePath));
+        SvgCache[avatarId] = source;
+        return source;
+    }
+
     public static Border CreateAvatarCircle(SharedAssetsCatalog catalog, int avatarId, double size, bool isSpeaking = false)
     {
         var entry = catalog.GetAvatar(avatarId);
@@ -33,13 +55,8 @@ internal static class AvatarImageHelper
             Width = size - 4,
             Height = size - 4,
             Stretch = Stretch.UniformToFill,
+            Source = GetAvatarSvgSource(catalog, avatarId),
         };
-
-        var filePath = catalog.GetAvatarFilePath(avatarId);
-        if (!string.IsNullOrEmpty(filePath) && File.Exists(filePath))
-        {
-            img.Source = new SvgImageSource(new Uri(filePath));
-        }
 
         return new Border
         {
@@ -47,12 +64,28 @@ internal static class AvatarImageHelper
             Height = size,
             CornerRadius = new CornerRadius(size / 2.0),
             Background = new SolidColorBrush(bg),
-            BorderBrush = new SolidColorBrush(isSpeaking
-                ? Color.FromArgb(255, 0x22, 0xC5, 0x5E)
-                : Color.FromArgb(64, 255, 255, 255)),
+            BorderBrush = isSpeaking ? SpeakingBorderBrush : IdleBorderBrush,
             BorderThickness = new Thickness(isSpeaking ? 2 : 1),
             Child = img,
         };
+    }
+
+    public static void UpdateAvatarCircle(Border border, SharedAssetsCatalog catalog, int avatarId, bool isSpeaking)
+    {
+        var entry = catalog.GetAvatar(avatarId);
+        var bg = ParseHexColor(entry?.Bg, Color.FromArgb(255, 0x28, 0x2E, 0x45));
+        border.Background = new SolidColorBrush(bg);
+        UpdateSpeakingBorder(border, isSpeaking);
+        if (border.Child is Image img)
+        {
+            img.Source = GetAvatarSvgSource(catalog, avatarId);
+        }
+    }
+
+    public static void UpdateSpeakingBorder(Border border, bool isSpeaking)
+    {
+        border.BorderBrush = isSpeaking ? SpeakingBorderBrush : IdleBorderBrush;
+        border.BorderThickness = new Thickness(isSpeaking ? 2 : 1);
     }
 
     public static string FormatFileSize(long bytes)

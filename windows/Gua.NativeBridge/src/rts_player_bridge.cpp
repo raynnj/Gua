@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <audioclient.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <mmdeviceapi.h>
 #include <wrl/client.h>
 
@@ -104,6 +106,60 @@ enum RtsStateCode : int32_t {
 #ifdef _WIN32
 
 using Microsoft::WRL::ComPtr;
+
+// 轻量本地诊断日志（仅落盘到 %LOCALAPPDATA%\Gua\live.log，不暴露到用户界面）
+class LiveDiagLogger {
+public:
+    static void Reset() {
+        std::lock_guard<std::mutex> lock(Mutex());
+        LineCount() = 0;
+        const std::wstring path = ResolvePath();
+        if (path.empty()) return;
+        FILE* fp = nullptr;
+        if (_wfopen_s(&fp, path.c_str(), L"wb") == 0 && fp) {
+            std::fprintf(fp, "=== Gua Live Session ===\n");
+            std::fclose(fp);
+        }
+    }
+
+    static void Log(const char* fmt, ...) {
+        std::lock_guard<std::mutex> lock(Mutex());
+        if (LineCount() >= 120) return;
+        const std::wstring path = ResolvePath();
+        if (path.empty()) return;
+        FILE* fp = nullptr;
+        if (_wfopen_s(&fp, path.c_str(), L"ab") == 0 && fp) {
+            va_list args;
+            va_start(args, fmt);
+            std::vfprintf(fp, fmt, args);
+            va_end(args);
+            std::fputc('\n', fp);
+            std::fclose(fp);
+            LineCount()++;
+        }
+    }
+
+private:
+    static std::mutex& Mutex() {
+        static std::mutex m;
+        return m;
+    }
+
+    static int& LineCount() {
+        static int count = 0;
+        return count;
+    }
+
+    static std::wstring ResolvePath() {
+        wchar_t buf[MAX_PATH]{};
+        const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) return {};
+        std::wstring dir(buf, len);
+        dir += L"\\Gua";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir + L"\\live.log";
+    }
+};
 
 /**
  * 轻量级 WASAPI 共享模式音频输出：
@@ -216,11 +272,172 @@ private:
 
 /**
  * Direct3D 11 + DXGI Composition SwapChain 渲染器，直接绑定到 WinUI 3 SwapChainPanel。
+ *
+ * 线程契约：
+ * - AttachPanel / Shutdown 仅在 XAML UI 线程调用，负责 ISwapChainPanelNative::SetSwapChain；
+ * - PresentBgra / EnsureSwapChainForRender 在后台解码线程调用，绝不跨线程调用 SetSwapChain，
+ *   并在 ResizeBuffers 或重建 SwapChain 时通过 out_reattach_needed 通知 UI 线程重新绑定。
  */
 class D3D11PanelPresenter {
 public:
     bool Init() {
         std::lock_guard<std::mutex> lock(mu_);
+        return InitUnlocked();
+    }
+
+    // 必须在 XAML UI 线程调用
+    bool AttachPanel(void* panel_unknown) {
+        std::lock_guard<std::mutex> lock(mu_);
+        panel_.Reset();
+        if (!panel_unknown) return true;
+
+        if (!InitUnlocked()) {
+            LiveDiagLogger::Log("[presenter] AttachPanel: D3D11 Init failed");
+            return false;
+        }
+
+        // 确保首次在 UI 线程绑定时已有可用的 Composition SwapChain
+        if (!swap_chain_) {
+            const int init_w = width_ > 0 ? width_ : 1280;
+            const int init_h = height_ > 0 ? height_ : 720;
+            if (!CreateSwapChainUnlocked(init_w, init_h)) {
+                LiveDiagLogger::Log("[presenter] AttachPanel: CreateSwapChain(%dx%d) failed", init_w, init_h);
+                return false;
+            }
+        }
+
+        auto* unk = static_cast<IUnknown*>(panel_unknown);
+        HRESULT hr = unk->QueryInterface(__uuidof(IGuaSwapChainPanelNative), reinterpret_cast<void**>(panel_.GetAddressOf()));
+        if (FAILED(hr) || !panel_) {
+            LiveDiagLogger::Log("[presenter] AttachPanel: QI ISwapChainPanelNative failed hr=0x%08X", static_cast<unsigned>(hr));
+            return false;
+        }
+
+        hr = panel_->SetSwapChain(swap_chain_.Get());
+        LiveDiagLogger::Log(
+            "[presenter] AttachPanel(UI): SetSwapChain(%dx%d) hr=0x%08X",
+            width_, height_, static_cast<unsigned>(hr));
+        ApplyMatrixTransformUnlocked();
+        return SUCCEEDED(hr);
+    }
+
+    void SetTargetPhysicalSize(int phys_w, int phys_h) {
+        std::lock_guard<std::mutex> lock(mu_);
+        target_phys_w_ = std::max(2, phys_w);
+        target_phys_h_ = std::max(2, phys_h);
+        ApplyMatrixTransformUnlocked();
+    }
+
+    bool PresentBgra(const uint8_t* bgra_data, int stride, int width, int height, bool& out_reattach_needed) {
+        out_reattach_needed = false;
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!bgra_data || stride <= 0 || width <= 0 || height <= 0) return false;
+
+        if (!EnsureSwapChainForRenderUnlocked(width, height, out_reattach_needed)) {
+            return false;
+        }
+        if (!EnsureStagingTextureUnlocked(width, height)) {
+            return false;
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        HRESULT hr = context_->Map(staging_tex_.Get(), 0, D3D11_MAP_WRITE, 0, &mapped);
+        if (FAILED(hr) || !mapped.pData) {
+            if (!logged_present_err_) {
+                logged_present_err_ = true;
+                LiveDiagLogger::Log("[presenter] Map staging failed hr=0x%08X", static_cast<unsigned>(hr));
+            }
+            return false;
+        }
+
+        const int row_bytes = std::min(stride, static_cast<int>(mapped.RowPitch));
+        const uint8_t* src_row = bgra_data;
+        auto* dst_row = static_cast<uint8_t*>(mapped.pData);
+        for (int y = 0; y < height; ++y) {
+            std::memcpy(dst_row, src_row, static_cast<size_t>(row_bytes));
+            src_row += stride;
+            dst_row += mapped.RowPitch;
+        }
+        context_->Unmap(staging_tex_.Get(), 0);
+
+        ComPtr<ID3D11Texture2D> back_buffer;
+        hr = swap_chain_->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(back_buffer.GetAddressOf()));
+        if (FAILED(hr) || !back_buffer) {
+            if (!logged_present_err_) {
+                logged_present_err_ = true;
+                LiveDiagLogger::Log("[presenter] GetBuffer(0) failed hr=0x%08X", static_cast<unsigned>(hr));
+            }
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC bb_desc{};
+        back_buffer->GetDesc(&bb_desc);
+        if (static_cast<int>(bb_desc.Width) == width && static_cast<int>(bb_desc.Height) == height) {
+            context_->CopyResource(back_buffer.Get(), staging_tex_.Get());
+        } else {
+            D3D11_BOX src_box{};
+            src_box.left = 0;
+            src_box.top = 0;
+            src_box.front = 0;
+            src_box.right = std::min(bb_desc.Width, static_cast<UINT>(width));
+            src_box.bottom = std::min(bb_desc.Height, static_cast<UINT>(height));
+            src_box.back = 1;
+            context_->CopySubresourceRegion(back_buffer.Get(), 0, 0, 0, 0, staging_tex_.Get(), 0, &src_box);
+        }
+
+        // SyncInterval = 0：零垂直同步排队，最低显示延迟
+        hr = swap_chain_->Present(0, 0);
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            LiveDiagLogger::Log("[presenter] Present device lost hr=0x%08X, resetting", static_cast<unsigned>(hr));
+            staging_tex_.Reset();
+            swap_chain_.Reset();
+            context_.Reset();
+            device_.Reset();
+            width_ = 0;
+            height_ = 0;
+            out_reattach_needed = true;
+            return false;
+        }
+        if (FAILED(hr)) {
+            if (!logged_present_err_) {
+                logged_present_err_ = true;
+                LiveDiagLogger::Log("[presenter] Present failed hr=0x%08X", static_cast<unsigned>(hr));
+            }
+            return false;
+        }
+
+        if (!logged_first_present_) {
+            logged_first_present_ = true;
+            LiveDiagLogger::Log(
+                "[presenter] First frame presented OK (%dx%d, targetPhys=%dx%d)",
+                width, height, target_phys_w_, target_phys_h_);
+        }
+        return true;
+    }
+
+    void ResetSessionLogFlags() {
+        std::lock_guard<std::mutex> lock(mu_);
+        logged_first_present_ = false;
+        logged_present_err_ = false;
+    }
+
+    // 必须在 XAML UI 线程调用
+    void Shutdown() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (panel_) {
+            panel_->SetSwapChain(nullptr);
+            panel_.Reset();
+        }
+        staging_tex_.Reset();
+        swap_chain_.Reset();
+        context_.Reset();
+        device_.Reset();
+        width_ = 0;
+        height_ = 0;
+    }
+
+private:
+    bool InitUnlocked() {
         if (device_) return true;
         UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
@@ -228,7 +445,18 @@ public:
             nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
             levels, 2, D3D11_SDK_VERSION,
             device_.GetAddressOf(), nullptr, context_.GetAddressOf());
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) {
+            // 无硬件 GPU 时自动回退到 WARP 软件渲染器，确保画面仍可见
+            hr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
+                levels, 2, D3D11_SDK_VERSION,
+                device_.GetAddressOf(), nullptr, context_.GetAddressOf());
+            if (FAILED(hr)) {
+                LiveDiagLogger::Log("[presenter] D3D11CreateDevice failed hr=0x%08X", static_cast<unsigned>(hr));
+                return false;
+            }
+            LiveDiagLogger::Log("[presenter] Using D3D11 WARP fallback device");
+        }
 
         ComPtr<ID3D10Multithread> mt;
         if (SUCCEEDED(device_.As(&mt))) {
@@ -237,39 +465,11 @@ public:
         return true;
     }
 
-    bool AttachPanel(void* panel_unknown) {
-        std::lock_guard<std::mutex> lock(mu_);
-        panel_.Reset();
-        if (!panel_unknown) return true;
-        auto* unk = static_cast<IUnknown*>(panel_unknown);
-        HRESULT hr = unk->QueryInterface(__uuidof(IGuaSwapChainPanelNative), reinterpret_cast<void**>(panel_.GetAddressOf()));
-        if (FAILED(hr)) return false;
-        if (swap_chain_) {
-            panel_->SetSwapChain(swap_chain_.Get());
-        }
-        return true;
-    }
-
-    bool EnsureSwapChain(int width, int height) {
-        std::lock_guard<std::mutex> lock(mu_);
+    bool CreateSwapChainUnlocked(int width, int height) {
         width = std::max(width, 2);
         height = std::max(height, 2);
-        if (!device_ && !InitUnlocked()) return false;
-
-        if (swap_chain_ && width == width_ && height == height_) {
-            return true;
-        }
-
-        if (swap_chain_) {
-            context_->Flush();
-            HRESULT hr = swap_chain_->ResizeBuffers(2, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_B8G8R8A8_UNORM, 0);
-            if (SUCCEEDED(hr)) {
-                width_ = width;
-                height_ = height;
-                return true;
-            }
-            swap_chain_.Reset();
-        }
+        staging_tex_.Reset();
+        swap_chain_.Reset();
 
         ComPtr<IDXGIDevice1> dxgi_device;
         if (FAILED(device_.As(&dxgi_device))) return false;
@@ -291,64 +491,107 @@ public:
         desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
         HRESULT hr = factory->CreateSwapChainForComposition(device_.Get(), &desc, nullptr, swap_chain_.GetAddressOf());
-        if (FAILED(hr)) return false;
+        if (FAILED(hr) || !swap_chain_) {
+            LiveDiagLogger::Log("[presenter] CreateSwapChainForComposition(%dx%d) failed hr=0x%08X", width, height, static_cast<unsigned>(hr));
+            return false;
+        }
 
         width_ = width;
         height_ = height;
-        if (panel_) {
-            panel_->SetSwapChain(swap_chain_.Get());
-        }
+        ApplyMatrixTransformUnlocked();
         return true;
     }
 
-    void PresentBgra(const uint8_t* bgra_data, int stride, int width, int height) {
-        std::unique_lock<std::mutex> lock(mu_);
-        if (!bgra_data || width <= 0 || height <= 0) return;
-        if (!swap_chain_ || width != width_ || height != height_) {
-            lock.unlock();
-            const bool ok = EnsureSwapChain(width, height);
-            lock.lock();
-            if (!ok || !swap_chain_) return;
+    bool EnsureSwapChainForRenderUnlocked(int width, int height, bool& out_reattach_needed) {
+        width = std::max(width, 2);
+        height = std::max(height, 2);
+        if (!InitUnlocked()) return false;
+
+        if (swap_chain_ && width == width_ && height == height_) {
+            return true;
         }
 
-        ComPtr<ID3D11Texture2D> back_buffer;
-        if (FAILED(swap_chain_->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(back_buffer.GetAddressOf())))) {
-            return;
+        if (swap_chain_) {
+            staging_tex_.Reset();
+            context_->ClearState();
+            context_->Flush();
+            HRESULT hr = swap_chain_->ResizeBuffers(
+                2, static_cast<UINT>(width), static_cast<UINT>(height),
+                DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+            if (SUCCEEDED(hr)) {
+                width_ = width;
+                height_ = height;
+                ApplyMatrixTransformUnlocked();
+                out_reattach_needed = true;
+                LiveDiagLogger::Log("[presenter] ResizeBuffers OK -> %dx%d", width_, height_);
+                return true;
+            }
+            LiveDiagLogger::Log("[presenter] ResizeBuffers(%dx%d) failed hr=0x%08X, recreating", width, height, static_cast<unsigned>(hr));
         }
-        context_->UpdateSubresource(back_buffer.Get(), 0, nullptr, bgra_data, static_cast<UINT>(stride), 0);
-        // SyncInterval = 0：零垂直同步排队，最低显示延迟
-        swap_chain_->Present(0, 0);
+
+        if (!CreateSwapChainUnlocked(width, height)) {
+            return false;
+        }
+        out_reattach_needed = true;
+        return true;
     }
 
-    void Shutdown() {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (panel_) {
-            panel_->SetSwapChain(nullptr);
-            panel_.Reset();
+    bool EnsureStagingTextureUnlocked(int width, int height) {
+        if (staging_tex_ && staging_w_ == width && staging_h_ == height) {
+            return true;
         }
-        swap_chain_.Reset();
-        context_.Reset();
-        device_.Reset();
+        staging_tex_.Reset();
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(width);
+        desc.Height = static_cast<UINT>(height);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+        HRESULT hr = device_->CreateTexture2D(&desc, nullptr, staging_tex_.GetAddressOf());
+        if (FAILED(hr) || !staging_tex_) {
+            LiveDiagLogger::Log("[presenter] CreateTexture2D staging(%dx%d) failed hr=0x%08X", width, height, static_cast<unsigned>(hr));
+            return false;
+        }
+        staging_w_ = width;
+        staging_h_ = height;
+        return true;
     }
 
-private:
-    bool InitUnlocked() {
-        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-        HRESULT hr = D3D11CreateDevice(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-            levels, 2, D3D11_SDK_VERSION,
-            device_.GetAddressOf(), nullptr, context_.GetAddressOf());
-        return SUCCEEDED(hr);
+    void ApplyMatrixTransformUnlocked() {
+        if (!swap_chain_ || width_ <= 0 || height_ <= 0) return;
+        ComPtr<IDXGISwapChain2> sc2;
+        if (FAILED(swap_chain_.As(&sc2)) || !sc2) return;
+
+        DXGI_MATRIX_3X2_F m{};
+        if (target_phys_w_ > 0 && target_phys_h_ > 0) {
+            m._11 = static_cast<float>(target_phys_w_) / static_cast<float>(width_);
+            m._22 = static_cast<float>(target_phys_h_) / static_cast<float>(height_);
+        } else {
+            m._11 = 1.0f;
+            m._22 = 1.0f;
+        }
+        sc2->SetMatrixTransform(&m);
     }
 
     std::mutex mu_;
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<IDXGISwapChain1> swap_chain_;
+    ComPtr<ID3D11Texture2D> staging_tex_;
     ComPtr<IGuaSwapChainPanelNative> panel_;
     int width_{0};
     int height_{0};
+    int staging_w_{0};
+    int staging_h_{0};
+    int target_phys_w_{0};
+    int target_phys_h_{0};
+    bool logged_first_present_{false};
+    bool logged_present_err_{false};
 };
 
 #endif // _WIN32
@@ -382,8 +625,13 @@ public:
     }
 
     int32_t Resize(int32_t width, int32_t height) {
-        surface_width_.store(std::max(2, width));
-        surface_height_.store(std::max(2, height));
+        const int32_t w = std::max(2, width);
+        const int32_t h = std::max(2, height);
+        surface_width_.store(w);
+        surface_height_.store(h);
+#ifdef _WIN32
+        presenter_.SetTargetPhysicalSize(w, h);
+#endif
         return 0;
     }
 
@@ -395,6 +643,10 @@ public:
         muted_.store(muted);
         url_ = artc_url;
         stop_requested_.store(false);
+#ifdef _WIN32
+        LiveDiagLogger::Reset();
+        presenter_.ResetSessionLogFlags();
+#endif
 
         NotifyState(StateConnecting, "正在连接直播画面...");
         worker_ = std::thread([this]() { RunLoop(); });
@@ -441,6 +693,67 @@ private:
     }
 
 #if GUA_HAS_FFMPEG
+    struct AnnexBInfo {
+        bool has_start_code{false};
+        bool detected_hevc{false};
+        bool detected_h264{false};
+        bool has_hevc_key{false};
+        bool has_h264_key{false};
+    };
+
+    static AnnexBInfo InspectAnnexB(const uint8_t* data, int size) {
+        AnnexBInfo info{};
+        if (!data || size < 5) return info;
+
+        int i = 0;
+        while (i + 4 < size) {
+            int sc_len = 0;
+            if (data[i] == 0 && data[i + 1] == 0) {
+                if (data[i + 2] == 1) {
+                    sc_len = 3;
+                } else if (i + 4 < size && data[i + 2] == 0 && data[i + 3] == 1) {
+                    sc_len = 4;
+                }
+            }
+            if (sc_len == 0) {
+                ++i;
+                continue;
+            }
+            info.has_start_code = true;
+            const int nal_pos = i + sc_len;
+            if (nal_pos >= size) break;
+
+            const uint8_t b0 = data[nal_pos];
+            const uint8_t b1 = (nal_pos + 1 < size) ? data[nal_pos + 1] : 0;
+
+            if ((b0 & 0x80) == 0) {
+                // HEVC 2-byte NAL header: F(1)=0 | Type(6) | LayerId(6) | TID(3)>=1
+                const uint8_t hevc_type = static_cast<uint8_t>((b0 >> 1) & 0x3F);
+                const bool valid_hevc_hdr = (nal_pos + 1 < size) && ((b1 & 0x07) >= 1) && ((b0 & 0x01) == 0) && ((b1 & 0xF8) == 0);
+                if (valid_hevc_hdr) {
+                    if (hevc_type == 32 || hevc_type == 33 || hevc_type == 34) {
+                        info.detected_hevc = true;
+                        info.has_hevc_key = true;
+                    } else if (hevc_type == 19 || hevc_type == 20 || hevc_type == 21) {
+                        info.has_hevc_key = true;
+                    }
+                }
+
+                // H.264 1-byte NAL header: F(1)=0 | NRI(2) | Type(5)
+                const uint8_t h264_type = static_cast<uint8_t>(b0 & 0x1F);
+                if (h264_type == 7 || h264_type == 8) {
+                    info.detected_h264 = true;
+                    info.has_h264_key = true;
+                } else if (h264_type == 5) {
+                    info.has_h264_key = true;
+                }
+            }
+
+            i = nal_pos + 1;
+        }
+        return info;
+    }
+
     struct GuaAacDecoder {
         AVCodecContext* ctx{nullptr};
         AVFrame* frame{nullptr};
@@ -554,6 +867,9 @@ private:
 
         void* rts_handle = rts->open ? rts->open(url_.c_str(), "r") : nullptr;
         if (!rts_handle) {
+#ifdef _WIN32
+            LiveDiagLogger::Log("[rts] open failed");
+#endif
             NotifyState(StateError, "直播画面连接失败");
             return;
         }
@@ -583,13 +899,24 @@ private:
             return;
         }
         if (!got_stream_info) {
+            LiveDiagLogger::Log("[rts] get_stream_info timed out");
             NotifyState(StateError, "未检测到直播流，请确认主播已开始推流");
             if (rts->close) rts->close(rts_handle);
             return;
         }
 
+        LiveDiagLogger::Log(
+            "[rts] stream_info: audio=%d(%dHz,%dch) video=%d(codec=%d,%dx%d,spspps=%d)",
+            stream_info.audio_flag, stream_info.audio_sample_rate, stream_info.audio_channels,
+            stream_info.video_flag, stream_info.video_codec, stream_info.video_width, stream_info.video_height,
+            stream_info.spspps_len);
+
         AVCodecContext* vdec = nullptr;
         AVBufferRef* hw_device_ctx = nullptr;
+        AVCodecID active_codec_id = AV_CODEC_ID_NONE;
+        bool hw_decode_active = false;
+        bool sw_fallback_forced = false;
+        bool tried_alt_codec = false;
         SwsContext* sws = nullptr;
         AVFrame* frame = av_frame_alloc();
         AVFrame* sw_frame = av_frame_alloc();
@@ -597,8 +924,13 @@ private:
         std::vector<uint8_t> bgra_buf;
         int last_w = 0;
         int last_h = 0;
+        AVPixelFormat last_pix_fmt = AV_PIX_FMT_NONE;
         bool announced_playing = false;
         bool wait_good_keyframe = true;
+        int skipped_before_key = 0;
+        int video_packets_seen = 0;
+        int decoded_frames_count = 0;
+        int consecutive_send_errors = 0;
 
         WasapiAudioOut audio_out;
         SwrContext* swr = nullptr;
@@ -606,12 +938,12 @@ private:
         int audio_in_rate = 0;
         int audio_in_ch = 0;
 
-        auto open_video_decoder = [&](const rts_worker_demux_info& info) -> bool {
-            if (!info.video_flag) return false;
-            // 官方定义：1 = H.264，2 = H.265/HEVC
-            const AVCodecID av_id = (info.video_codec == 2) ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+        auto open_video_decoder = [&](AVCodecID av_id, const uint8_t* extradata, int extradata_len, int width, int height, bool allow_hw) -> bool {
             const AVCodec* codec = avcodec_find_decoder(av_id);
-            if (!codec) return false;
+            if (!codec) {
+                LiveDiagLogger::Log("[vdec] avcodec_find_decoder(%d) not found", static_cast<int>(av_id));
+                return false;
+            }
 
             auto try_open = [&](bool use_hw) -> bool {
                 if (vdec) avcodec_free_context(&vdec);
@@ -621,41 +953,140 @@ private:
                 if (!vdec) return false;
                 vdec->flags |= AV_CODEC_FLAG_LOW_DELAY;
                 vdec->flags2 |= AV_CODEC_FLAG2_FAST;
-                vdec->thread_count = 2;
-                vdec->width = info.video_width;
-                vdec->height = info.video_height;
+                // D3D11VA 硬解必须用单线程避免帧缓冲池死锁/失败，软解可用多线程
+                vdec->thread_count = use_hw ? 1 : 4;
+                if (width > 0) vdec->width = width;
+                if (height > 0) vdec->height = height;
 
-                if (info.spspps_len > 0 && info.spspps_len <= static_cast<int>(sizeof(info.spspps))) {
+                if (extradata && extradata_len > 0 && extradata_len <= 10 * 1024) {
                     vdec->extradata = static_cast<uint8_t*>(
-                        av_mallocz(static_cast<size_t>(info.spspps_len) + AV_INPUT_BUFFER_PADDING_SIZE));
+                        av_mallocz(static_cast<size_t>(extradata_len) + AV_INPUT_BUFFER_PADDING_SIZE));
                     if (vdec->extradata) {
-                        std::memcpy(vdec->extradata, info.spspps, static_cast<size_t>(info.spspps_len));
-                        vdec->extradata_size = info.spspps_len;
+                        std::memcpy(vdec->extradata, extradata, static_cast<size_t>(extradata_len));
+                        vdec->extradata_size = extradata_len;
                     }
                 }
 
+                bool hw_attached = false;
                 if (use_hw && av_hwdevice_ctx_create(&hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) == 0) {
                     vdec->hw_device_ctx = av_buffer_ref(hw_device_ctx);
+                    hw_attached = true;
                 }
 
-                if (avcodec_open2(vdec, codec, nullptr) < 0) {
+                const int open_rc = avcodec_open2(vdec, codec, nullptr);
+                if (open_rc < 0) {
+                    LiveDiagLogger::Log("[vdec] avcodec_open2(codec=%d, hw=%d) failed rc=%d", static_cast<int>(av_id), use_hw ? 1 : 0, open_rc);
                     avcodec_free_context(&vdec);
                     if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
                     return false;
                 }
+                active_codec_id = av_id;
+                hw_decode_active = hw_attached;
+                consecutive_send_errors = 0;
+                LiveDiagLogger::Log(
+                    "[vdec] opened codec=%s hw=%d extradata=%d (%dx%d)",
+                    av_id == AV_CODEC_ID_HEVC ? "HEVC" : "H264",
+                    hw_attached ? 1 : 0, extradata_len, width, height);
                 return true;
             };
 
-            // 优先 D3D11VA 硬件解码，失败则无感回退软件解码
-            return try_open(true) || try_open(false);
+            if (allow_hw && !sw_fallback_forced && try_open(true)) {
+                return true;
+            }
+            return try_open(false);
+        };
+
+        auto resolve_codec_from_info = [](const rts_worker_demux_info& info) -> AVCodecID {
+            if (info.spspps_len > 4) {
+                const auto sps_probe = InspectAnnexB(info.spspps, info.spspps_len);
+                if (sps_probe.detected_hevc && !sps_probe.detected_h264) return AV_CODEC_ID_HEVC;
+                if (sps_probe.detected_h264 && !sps_probe.detected_hevc) return AV_CODEC_ID_H264;
+            }
+            // 官方定义：1 = H.264，2 = H.265/HEVC
+            return (info.video_codec == 2) ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
         };
 
         if (stream_info.video_flag) {
-            open_video_decoder(stream_info);
+            const AVCodecID initial_codec = resolve_codec_from_info(stream_info);
+            const uint8_t* extra = (stream_info.spspps_len > 0 && stream_info.spspps_len <= static_cast<int>(sizeof(stream_info.spspps)))
+                ? stream_info.spspps : nullptr;
+            open_video_decoder(initial_codec, extra, extra ? stream_info.spspps_len : 0, stream_info.video_width, stream_info.video_height, true);
         }
 
         const int default_audio_rate = stream_info.audio_sample_rate > 0 ? stream_info.audio_sample_rate : 48000;
         const int default_audio_ch = stream_info.audio_channels > 0 ? stream_info.audio_channels : 2;
+
+        auto drain_decoded_frames = [&]() -> bool {
+            bool hw_failed = false;
+            while (true) {
+                const int rcv = avcodec_receive_frame(vdec, frame);
+                if (rcv == AVERROR(EAGAIN) || rcv == AVERROR_EOF) {
+                    break;
+                }
+                if (rcv < 0) {
+                    break;
+                }
+
+                AVFrame* src = frame;
+                if (frame->format == AV_PIX_FMT_D3D11) {
+                    if (av_hwframe_transfer_data(sw_frame, frame, 0) == 0) {
+                        src = sw_frame;
+                    } else {
+                        LiveDiagLogger::Log("[vdec] av_hwframe_transfer_data failed, triggering SW fallback");
+                        hw_failed = true;
+                        av_frame_unref(sw_frame);
+                        av_frame_unref(frame);
+                        break;
+                    }
+                }
+
+                const int w = src->width;
+                const int h = src->height;
+                const auto src_fmt = static_cast<AVPixelFormat>(src->format);
+                if (w > 0 && h > 0 && src_fmt != AV_PIX_FMT_NONE && src_fmt != AV_PIX_FMT_D3D11) {
+                    const bool size_changed = (w != last_w || h != last_h);
+                    const bool fmt_changed = (src_fmt != last_pix_fmt);
+                    if (size_changed || fmt_changed) {
+                        last_w = w;
+                        last_h = h;
+                        last_pix_fmt = src_fmt;
+                        if (sws) { sws_freeContext(sws); sws = nullptr; }
+                    }
+                    if (!sws) {
+                        sws = sws_getContext(
+                            w, h, src_fmt,
+                            w, h, AV_PIX_FMT_BGRA,
+                            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                        if (!sws) {
+                            LiveDiagLogger::Log("[vdec] sws_getContext(%dx%d, fmt=%d) failed", w, h, static_cast<int>(src_fmt));
+                        }
+                    }
+                    if (sws) {
+                        const int stride = w * 4;
+                        bgra_buf.resize(static_cast<size_t>(stride) * static_cast<size_t>(h));
+                        uint8_t* dst_planes[4] = { bgra_buf.data(), nullptr, nullptr, nullptr };
+                        int dst_linesize[4] = { stride, 0, 0, 0 };
+                        sws_scale(sws, src->data, src->linesize, 0, h, dst_planes, dst_linesize);
+
+                        bool reattach_needed = false;
+                        presenter_.PresentBgra(bgra_buf.data(), stride, w, h, reattach_needed);
+                        if (size_changed || reattach_needed) {
+                            // 通知 UI 线程更新画布尺寸并重新调用 ISwapChainPanelNative::SetSwapChain
+                            NotifyVideoSize(w, h);
+                        }
+                        decoded_frames_count++;
+                        if (!announced_playing) {
+                            announced_playing = true;
+                            LiveDiagLogger::Log("[vdec] First frame decoded (%dx%d, fmt=%d, hw=%d)", w, h, static_cast<int>(src_fmt), hw_decode_active ? 1 : 0);
+                            NotifyState(StatePlaying, "");
+                        }
+                    }
+                }
+                av_frame_unref(sw_frame);
+                av_frame_unref(frame);
+            }
+            return !hw_failed;
+        };
 
         while (!stop_requested_.load()) {
             rts_frame* rf = nullptr;
@@ -669,69 +1100,115 @@ private:
                     NotifyState(StateReconnecting, "直播画面重连中...");
                     if (rts->ioctl) rts->ioctl(rts_handle, "reload", nullptr);
                     wait_good_keyframe = true;
+                    skipped_before_key = 0;
                     std::this_thread::sleep_for(std::chrono::milliseconds(300));
                 }
                 continue;
             }
             if (!rf) continue;
 
-            if (!rf->is_audio && rf->buf && rf->size > 0 && vdec) {
-                const bool is_key = (rf->flag & 1) != 0;
-                const bool is_corrupt = (rf->flag & 2) != 0;
-                if (is_corrupt) {
-                    wait_good_keyframe = true;
+            if (!rf->is_audio && rf->buf && rf->size > 0) {
+                video_packets_seen++;
+                const auto* raw_buf = static_cast<const uint8_t*>(rf->buf);
+                const auto probe = InspectAnnexB(raw_buf, rf->size);
+
+                if (video_packets_seen == 1) {
+                    char hex[64]{};
+                    const int dump_n = std::min(rf->size, 16);
+                    for (int bi = 0; bi < dump_n; ++bi) {
+                        std::snprintf(hex + bi * 3, sizeof(hex) - static_cast<size_t>(bi * 3), "%02X ", raw_buf[bi]);
+                    }
+                    LiveDiagLogger::Log(
+                        "[rts] First video pkt: size=%d flag=0x%X startCode=%d hevc=%d h264=%d head=[%s]",
+                        rf->size, rf->flag, probe.has_start_code ? 1 : 0,
+                        probe.detected_hevc ? 1 : 0, probe.detected_h264 ? 1 : 0, hex);
                 }
-                if (is_key && !is_corrupt) {
-                    wait_good_keyframe = false;
+
+                // 若 get_stream_info 初始未包含视频轨道（音频先到达），在首个视频帧到达时延迟补查并打开解码器
+                if (!vdec) {
+                    rts_worker_demux_info refreshed{};
+                    refreshed.spspps_len = static_cast<int>(sizeof(refreshed.spspps));
+                    if (rts->ioctl && rts->ioctl(rts_handle, "get_stream_info", &refreshed) == 0 && refreshed.video_flag) {
+                        stream_info = refreshed;
+                    }
+                    AVCodecID target_codec = resolve_codec_from_info(stream_info);
+                    if (probe.detected_hevc && !probe.detected_h264) target_codec = AV_CODEC_ID_HEVC;
+                    else if (probe.detected_h264 && !probe.detected_hevc) target_codec = AV_CODEC_ID_H264;
+                    const uint8_t* extra = (stream_info.spspps_len > 0 && stream_info.spspps_len <= static_cast<int>(sizeof(stream_info.spspps)))
+                        ? stream_info.spspps : nullptr;
+                    open_video_decoder(target_codec, extra, extra ? stream_info.spspps_len : 0, stream_info.video_width, stream_info.video_height, true);
+                } else if (decoded_frames_count == 0) {
+                    // 若实际 Annex-B 码流明确与当前解码器编码类型相反（例如 HEVC vs H.264），立即纠正
+                    if (probe.detected_hevc && !probe.detected_h264 && active_codec_id != AV_CODEC_ID_HEVC) {
+                        LiveDiagLogger::Log("[vdec] Bitstream detected HEVC, switching decoder from H264 -> HEVC");
+                        open_video_decoder(AV_CODEC_ID_HEVC, nullptr, 0, stream_info.video_width, stream_info.video_height, true);
+                        wait_good_keyframe = false;
+                    } else if (probe.detected_h264 && !probe.detected_hevc && active_codec_id != AV_CODEC_ID_H264) {
+                        LiveDiagLogger::Log("[vdec] Bitstream detected H264, switching decoder from HEVC -> H264");
+                        open_video_decoder(AV_CODEC_ID_H264, nullptr, 0, stream_info.video_width, stream_info.video_height, true);
+                        wait_good_keyframe = false;
+                    }
                 }
 
-                if (!wait_good_keyframe) {
-                    av_packet_unref(pkt);
-                    pkt->data = static_cast<uint8_t*>(rf->buf);
-                    pkt->size = rf->size;
-                    pkt->pts = static_cast<int64_t>(rf->pts);
-                    pkt->dts = static_cast<int64_t>(rf->dts);
-                    if (is_key) pkt->flags |= AV_PKT_FLAG_KEY;
+                if (vdec) {
+                    const bool nal_is_key = (active_codec_id == AV_CODEC_ID_HEVC) ? probe.has_hevc_key : probe.has_h264_key;
+                    const bool is_key = ((rf->flag & 1) != 0) || nal_is_key;
+                    const bool is_corrupt = (rf->flag & 2) != 0;
+                    if (is_corrupt) {
+                        wait_good_keyframe = true;
+                        skipped_before_key = 0;
+                    }
+                    if (is_key && !is_corrupt) {
+                        wait_good_keyframe = false;
+                        skipped_before_key = 0;
+                    }
+                    if (wait_good_keyframe) {
+                        skipped_before_key++;
+                        // 防止某些推流未置 keyframe 标志导致永久丢帧：最多等 30 帧后放行给 FFmpeg 自行恢复
+                        if (skipped_before_key >= 30) {
+                            LiveDiagLogger::Log("[vdec] Keyframe wait limit reached, feeding decoder directly");
+                            wait_good_keyframe = false;
+                        }
+                    }
 
-                    if (avcodec_send_packet(vdec, pkt) == 0) {
-                        while (avcodec_receive_frame(vdec, frame) == 0) {
-                            AVFrame* src = frame;
-                            if (frame->format == AV_PIX_FMT_D3D11) {
-                                if (av_hwframe_transfer_data(sw_frame, frame, 0) == 0) {
-                                    src = sw_frame;
-                                }
-                            }
+                    if (!wait_good_keyframe) {
+                        av_packet_unref(pkt);
+                        pkt->data = static_cast<uint8_t*>(rf->buf);
+                        pkt->size = rf->size;
+                        pkt->pts = static_cast<int64_t>(rf->pts);
+                        pkt->dts = static_cast<int64_t>(rf->dts);
+                        if (is_key) pkt->flags |= AV_PKT_FLAG_KEY;
 
-                            const int w = src->width;
-                            const int h = src->height;
-                            if (w > 0 && h > 0) {
-                                if (w != last_w || h != last_h) {
-                                    last_w = w;
-                                    last_h = h;
-                                    if (sws) { sws_freeContext(sws); sws = nullptr; }
-                                    NotifyVideoSize(w, h);
-                                }
-                                if (!sws) {
-                                    sws = sws_getContext(
-                                        w, h, static_cast<AVPixelFormat>(src->format),
-                                        w, h, AV_PIX_FMT_BGRA,
-                                        SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
-                                }
-                                if (sws) {
-                                    const int stride = w * 4;
-                                    bgra_buf.resize(static_cast<size_t>(stride) * static_cast<size_t>(h));
-                                    uint8_t* dst_planes[4] = { bgra_buf.data(), nullptr, nullptr, nullptr };
-                                    int dst_linesize[4] = { stride, 0, 0, 0 };
-                                    sws_scale(sws, src->data, src->linesize, 0, h, dst_planes, dst_linesize);
-                                    presenter_.PresentBgra(bgra_buf.data(), stride, w, h);
-                                    if (!announced_playing) {
-                                        announced_playing = true;
-                                        NotifyState(StatePlaying, "");
-                                    }
-                                }
+                        int send_rc = avcodec_send_packet(vdec, pkt);
+                        if (send_rc == AVERROR(EAGAIN)) {
+                            drain_decoded_frames();
+                            send_rc = avcodec_send_packet(vdec, pkt);
+                        }
+
+                        if (send_rc == 0) {
+                            consecutive_send_errors = 0;
+                            if (!drain_decoded_frames() && hw_decode_active) {
+                                sw_fallback_forced = true;
+                                open_video_decoder(active_codec_id, nullptr, 0, stream_info.video_width, stream_info.video_height, false);
+                                wait_good_keyframe = false;
                             }
-                            av_frame_unref(sw_frame);
-                            av_frame_unref(frame);
+                        } else {
+                            consecutive_send_errors++;
+                            if (consecutive_send_errors == 1 || consecutive_send_errors == 10) {
+                                LiveDiagLogger::Log("[vdec] avcodec_send_packet failed rc=%d (streak=%d, hw=%d)", send_rc, consecutive_send_errors, hw_decode_active ? 1 : 0);
+                            }
+                            if (decoded_frames_count == 0 && hw_decode_active && consecutive_send_errors >= 10) {
+                                LiveDiagLogger::Log("[vdec] Hardware decode failing, falling back to software decoder");
+                                sw_fallback_forced = true;
+                                open_video_decoder(active_codec_id, nullptr, 0, stream_info.video_width, stream_info.video_height, false);
+                                wait_good_keyframe = false;
+                            } else if (decoded_frames_count == 0 && !tried_alt_codec && consecutive_send_errors >= 25) {
+                                tried_alt_codec = true;
+                                const AVCodecID alt = (active_codec_id == AV_CODEC_ID_HEVC) ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC;
+                                LiveDiagLogger::Log("[vdec] Trying alternate codec %s after %d decode errors", alt == AV_CODEC_ID_HEVC ? "HEVC" : "H264", consecutive_send_errors);
+                                open_video_decoder(alt, nullptr, 0, stream_info.video_width, stream_info.video_height, false);
+                                wait_good_keyframe = false;
+                            }
                         }
                     }
                 }

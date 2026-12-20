@@ -100,15 +100,17 @@
             Grid.Row="1"
             Visibility="Collapsed"
             Background="#05070B"
-            Height="360">
+            Height="360"
+            SizeChanged="OnLiveStageSizeChanged">
 
-            <Viewbox Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center">
-                <SwapChainPanel
-                    x:Name="LiveSwapChainPanel"
-                    Width="1280"
-                    Height="720"
-                    SizeChanged="OnLivePanelSizeChanged" />
-            </Viewbox>
+            <SwapChainPanel
+                x:Name="LiveSwapChainPanel"
+                Width="640"
+                Height="360"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                SizeChanged="OnLivePanelSizeChanged"
+                CompositionScaleChanged="OnLivePanelCompositionScaleChanged" />
 
             <!-- 弹幕层（仅全屏时启用，严格只消费 type == "text" 纯文字消息） -->
             <Canvas

@@ -38,6 +38,24 @@ public sealed partial class RoomView : UserControl
     private bool _updatingSliders;
     private int _danmakuLane;
     private int _renderedMessageCount;
+    private int _videoWidth = 1280;
+    private int _videoHeight = 720;
+    private bool _wasWatching;
+    private readonly List<MemberRailEntry> _voiceRailEntries = [];
+    private readonly List<MemberRailEntry> _fullscreenHostEntries = [];
+
+    private sealed class MemberRailEntry
+    {
+        public required string Uid { get; init; }
+        public required Button Button { get; init; }
+        public required Border AvatarBorder { get; init; }
+        public required Border LiveBadge { get; init; }
+        public int AvatarId { get; set; }
+        public string Name { get; set; } = string.Empty;
+        public string? LiveStream { get; set; }
+        public bool IsSpeaking { get; set; }
+        public RoomMemberItem Member { get; set; } = null!;
+    }
 
     public RoomView(
         RoomSessionController controller,
@@ -64,14 +82,50 @@ public sealed partial class RoomView : UserControl
     {
         if (width > 0 && height > 0)
         {
-            LiveSwapChainPanel.Width = width;
-            LiveSwapChainPanel.Height = height;
+            _videoWidth = width;
+            _videoHeight = height;
+            UpdateLivePanelLayout();
+            // 遵守 WinUI 3 SwapChainPanel 要求：ResizeBuffers 后必须在 UI 线程重新绑定 SetSwapChain
+            AttachSwapChainPanel();
         }
+    }
+
+    private void UpdateLivePanelLayout()
+    {
+        var stageW = LiveStageContainer.ActualWidth;
+        var stageH = LiveStageContainer.ActualHeight;
+        if (stageW < 2 || stageH < 2)
+        {
+            stageW = 640;
+            stageH = 360;
+        }
+
+        var vw = Math.Max(2, _videoWidth);
+        var vh = Math.Max(2, _videoHeight);
+        var scale = Math.Min(stageW / vw, stageH / vh);
+        var fitW = Math.Max(2.0, Math.Round(vw * scale));
+        var fitH = Math.Max(2.0, Math.Round(vh * scale));
+
+        if (Math.Abs(LiveSwapChainPanel.Width - fitW) > 0.5)
+        {
+            LiveSwapChainPanel.Width = fitW;
+        }
+        if (Math.Abs(LiveSwapChainPanel.Height - fitH) > 0.5)
+        {
+            LiveSwapChainPanel.Height = fitH;
+        }
+
+        var compX = LiveSwapChainPanel.CompositionScaleX > 0.1f ? LiveSwapChainPanel.CompositionScaleX : 1.0f;
+        var compY = LiveSwapChainPanel.CompositionScaleY > 0.1f ? LiveSwapChainPanel.CompositionScaleY : 1.0f;
+        var physW = (int)Math.Max(2, Math.Round(fitW * compX));
+        var physH = (int)Math.Max(2, Math.Round(fitH * compY));
+        _controller.ResizeLiveSurface(physW, physH);
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         AttachSwapChainPanel();
+        UpdateLivePanelLayout();
         BuildEmojiGridIfNeeded();
         RefreshUi();
     }
@@ -79,10 +133,12 @@ public sealed partial class RoomView : UserControl
     public void OnRoomEntered()
     {
         _isFullscreen = false;
+        _wasWatching = false;
         _renderedMessageCount = 0;
         MessagesStack.Children.Clear();
         RebuildAllMessages();
         AttachSwapChainPanel();
+        UpdateLivePanelLayout();
         BuildEmojiGridIfNeeded();
         RefreshUi();
     }
@@ -93,6 +149,7 @@ public sealed partial class RoomView : UserControl
         {
             SetFullscreenMode(false);
         }
+        _wasWatching = false;
         DanmakuCanvas.Children.Clear();
     }
 
@@ -196,9 +253,19 @@ public sealed partial class RoomView : UserControl
         // 直播看播区
         var isWatching = !string.IsNullOrWhiteSpace(_controller.WatchingStream);
         LiveStageContainer.Visibility = isWatching ? Visibility.Visible : Visibility.Collapsed;
-        if (!isWatching && _isFullscreen)
+        if (isWatching && !_wasWatching)
         {
-            SetFullscreenMode(false);
+            _wasWatching = true;
+            UpdateLivePanelLayout();
+            AttachSwapChainPanel();
+        }
+        else if (!isWatching)
+        {
+            _wasWatching = false;
+            if (_isFullscreen)
+            {
+                SetFullscreenMode(false);
+            }
         }
 
         LiveHostNameText.Text = _controller.GetWatchingHostName() ?? string.Empty;
@@ -234,49 +301,95 @@ public sealed partial class RoomView : UserControl
 
     private void RenderVoiceRail()
     {
-        VoiceRailStack.Children.Clear();
-        FullscreenHostStack.Children.Clear();
-
         RailCollapseIcon.Glyph = _railCollapsed ? "\uE70D" : "\uE70E";
         VoiceRailStack.Visibility = _railCollapsed ? Visibility.Collapsed : Visibility.Visible;
 
-        foreach (var member in _controller.Members)
-        {
-            VoiceRailStack.Children.Add(CreateMemberAvatarButton(member, 28));
-            if (!string.IsNullOrWhiteSpace(member.LiveStream))
-            {
-                FullscreenHostStack.Children.Add(CreateMemberAvatarButton(member, 30));
-            }
-        }
+        SyncMemberRail(VoiceRailStack, _voiceRailEntries, _controller.Members, 28);
+
+        var liveMembers = _controller.Members.Where(m => !string.IsNullOrWhiteSpace(m.LiveStream)).ToList();
+        SyncMemberRail(FullscreenHostStack, _fullscreenHostEntries, liveMembers, 30);
 
         FullscreenHostRail.Visibility =
-            (_isFullscreen && FullscreenHostStack.Children.Count > 0)
+            (_isFullscreen && _fullscreenHostEntries.Count > 0)
                 ? Visibility.Visible
                 : Visibility.Collapsed;
     }
 
-    private FrameworkElement CreateMemberAvatarButton(RoomMemberItem member, double size)
+    private void SyncMemberRail(
+        StackPanel container,
+        List<MemberRailEntry> entries,
+        IReadOnlyList<RoomMemberItem> members,
+        double size)
+    {
+        var sameOrder = entries.Count == members.Count;
+        if (sameOrder)
+        {
+            for (var i = 0; i < members.Count; i++)
+            {
+                if (!string.Equals(entries[i].Uid, members[i].Uid, StringComparison.Ordinal))
+                {
+                    sameOrder = false;
+                    break;
+                }
+            }
+        }
+
+        if (sameOrder)
+        {
+            for (var i = 0; i < members.Count; i++)
+            {
+                UpdateMemberRailEntry(entries[i], members[i]);
+            }
+            return;
+        }
+
+        // 成员列表增删或重排时，尽量复用已有 UID 控件，避免 SVG 重新加载闪烁
+        var byUid = new Dictionary<string, MemberRailEntry>(StringComparer.Ordinal);
+        foreach (var existing in entries)
+        {
+            byUid[existing.Uid] = existing;
+        }
+
+        entries.Clear();
+        container.Children.Clear();
+
+        foreach (var member in members)
+        {
+            if (byUid.TryGetValue(member.Uid, out var reused))
+            {
+                UpdateMemberRailEntry(reused, member);
+                entries.Add(reused);
+                container.Children.Add(reused.Button);
+            }
+            else
+            {
+                var created = CreateMemberRailEntry(member, size);
+                entries.Add(created);
+                container.Children.Add(created.Button);
+            }
+        }
+    }
+
+    private MemberRailEntry CreateMemberRailEntry(RoomMemberItem member, double size)
     {
         var grid = new Grid { Width = size + 6, Height = size + 6 };
         var avatar = AvatarImageHelper.CreateAvatarCircle(_controller.Assets, member.AvatarId, size, member.IsSpeaking);
         grid.Children.Add(avatar);
 
         var isLive = !string.IsNullOrWhiteSpace(member.LiveStream);
-        if (isLive)
+        var badge = new Border
         {
-            var badge = new Border
-            {
-                Width = 10,
-                Height = 10,
-                CornerRadius = new CornerRadius(5),
-                Background = new SolidColorBrush(Color.FromArgb(255, 0xEF, 0x44, 0x44)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(255, 0x0D, 0x0F, 0x16)),
-                BorderThickness = new Thickness(1.5),
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Bottom,
-            };
-            grid.Children.Add(badge);
-        }
+            Width = 10,
+            Height = 10,
+            CornerRadius = new CornerRadius(5),
+            Background = new SolidColorBrush(Color.FromArgb(255, 0xEF, 0x44, 0x44)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(255, 0x0D, 0x0F, 0x16)),
+            BorderThickness = new Thickness(1.5),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Visibility = isLive ? Visibility.Visible : Visibility.Collapsed,
+        };
+        grid.Children.Add(badge);
 
         var btn = new Button
         {
@@ -286,15 +399,60 @@ public sealed partial class RoomView : UserControl
             CornerRadius = new CornerRadius((size + 6) / 2.0),
             Content = grid,
         };
-        var tip = isLive ? $"{member.Name}（直播中，点击观看）" : member.Name;
-        ToolTipService.SetToolTip(btn, tip);
 
-        if (isLive)
+        var entry = new MemberRailEntry
         {
-            var captured = member;
-            btn.Click += (_, _) => _controller.WatchMemberLive(captured);
+            Uid = member.Uid,
+            Button = btn,
+            AvatarBorder = avatar,
+            LiveBadge = badge,
+            AvatarId = member.AvatarId,
+            Name = member.Name,
+            LiveStream = member.LiveStream,
+            IsSpeaking = member.IsSpeaking,
+            Member = member,
+        };
+
+        ToolTipService.SetToolTip(btn, isLive ? $"{member.Name}（直播中，点击观看）" : member.Name);
+        btn.Click += (_, _) =>
+        {
+            if (!string.IsNullOrWhiteSpace(entry.Member.LiveStream))
+            {
+                _controller.WatchMemberLive(entry.Member);
+            }
+        };
+        return entry;
+    }
+
+    private void UpdateMemberRailEntry(MemberRailEntry entry, RoomMemberItem member)
+    {
+        entry.Member = member;
+
+        if (entry.AvatarId != member.AvatarId)
+        {
+            entry.AvatarId = member.AvatarId;
+            entry.IsSpeaking = member.IsSpeaking;
+            AvatarImageHelper.UpdateAvatarCircle(entry.AvatarBorder, _controller.Assets, member.AvatarId, member.IsSpeaking);
         }
-        return btn;
+        else if (entry.IsSpeaking != member.IsSpeaking)
+        {
+            entry.IsSpeaking = member.IsSpeaking;
+            AvatarImageHelper.UpdateSpeakingBorder(entry.AvatarBorder, member.IsSpeaking);
+        }
+
+        var wasLive = !string.IsNullOrWhiteSpace(entry.LiveStream);
+        var isLive = !string.IsNullOrWhiteSpace(member.LiveStream);
+        if (wasLive != isLive || !string.Equals(entry.Name, member.Name, StringComparison.Ordinal))
+        {
+            entry.Name = member.Name;
+            entry.LiveStream = member.LiveStream;
+            entry.LiveBadge.Visibility = isLive ? Visibility.Visible : Visibility.Collapsed;
+            ToolTipService.SetToolTip(entry.Button, isLive ? $"{member.Name}（直播中，点击观看）" : member.Name);
+        }
+        else
+        {
+            entry.LiveStream = member.LiveStream;
+        }
     }
 
     private void OnMessagesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -764,11 +922,26 @@ public sealed partial class RoomView : UserControl
         FullscreenIcon.Glyph = fullscreen ? "\uE73F" : "\uE740";
 
         RenderVoiceRail();
+        UpdateLivePanelLayout();
+    }
+
+    private void OnLiveStageSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateLivePanelLayout();
     }
 
     private void OnLivePanelSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        _controller.ResizeLiveSurface((int)Math.Max(2, e.NewSize.Width), (int)Math.Max(2, e.NewSize.Height));
+        var compX = LiveSwapChainPanel.CompositionScaleX > 0.1f ? LiveSwapChainPanel.CompositionScaleX : 1.0f;
+        var compY = LiveSwapChainPanel.CompositionScaleY > 0.1f ? LiveSwapChainPanel.CompositionScaleY : 1.0f;
+        var physW = (int)Math.Max(2, Math.Round(e.NewSize.Width * compX));
+        var physH = (int)Math.Max(2, Math.Round(e.NewSize.Height * compY));
+        _controller.ResizeLiveSurface(physW, physH);
+    }
+
+    private void OnLivePanelCompositionScaleChanged(SwapChainPanel sender, object args)
+    {
+        UpdateLivePanelLayout();
     }
 
     private void OnLiveVolumeChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)

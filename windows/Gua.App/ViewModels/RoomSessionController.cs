@@ -549,7 +549,22 @@ public sealed class RoomSessionController : IRoomSyncCallbacks, IDisposable
     {
         RunOnUi(() =>
         {
+            var changed = false;
+            foreach (var member in Members)
+            {
+                var nextSpeaking = member.IsSelf
+                    ? !_micMuted && states.TryGetValue(Profile.Uid, out var selfSpeak) && selfSpeak
+                    : states.TryGetValue(member.Uid, out var peerSpeak) && peerSpeak;
+                if (member.IsSpeaking != nextSpeaking)
+                {
+                    changed = true;
+                    break;
+                }
+            }
+
             _speaking = states;
+            if (!changed) return;
+
             RebuildMembers();
             StateChanged?.Invoke();
         });
