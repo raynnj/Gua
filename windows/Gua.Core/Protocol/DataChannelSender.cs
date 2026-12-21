@@ -18,6 +18,9 @@ public sealed class DataChannelSender : IDisposable
 {
     public const int MaxBytesPerSecond = 20 * 1024;
     public const int MaxPacketsPerSecond = 30;
+    public const int MaxQueueDepthPerPriority = 256;
+    public const int FailureBackoffMs = 200;
+    private const int NormalDrainIntervalMs = 40;
 
     private sealed record QueuedItem(string Kind, SendPriority Priority, byte[] Bytes, int MinIntervalMs);
     private readonly record struct SentRecord(long TimestampMs, int Bytes);
@@ -32,6 +35,8 @@ public sealed class DataChannelSender : IDisposable
     private Timer? _timer;
     private bool _running;
     private bool _disposed;
+    private int _stopGeneration;
+    private bool _hasLastLowSend;
     private long _lastLowSendTs;
 
     public DataChannelSender(
@@ -41,7 +46,7 @@ public sealed class DataChannelSender : IDisposable
     {
         _codec = codec;
         _transportSend = transportSend;
-        _nowProvider = nowProvider ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        _nowProvider = nowProvider ?? (() => Environment.TickCount64);
     }
 
     public void Start()
@@ -59,10 +64,12 @@ public sealed class DataChannelSender : IDisposable
         lock (_gate)
         {
             _running = false;
+            _stopGeneration++;
             _timer?.Dispose();
             _timer = null;
             foreach (var q in _queues) q.Clear();
             _sentHistory.Clear();
+            _hasLastLowSend = false;
             _lastLowSendTs = 0;
         }
     }
@@ -108,6 +115,11 @@ public sealed class DataChannelSender : IDisposable
                 }
             }
 
+            if (q.Count >= MaxQueueDepthPerPriority)
+            {
+                return false;
+            }
+
             q.Add(new QueuedItem(kind, priority, bytes, minIntervalMs));
             if (_running)
             {
@@ -120,15 +132,21 @@ public sealed class DataChannelSender : IDisposable
     /// <summary>
     /// 同步排空当前可发送的包（供单测与定时器循环共用）。
     /// </summary>
-    public int DrainOnce()
+    public int DrainOnce() => DrainOnceInternal().SentCount;
+
+    private (int SentCount, bool TransportFailed) DrainOnceInternal()
     {
         var sentCount = 0;
+        var transportFailed = false;
         while (true)
         {
             QueuedItem? next;
             long now;
+            int generation;
+            bool wasRunning;
             lock (_gate)
             {
+                if (_disposed) break;
                 now = _nowProvider();
                 PruneWindowLocked(now);
                 next = PeekNextLocked(now);
@@ -142,6 +160,8 @@ public sealed class DataChannelSender : IDisposable
                     break;
                 }
 
+                generation = _stopGeneration;
+                wasRunning = _running;
                 _queues[(int)next.Priority].RemoveAt(0);
             }
 
@@ -159,21 +179,34 @@ public sealed class DataChannelSender : IDisposable
             {
                 if (ok)
                 {
-                    _sentHistory.Enqueue(new SentRecord(now, next.Bytes.Length));
-                    if (next.Priority == SendPriority.Low)
+                    if (!_disposed && _stopGeneration == generation)
                     {
-                        _lastLowSendTs = now;
+                        _sentHistory.Enqueue(new SentRecord(now, next.Bytes.Length));
+                        if (next.Priority == SendPriority.Low)
+                        {
+                            _hasLastLowSend = true;
+                            _lastLowSendTs = now;
+                        }
+                        sentCount++;
                     }
-                    sentCount++;
                 }
                 else
                 {
-                    _queues[(int)next.Priority].Insert(0, next);
+                    transportFailed = true;
+                    // 仅在会话未被 Stop/Dispose 时放回队首，防止退房后残留旧包
+                    if (!_disposed && _stopGeneration == generation && (!wasRunning || _running))
+                    {
+                        var q = _queues[(int)next.Priority];
+                        if (q.Count < MaxQueueDepthPerPriority)
+                        {
+                            q.Insert(0, next);
+                        }
+                    }
                     break;
                 }
             }
         }
-        return sentCount;
+        return (sentCount, transportFailed);
     }
 
     public int PendingCount
@@ -194,7 +227,7 @@ public sealed class DataChannelSender : IDisposable
         if (_queues[(int)SendPriority.Low].Count > 0)
         {
             var lowItem = _queues[(int)SendPriority.Low][0];
-            if (lowItem.MinIntervalMs > 0 && _lastLowSendTs > 0 && now - _lastLowSendTs < lowItem.MinIntervalMs)
+            if (lowItem.MinIntervalMs > 0 && _hasLastLowSend && now - _lastLowSendTs < lowItem.MinIntervalMs)
             {
                 return null;
             }
@@ -230,13 +263,13 @@ public sealed class DataChannelSender : IDisposable
             if (!_running || _disposed) return;
         }
 
-        DrainOnce();
+        var (_, transportFailed) = DrainOnceInternal();
 
         lock (_gate)
         {
             if (_running && !_disposed && HasPendingLocked())
             {
-                ScheduleLocked(40);
+                ScheduleLocked(transportFailed ? FailureBackoffMs : NormalDrainIntervalMs);
             }
         }
     }
@@ -248,10 +281,13 @@ public sealed class DataChannelSender : IDisposable
             if (_disposed) return;
             _disposed = true;
             _running = false;
+            _stopGeneration++;
             _timer?.Dispose();
             _timer = null;
             foreach (var q in _queues) q.Clear();
             _sentHistory.Clear();
+            _hasLastLowSend = false;
+            _lastLowSendTs = 0;
         }
     }
 }

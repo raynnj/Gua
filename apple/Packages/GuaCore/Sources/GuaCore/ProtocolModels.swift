@@ -282,7 +282,7 @@ public struct ChatItem: Codable, Sendable, Equatable, Identifiable {
             uid: uid,
             ts: ts,
             name: name,
-            avatar: avatar,
+            avatar: min(max(avatar, 0), AvatarSpec.maxAvatarId),
             type: type,
             body: body
         )

@@ -83,17 +83,23 @@ public actor RoomSyncEngine {
     private let onSyncedMessagesReceived: @Sendable ([ChatItem]) async -> Void
     private let onPeersChanged: @Sendable ([String: PeerState]) async -> Void
 
+    private let syncInitialWaitMs: Int64
+    private let syncRetryTimeoutMs: Int64
+
     private var peers: [String: PeerState] = [:]
     private var heartbeatTask: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
     private var activeSyncReqId: String?
     private var receivedSyncResponseForActiveReq = false
+    private var syncBaselineTs: Int64?
 
     public init(
         myUid: String,
         sender: DataChannelSender,
         codec: any PacketCodec = JsonPacketCodec(),
         clockMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+        syncInitialWaitMs: Int64 = RoomSyncEngine.syncInitialWaitMs,
+        syncRetryTimeoutMs: Int64 = RoomSyncEngine.syncRetryTimeoutMs,
         selfPresenceProvider: @escaping @Sendable () async -> PresenceData,
         queryLocalHistory: @escaping @Sendable (_ sinceTs: Int64, _ limit: Int) async -> [ChatItem],
         getLatestLocalTs: @escaping @Sendable () async -> Int64?,
@@ -105,6 +111,8 @@ public actor RoomSyncEngine {
         self.sender = sender
         self.codec = codec
         self.clockMs = clockMs
+        self.syncInitialWaitMs = syncInitialWaitMs
+        self.syncRetryTimeoutMs = syncRetryTimeoutMs
         self.selfPresenceProvider = selfPresenceProvider
         self.queryLocalHistory = queryLocalHistory
         self.getLatestLocalTs = getLatestLocalTs
@@ -122,7 +130,16 @@ public actor RoomSyncEngine {
     }
 
     public func start() {
-        stop()
+        startInternal(hasExplicitBaseline: false, initialBaselineTs: nil)
+    }
+
+    public func start(initialBaselineTs: Int64?) {
+        startInternal(hasExplicitBaseline: true, initialBaselineTs: initialBaselineTs)
+    }
+
+    private func startInternal(hasExplicitBaseline: Bool, initialBaselineTs: Int64?) {
+        stop(notifyPeers: false)
+        syncBaselineTs = initialBaselineTs
         // 单一 3 秒定时心跳 + 超时清理
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -133,24 +150,36 @@ public actor RoomSyncEngine {
             }
         }
         // 进房后等待收集心跳并自动发起最近 10 分钟 / 100 条历史同步
+        let initialWait = self.syncInitialWaitMs
         syncTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(Self.syncInitialWaitMs))
-            guard !Task.isCancelled, let self else { return }
+            guard let self else { return }
+            if !hasExplicitBaseline {
+                await self.snapshotBaselineIfNeeded()
+            }
+            try? await Task.sleep(for: .milliseconds(initialWait))
+            guard !Task.isCancelled else { return }
             await self.performAutoSync()
         }
     }
 
-    public func stop() {
+    private func snapshotBaselineIfNeeded() async {
+        syncBaselineTs = await getLatestLocalTs()
+    }
+
+    public func stop(notifyPeers: Bool = true) {
         heartbeatTask?.cancel()
         heartbeatTask = nil
         syncTask?.cancel()
         syncTask = nil
         activeSyncReqId = nil
         receivedSyncResponseForActiveReq = false
+        syncBaselineTs = nil
         peers.removeAll()
-        let snapshot = peers
-        let callback = onPeersChanged
-        Task { await callback(snapshot) }
+        if notifyPeers {
+            let snapshot = peers
+            let callback = onPeersChanged
+            Task { await callback(snapshot) }
+        }
     }
 
     public func sendPresenceBeacon() async {
@@ -316,7 +345,7 @@ public actor RoomSyncEngine {
         let cleanLiveStream: String? = {
             guard let stream = data.liveStream else { return nil }
             let trimmed = stream.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : stream
+            return trimmed.isEmpty ? nil : trimmed
         }()
         peers[packet.uid] = PeerState(
             uid: packet.uid,
@@ -368,8 +397,23 @@ public actor RoomSyncEngine {
         if res.reqId == activeSyncReqId {
             receivedSyncResponseForActiveReq = true
         }
-        if !res.items.isEmpty {
-            await onSyncedMessagesReceived(res.items)
+        let sanitizedItems = res.items.compactMap { item -> ChatItem? in
+            let cleanId = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanType = item.type.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanId.isEmpty, !cleanType.isEmpty else { return nil }
+            let clampedAvatar = min(max(item.avatar, 0), AvatarSpec.maxAvatarId)
+            return ChatItem(
+                id: item.id,
+                uid: item.uid,
+                ts: item.ts,
+                name: item.name,
+                avatar: clampedAvatar,
+                type: item.type,
+                body: item.body
+            )
+        }
+        if !sanitizedItems.isEmpty {
+            await onSyncedMessagesReceived(sanitizedItems)
         }
     }
 
@@ -393,8 +437,7 @@ public actor RoomSyncEngine {
 
             let now = clockMs()
             let windowFloor = now - Self.syncWindowMs - Self.syncClockSkewMs
-            let latestTs = await getLatestLocalTs() ?? 0
-            let sinceTs = max(latestTs, windowFloor)
+            let sinceTs = max(syncBaselineTs ?? 0, windowFloor)
 
             let reqData = SyncReqData(
                 reqId: reqId,
@@ -413,7 +456,7 @@ public actor RoomSyncEngine {
                 await sender.enqueue(reqPacket, priority: .normal)
             }
 
-            try? await Task.sleep(for: .milliseconds(Self.syncRetryTimeoutMs))
+            try? await Task.sleep(for: .milliseconds(syncRetryTimeoutMs))
             if receivedSyncResponseForActiveReq {
                 return
             }

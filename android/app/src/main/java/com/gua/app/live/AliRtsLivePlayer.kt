@@ -19,6 +19,7 @@ class AliRtsLivePlayer(
 ) : LiveStreamPlayer {
 
     private var attachedSurface: Surface? = null
+    @Volatile private var listener: LiveStreamListener? = null
 
     private val player: AliPlayer = AliPlayerFactory.createAliPlayer(context.applicationContext).apply {
         val config = config
@@ -35,13 +36,19 @@ class AliRtsLivePlayer(
         }
         setOnRenderingStartListener {
             Log.i(TAG, "onRenderingStart")
+            listener?.onPlaybackStarted()
         }
         setOnVideoSizeChangedListener { width, height ->
             Log.i(TAG, "onVideoSizeChanged ${width}x${height}")
         }
         setOnErrorListener { errorInfo ->
             Log.e(TAG, "onError code=${errorInfo.code} msg=${errorInfo.msg}")
+            listener?.onPlaybackError()
         }
+    }
+
+    override fun setListener(listener: LiveStreamListener?) {
+        this.listener = listener
     }
 
     override fun attachSurface(surface: Surface?) {
@@ -67,7 +74,6 @@ class AliRtsLivePlayer(
         val source = UrlSource().apply { uri = url }
         player.setDataSource(source)
         player.prepare()
-        player.start()
     }
 
     override fun stop() {
@@ -83,7 +89,12 @@ class AliRtsLivePlayer(
     }
 
     override fun release() {
+        listener = null
         attachedSurface = null
+        player.setOnPreparedListener(null)
+        player.setOnRenderingStartListener(null)
+        player.setOnVideoSizeChangedListener(null)
+        player.setOnErrorListener(null)
         player.stop()
         player.setSurface(null)
         player.release()

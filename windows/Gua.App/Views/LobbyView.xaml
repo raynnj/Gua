@@ -75,6 +75,7 @@
                         CornerRadius="12"
                         Background="{StaticResource GuaSurfaceBrush}"
                         BorderBrush="{StaticResource GuaBorderBrush}"
+                        TextChanged="OnRoomIdTextChanged"
                         KeyDown="OnRoomInputKeyDown" />
                     <Button
                         Grid.Column="1"

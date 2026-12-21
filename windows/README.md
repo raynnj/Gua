@@ -1,6 +1,6 @@
 # Gua Windows 11 原生客户端 (.NET 10 + WinUI 3 + C++ NativeBridge)
 
-基于 **C# 14 / .NET 10 (LTS) + WinUI 3 (Windows App SDK 1.8)** 与 **C++20 `Gua.NativeBridge.dll`** 实现的 Windows 11 x64 原生客户端，主打超低延时观看（支持 OBS eRTMP H.265/H.264 推流 + 阿里云原生 RTS `artc://` 亚秒级拉流 + D3D11VA 硬件解码）以及与 Android / iOS / macOS 端 100% 协议互通。
+基于 **C# 14 / .NET 10 (LTS) + WinUI 3 (Windows App SDK 1.8)** 与 **C++17 `Gua.NativeBridge.dll`** 实现的 Windows 11 x64 原生客户端，主打超低延时观看（支持 OBS eRTMP H.265/H.264 推流 + 阿里云原生 RTS `artc://` 亚秒级拉流 + D3D11VA 硬件解码）以及与 Android / iOS / macOS 端 100% 协议互通。
 
 安装程序已内置 **.NET 10 Runtime + Windows App SDK Runtime + VC++ x64 运行库 + 全部音视频动态库**，全新 Windows 11 电脑双击安装即可使用，无需预装任何运行环境。
 
@@ -11,12 +11,12 @@ windows/
 ├── Gua.Windows.sln           # Visual Studio 解决方案
 ├── Gua.Core/                 # 纯 C# 14 / .NET 10 核心层（签名、协议编解码、限速队列、历史同步、SQLite、OSS 上传）
 ├── Gua.Core.Tests/           # xUnit 单元测试（可在 Windows / Linux / macOS 直接运行）
-├── Gua.NativeBridge/         # C++20 x64 原生桥接 DLL（ARTC 语音/DataChannel + Native RTS + FFmpeg D3D11VA + WASAPI）
+├── Gua.NativeBridge/         # C++17 x64 原生桥接 DLL（ARTC 语音/DataChannel + Native RTS + FFmpeg D3D11VA + WASAPI）
 ├── Gua.App/                  # WinUI 3 桌面应用（Windows App SDK 1.8，面向 Windows 11 x64）
 ├── installer/
 │   └── Gua.iss               # Inno Setup 6 单文件安装程序脚本（输出 Gua-v*-win11-x64-setup.exe）
 ├── scripts/
-│   ├── fetch-third-party.ps1 # 自动匿名拉取 ARTC 7.6.0、Native RTS 2.5.0 与 FFmpeg 7.1 共享库
+│   ├── fetch-third-party.ps1 # 自动匿名拉取 ARTC 7.6.0、Native RTS 2.5.0 与 FFmpeg 8.1 共享库
 │   └── copy-vc-redist.ps1    # 打包期自动补齐 x64 VC++ CRT 运行库 DLL
 └── local.secrets.props.example
 ```
@@ -55,7 +55,7 @@ Copy-Item windows\local.secrets.props.example windows\local.secrets.props
 默认拉取内容：
 - **阿里云 Windows ARTC SDK `v7.6.0`**（`AliVCSDK_ARTC-7.6.0.zip`）
 - **阿里云 Windows Native RTS SDK `v2.5.0`**（`Windows_rts_sdk_version2.5.0_date22.0901.zip`）
-- **FFmpeg 7.1 LGPL 共享库**（仅保留 `avcodec` / `avutil` / `swscale` / `swresample` 4 个 DLL）
+- **FFmpeg 8.1 LGPL 共享库**（仅保留 `avcodec` / `avutil` / `swscale` / `swresample` 4 个 DLL）
 
 ### 4. 编译并生成安装包
 

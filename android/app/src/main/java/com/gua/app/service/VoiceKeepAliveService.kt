@@ -45,19 +45,33 @@ class VoiceKeepAliveService : Service() {
                 val micMuted = intent?.getBooleanExtra(EXTRA_MIC_MUTED, false) ?: false
                 ensureChannel()
                 val notification = buildNotification(roomCode, micMuted)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                } catch (_: SecurityException) {
+                    stopSelf()
+                } catch (_: IllegalStateException) {
+                    // Android 12+ ForegroundServiceStartNotAllowedException 继承自 IllegalStateException
+                    stopSelf()
                 }
             }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        onLeaveRoomAction?.invoke()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun ensureChannel() {
@@ -129,11 +143,19 @@ class VoiceKeepAliveService : Service() {
                 putExtra(EXTRA_ROOM_CODE, roomCode)
                 putExtra(EXTRA_MIC_MUTED, micMuted)
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (_: SecurityException) {
+                // 缺少前台服务权限时静默降级，不崩溃
+            } catch (_: IllegalStateException) {
+                // 后台启动受限时静默降级，不崩溃
+            }
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, VoiceKeepAliveService::class.java))
+            runCatching {
+                context.stopService(Intent(context, VoiceKeepAliveService::class.java))
+            }
         }
     }
 }

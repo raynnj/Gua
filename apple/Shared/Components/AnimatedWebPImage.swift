@@ -13,6 +13,7 @@ final class DecodedAnimatedFrames: @unchecked Sendable {
     let frames: [CGImage]
     let durations: [Double]
     let totalDuration: Double
+    let estimatedCostBytes: Int
     #if os(iOS)
     let uiImage: UIImage?
     #endif
@@ -21,6 +22,12 @@ final class DecodedAnimatedFrames: @unchecked Sendable {
         self.frames = frames
         self.durations = durations
         self.totalDuration = max(durations.reduce(0, +), 0.1)
+        self.estimatedCostBytes = max(
+            1,
+            frames.reduce(0) { acc, cg in
+                acc + cg.bytesPerRow * cg.height
+            }
+        )
         #if os(iOS)
         if frames.count <= 1 {
             self.uiImage = frames.first.map { UIImage(cgImage: $0) }
@@ -48,10 +55,12 @@ final class DecodedAnimatedFrames: @unchecked Sendable {
 
 final class AnimatedImageCache: @unchecked Sendable {
     static let shared = AnimatedImageCache()
+    private static let emojiMaxPixelSize: CGFloat = 128
     private let cache = NSCache<NSString, DecodedAnimatedFrames>()
 
     private init() {
         cache.countLimit = 128
+        cache.totalCostLimit = 64 * 1024 * 1024
     }
 
     func get(forKey key: String) -> DecodedAnimatedFrames? {
@@ -59,22 +68,29 @@ final class AnimatedImageCache: @unchecked Sendable {
     }
 
     func set(_ value: DecodedAnimatedFrames, forKey key: String) {
-        cache.setObject(value, forKey: key as NSString)
+        cache.setObject(value, forKey: key as NSString, cost: value.estimatedCostBytes)
     }
 
-    func decodeBundledEmoji(code: String) -> DecodedAnimatedFrames? {
+    func cachedBundledEmoji(code: String) -> DecodedAnimatedFrames? {
+        get(forKey: "emoji:\(code)")
+    }
+
+    func loadBundledEmojiAsync(code: String) async -> DecodedAnimatedFrames? {
         let key = "emoji:\(code)"
         if let cached = get(forKey: key) {
             return cached
         }
-        let url = Bundle.main.url(forResource: code, withExtension: "webp", subdirectory: "Emojis")
-            ?? Bundle.main.url(forResource: code, withExtension: "webp")
-        guard let url, let data = try? Data(contentsOf: url),
-              let decoded = Self.decodeFrames(from: data) else {
-            return nil
-        }
-        set(decoded, forKey: key)
-        return decoded
+        return await Task.detached(priority: .userInitiated) { [weak self] in
+            let url = Bundle.main.url(forResource: code, withExtension: "webp", subdirectory: "Emojis")
+                ?? Bundle.main.url(forResource: code, withExtension: "webp")
+            guard let url,
+                  let data = try? Data(contentsOf: url),
+                  let decoded = Self.decodeFrames(from: data, maxPixelSize: Self.emojiMaxPixelSize) else {
+                return nil
+            }
+            self?.set(decoded, forKey: key)
+            return decoded
+        }.value
     }
 
     static func decodeFrames(from data: Data, maxPixelSize: CGFloat? = nil) -> DecodedAnimatedFrames? {
@@ -203,28 +219,48 @@ private struct CrossPlatformAnimatedImageView: View {
     }
 }
 
-/// 本地 68 套动图 WebP 表情组件（iOS + macOS 通用）。
+/// 本地 68 套动图 WebP 表情组件（iOS + macOS 通用，异步后台解码，不阻塞主线程）。
 public struct CustomEmojiIconView: View {
     public let code: String
     public let size: CGFloat
 
+    @State private var decoded: DecodedAnimatedFrames?
+    @State private var loadFailed = false
+
     public init(code: String, size: CGFloat) {
         self.code = code
         self.size = size
+        self._decoded = State(initialValue: AnimatedImageCache.shared.cachedBundledEmoji(code: code))
     }
 
     public var body: some View {
-        let decoded = AnimatedImageCache.shared.decodeBundledEmoji(code: code)
         Group {
             if let decoded {
                 CrossPlatformAnimatedImageView(decoded: decoded, fillMode: .fit)
-            } else {
+            } else if loadFailed {
                 Text("::\(code)::")
                     .font(.caption2)
                     .foregroundStyle(GuaColors.textSecondary)
+            } else {
+                Color.clear
             }
         }
         .frame(width: size, height: size)
+        .task(id: code) {
+            if let cached = AnimatedImageCache.shared.cachedBundledEmoji(code: code) {
+                decoded = cached
+                loadFailed = false
+                return
+            }
+            let loaded = await AnimatedImageCache.shared.loadBundledEmojiAsync(code: code)
+            guard !Task.isCancelled else { return }
+            if let loaded {
+                decoded = loaded
+                loadFailed = false
+            } else {
+                loadFailed = true
+            }
+        }
     }
 }
 

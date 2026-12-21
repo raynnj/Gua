@@ -124,10 +124,13 @@ fun ObsStreamSheet(
                     onToggleBroadcast()
                     onDismiss()
                 },
+                enabled = credentials != null || isBroadcasting,
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (isBroadcasting) GuaColors.LiveRed else GuaColors.Accent,
-                    contentColor = Color.White
+                    contentColor = Color.White,
+                    disabledContainerColor = GuaColors.Elevated,
+                    disabledContentColor = GuaColors.TextSecondary
                 ),
                 modifier = Modifier.fillMaxWidth()
             ) {

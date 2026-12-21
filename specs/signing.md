@@ -1,6 +1,6 @@
 # 阿里云签名算法规范与跨端测试向量
 
-Android（Kotlin）、Web（TypeScript）、iOS（Swift）三端必须严格遵守本算法并通过相同测试向量，确保同一房间内 ARTC 入会与 RTS/WHIP 推拉流 100% 互通。
+Android（Kotlin）、Windows（C#）、iOS / macOS（Swift）四端必须严格遵守本算法并通过相同测试向量，确保同一房间内 ARTC 入会与 RTS/WHIP 推拉流 100% 互通。
 
 ---
 

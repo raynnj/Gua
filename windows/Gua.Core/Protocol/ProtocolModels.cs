@@ -52,8 +52,8 @@ public sealed record FileBody(
     [property: JsonPropertyName("kind")] string Kind,
     [property: JsonPropertyName("url")] string Url,
     [property: JsonPropertyName("fileName")] string FileName,
-    [property: JsonPropertyName("mime")] string Mime,
-    [property: JsonPropertyName("size")] long Size,
+    [property: JsonPropertyName("mime")] string? Mime = null,
+    [property: JsonPropertyName("size")] long Size = 0,
     [property: JsonPropertyName("w")] int? W = null,
     [property: JsonPropertyName("h")] int? H = null,
     [property: JsonPropertyName("dur")] int? Dur = null);

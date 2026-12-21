@@ -14,9 +14,16 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
     private weak var listener: (any RtcVoiceListener)?
     private var savedVoiceVolume: Int = 100
     private var isDeafened: Bool = false
+    #if os(iOS)
+    private var interruptionObserver: NSObjectProtocol?
+    #endif
 
     public override init() {
         super.init()
+    }
+
+    deinit {
+        stopObservingAudioInterruptions()
     }
 
     public func joinRoom(
@@ -34,6 +41,7 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
         lock.unlock()
 
         configureAudioSessionForVoiceAndMedia()
+        startObservingAudioInterruptions()
 
         let rtc = ensureEngine()
         // 必须在入会前设置音频模式与场景：固定高音质音乐场景 + 通信模式
@@ -60,6 +68,7 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
         let ret = rtc.joinChannel(base64Token, channelId: nil, userId: nil, name: displayName) { [weak self] errCode, _, _, _ in
             guard let self else { return }
             if errCode != 0 {
+                self.stopObservingAudioInterruptions()
                 self.deactivateAudioSession()
             }
             let target = self.currentListener()
@@ -69,6 +78,7 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
             )
         }
         if ret != 0 {
+            stopObservingAudioInterruptions()
             deactivateAudioSession()
             listener.onJoinResult(success: false, errorMessage: "进入语音房间失败，请稍后重试")
         }
@@ -80,6 +90,7 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
         listener = nil
         lock.unlock()
 
+        stopObservingAudioInterruptions()
         rtc?.leaveChannel()
         deactivateAudioSession()
     }
@@ -124,6 +135,7 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
         listener = nil
         lock.unlock()
 
+        stopObservingAudioInterruptions()
         if rtc != nil {
             rtc?.leaveChannel()
             AliRtcEngine.destroy()
@@ -182,6 +194,58 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
         #endif
     }
 
+    private func startObservingAudioInterruptions() {
+        #if os(iOS)
+        lock.lock()
+        let alreadyObserving = interruptionObserver != nil
+        lock.unlock()
+        guard !alreadyObserving else { return }
+
+        let observer = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] notification in
+            guard let self,
+                  let userInfo = notification.userInfo,
+                  let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
+                return
+            }
+            if type == .ended {
+                self.handleAudioInterruptionEnded()
+            }
+        }
+
+        lock.lock()
+        if interruptionObserver == nil {
+            interruptionObserver = observer
+        } else {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        lock.unlock()
+        #endif
+    }
+
+    private func stopObservingAudioInterruptions() {
+        #if os(iOS)
+        lock.lock()
+        let observer = interruptionObserver
+        interruptionObserver = nil
+        lock.unlock()
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        #endif
+    }
+
+    private func handleAudioInterruptionEnded() {
+        #if os(iOS)
+        guard currentEngine() != nil, currentListener() != nil else { return }
+        configureAudioSessionForVoiceAndMedia()
+        #endif
+    }
+
     // MARK: - AliRtcEngineDelegate
 
     public func onRemoteUserOffLineNotify(_ uid: String, offlineReason reason: AliRtcUserOfflineReason) {
@@ -197,25 +261,39 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
     }
 
     public func onAudioVolumeCallback(_ array: [AliRtcUserVolumeInfo]?, totalVolume: Int32) {
-        guard let speakers = array, !speakers.isEmpty else { return }
         var localSpeaking = false
         var remoteSpeaking: Set<String> = []
-        for item in speakers {
-            let active = item.speech_state || item.volume > 20
-            guard active else { continue }
-            switch item.uid {
-            case "0":
-                localSpeaking = true
-            case "1", "":
-                break
-            default:
-                remoteSpeaking.insert(item.uid)
+        if let speakers = array {
+            for item in speakers {
+                let active = item.speech_state || item.volume > 20
+                guard active else { continue }
+                switch item.uid {
+                case "0":
+                    localSpeaking = true
+                case "1", "":
+                    break
+                default:
+                    remoteSpeaking.insert(item.uid)
+                }
             }
         }
         currentListener()?.onSpeakingUsersChanged(
             speakingUids: remoteSpeaking,
             localSpeaking: localSpeaking
         )
+    }
+
+    public func onConnectionStatusChange(
+        _ status: AliRtcConnectionStatus,
+        reason: AliRtcConnectionStatusChangeReason
+    ) {
+        if status == .failed {
+            currentListener()?.onConnectionLost(reason: "语音连接已断开")
+        }
+    }
+
+    public func onBye(_ code: Int32) {
+        currentListener()?.onConnectionLost(reason: "语音连接已断开")
     }
 
     #if os(macOS)

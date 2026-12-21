@@ -60,8 +60,24 @@ public enum GuaFormatters {
 
     public static func timeHHmm(tsMs: Int64) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0)
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
+        return LockedHHmmFormatter.shared.string(from: date)
+    }
+}
+
+private final class LockedHHmmFormatter: @unchecked Sendable {
+    static let shared = LockedHHmmFormatter()
+    private let lock = NSLock()
+    private let formatter: DateFormatter
+
+    private init() {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        self.formatter = f
+    }
+
+    func string(from date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
         return formatter.string(from: date)
     }
 }

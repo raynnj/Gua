@@ -25,7 +25,6 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>14.0</LangVersion>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Version>0.1.0</Version>
   </PropertyGroup>
 
@@ -105,18 +104,30 @@
   <Target Name="GenerateBuildCloudConfig" BeforeTargets="MarkupCompilePass1;CoreCompile">
     <PropertyGroup>
       <_GeneratedConfigFile>$(IntermediateOutputPath)BuildCloudConfig.g.cs</_GeneratedConfigFile>
-      <_ArtcAppId>$([System.String]::Copy('$(GUA_ARTC_APP_ID)').Replace('\','\\').Replace('"','\"'))</_ArtcAppId>
-      <_ArtcAppKey>$([System.String]::Copy('$(GUA_ARTC_APP_KEY)').Replace('\','\\').Replace('"','\"'))</_ArtcAppKey>
-      <_LivePush>$([System.String]::Copy('$(GUA_LIVE_PUSH_DOMAIN)').Replace('\','\\').Replace('"','\"'))</_LivePush>
-      <_LivePlay>$([System.String]::Copy('$(GUA_LIVE_PLAY_DOMAIN)').Replace('\','\\').Replace('"','\"'))</_LivePlay>
-      <_LiveApp>$([System.String]::Copy('$(GUA_LIVE_APP_NAME)').Replace('\','\\').Replace('"','\"'))</_LiveApp>
-      <_LiveApp Condition="'$(_LiveApp)' == ''">gua</_LiveApp>
-      <_LiveKey>$([System.String]::Copy('$(GUA_LIVE_AUTH_KEY)').Replace('\','\\').Replace('"','\"'))</_LiveKey>
-      <_OssEndpoint>$([System.String]::Copy('$(GUA_OSS_ENDPOINT)').Replace('\','\\').Replace('"','\"'))</_OssEndpoint>
-      <_OssBucket>$([System.String]::Copy('$(GUA_OSS_BUCKET)').Replace('\','\\').Replace('"','\"'))</_OssBucket>
-      <_OssAk>$([System.String]::Copy('$(GUA_OSS_ACCESS_KEY_ID)').Replace('\','\\').Replace('"','\"'))</_OssAk>
-      <_OssSk>$([System.String]::Copy('$(GUA_OSS_ACCESS_KEY_SECRET)').Replace('\','\\').Replace('"','\"'))</_OssSk>
-      <_OssPublic>$([System.String]::Copy('$(GUA_OSS_PUBLIC_BASE_URL)').Replace('\','\\').Replace('"','\"'))</_OssPublic>
+      <_RawArtcAppId>$(GUA_ARTC_APP_ID)</_RawArtcAppId>
+      <_RawArtcAppKey>$(GUA_ARTC_APP_KEY)</_RawArtcAppKey>
+      <_RawLivePush>$(GUA_LIVE_PUSH_DOMAIN)</_RawLivePush>
+      <_RawLivePlay>$(GUA_LIVE_PLAY_DOMAIN)</_RawLivePlay>
+      <_RawLiveApp>$(GUA_LIVE_APP_NAME)</_RawLiveApp>
+      <_RawLiveApp Condition="'$(_RawLiveApp)' == ''">gua</_RawLiveApp>
+      <_RawLiveKey>$(GUA_LIVE_AUTH_KEY)</_RawLiveKey>
+      <_RawOssEndpoint>$(GUA_OSS_ENDPOINT)</_RawOssEndpoint>
+      <_RawOssBucket>$(GUA_OSS_BUCKET)</_RawOssBucket>
+      <_RawOssAk>$(GUA_OSS_ACCESS_KEY_ID)</_RawOssAk>
+      <_RawOssSk>$(GUA_OSS_ACCESS_KEY_SECRET)</_RawOssSk>
+      <_RawOssPublic>$(GUA_OSS_PUBLIC_BASE_URL)</_RawOssPublic>
+
+      <_ArtcAppId>$([MSBuild]::Escape($(_RawArtcAppId.Replace('\', '\\').Replace('"', '\"').Replace('&#13;', '').Replace('&#10;', ''))))</_ArtcAppId>
+      <_ArtcAppKey>$([MSBuild]::Escape($(_RawArtcAppKey.Replace('\', '\\').Replace('"', '\"').Replace('&#13;', '').Replace('&#10;', ''))))</_ArtcAppKey>
+      <_LivePush>$([MSBuild]::Escape($(_RawLivePush.Replace('\', '\\').Replace('"', '\"').Replace('&#13;', '').Replace('&#10;', ''))))</_LivePush>
+      <_LivePlay>$([MSBuild]::Escape($(_RawLivePlay.Replace('\', '\\').Replace('"', '\"').Replace('&#13;', '').Replace('&#10;', ''))))</_LivePlay>
+      <_LiveApp>$([MSBuild]::Escape($(_RawLiveApp.Replace('\', '\\').Replace('"', '\"').Replace('&#13;', '').Replace('&#10;', ''))))</_LiveApp>
+      <_LiveKey>$([MSBuild]::Escape($(_RawLiveKey.Replace('\', '\\').Replace('"', '\"').Replace('&#13;', '').Replace('&#10;', ''))))</_LiveKey>
+      <_OssEndpoint>$([MSBuild]::Escape($(_RawOssEndpoint.Replace('\', '\\').Replace('"', '\"').Replace('&#13;', '').Replace('&#10;', ''))))</_OssEndpoint>
+      <_OssBucket>$([MSBuild]::Escape($(_RawOssBucket.Replace('\', '\\').Replace('"', '\"').Replace('&#13;', '').Replace('&#10;', ''))))</_OssBucket>
+      <_OssAk>$([MSBuild]::Escape($(_RawOssAk.Replace('\', '\\').Replace('"', '\"').Replace('&#13;', '').Replace('&#10;', ''))))</_OssAk>
+      <_OssSk>$([MSBuild]::Escape($(_RawOssSk.Replace('\', '\\').Replace('"', '\"').Replace('&#13;', '').Replace('&#10;', ''))))</_OssSk>
+      <_OssPublic>$([MSBuild]::Escape($(_RawOssPublic.Replace('\', '\\').Replace('"', '\"').Replace('&#13;', '').Replace('&#10;', ''))))</_OssPublic>
     </PropertyGroup>
     <ItemGroup>
       <_ConfigLines Include="// &lt;auto-generated /&gt;" />
@@ -138,7 +149,7 @@
       <_ConfigLines Include="        OssPublicBaseUrl: &quot;$(_OssPublic)&quot;)%3B" />
       <_ConfigLines Include="}" />
     </ItemGroup>
-    <WriteLinesToFile File="$(_GeneratedConfigFile)" Lines="@(_ConfigLines)" Overwrite="true" Encoding="UTF-8" />
+    <WriteLinesToFile File="$(_GeneratedConfigFile)" Lines="@(_ConfigLines)" Overwrite="true" WriteOnlyWhenDifferent="true" Encoding="UTF-8" />
     <ItemGroup>
       <Compile Remove="$(_GeneratedConfigFile)" />
       <Compile Include="$(_GeneratedConfigFile)" />

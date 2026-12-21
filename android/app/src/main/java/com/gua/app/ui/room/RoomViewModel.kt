@@ -32,6 +32,7 @@ import com.gua.app.core.signing.ErtmpPushTarget
 import com.gua.app.core.storage.LocalMessageEntity
 import com.gua.app.core.storage.UserProfile
 import com.gua.app.live.AliRtsLivePlayer
+import com.gua.app.live.LiveStreamListener
 import com.gua.app.live.LiveStreamPlayer
 import com.gua.app.rtc.AliRtcVoiceEngine
 import com.gua.app.rtc.NoOpRtcVoiceEngine
@@ -40,8 +41,11 @@ import com.gua.app.rtc.RtcVoiceListener
 import com.gua.app.service.VoiceKeepAliveService
 import com.gua.app.ui.components.VoiceMemberUi
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +54,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+
+enum class VoiceConnectionState {
+    CONNECTING,
+    RECONNECTING,
+    CONNECTED,
+    FAILED
+}
 
 data class BroadcastCredentials(
     val ertmp: ErtmpPushTarget,
@@ -66,12 +77,14 @@ data class GuaUiState(
         voiceVolume = 100
     ),
     val currentRoomCode: String? = null,
+    val voiceConnectionState: VoiceConnectionState = VoiceConnectionState.CONNECTING,
     val micEnabled: Boolean = true,
     val deafened: Boolean = false,
     val localSpeaking: Boolean = false,
     val isBroadcastingLive: Boolean = false,
     val watchingStream: String? = null,
     val watchingHostName: String = "",
+    val livePlaybackError: Boolean = false,
     val liveMuted: Boolean = false,
     val isLandscapeFullscreen: Boolean = false,
     val danmakuEnabled: Boolean = true,
@@ -83,6 +96,36 @@ data class GuaUiState(
     val toastMessage: String? = null
 )
 
+/**
+ * 增量合并聊天消息：按 id 去重并按 (ts ASC, id ASC) 稳定排序。
+ */
+internal fun mergeMessagesInOrder(
+    existing: List<ChatItem>,
+    incoming: List<ChatItem>
+): List<ChatItem> {
+    if (incoming.isEmpty()) return existing
+    val seenIds = HashSet<String>(existing.size + incoming.size)
+    val merged = ArrayList<ChatItem>(existing.size + incoming.size)
+    for (item in existing) {
+        if (seenIds.add(item.id)) {
+            merged.add(item)
+        }
+    }
+    var addedAny = false
+    for (item in incoming) {
+        if (seenIds.add(item.id)) {
+            merged.add(item)
+            addedAny = true
+        }
+    }
+    if (!addedAny) return existing
+    merged.sortWith(compareBy<ChatItem>({ it.ts }, { it.id }))
+    return merged
+}
+
+private fun Char.isAsciiRoomChar(): Boolean =
+    this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9' || this == '-' || this == '_'
+
 class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as GuaApplication
@@ -91,6 +134,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private val messageDao = app.database.messageDao()
     private val ossUploader = app.ossUploader
     private val codec = JsonPacketCodec()
+    private val ioCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _uiState = MutableStateFlow(GuaUiState())
     val uiState: StateFlow<GuaUiState> = _uiState.asStateFlow()
@@ -100,31 +144,89 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private var sender: DataChannelSender? = null
     private var syncEngine: RoomSyncEngine? = null
 
-    private var messagesJob: Job? = null
     private var peersJob: Job? = null
     private var uploadJob: Job? = null
+    private var voiceRetryJob: Job? = null
+    private var nicknamePersistJob: Job? = null
+    private var liveVolumePersistJob: Job? = null
+    private var voiceVolumePersistJob: Job? = null
+
+    private var pendingNickname: String? = null
+    private var pendingLiveVolume: Float? = null
+    private var pendingVoiceVolume: Int? = null
+    private var pendingRoomToJoin: String? = null
+
     private var joinedAtMs: Long = 0L
+    private var initialSyncBaselineTs: Long? = null
+    private var voiceRetryAttempt: Int = 0
     private var currentSurface: Surface? = null
-    private var lastNonZeroLiveVolume: Float = 0.65f
     @Volatile private var roomSessionSeq: Int = 0
 
     init {
         viewModelScope.launch {
             prefs.ensureUid()
-            prefs.profileFlow.collect { profile ->
-                if (profile.liveVolume > 0f) {
-                    lastNonZeroLiveVolume = profile.liveVolume
+            prefs.profileFlow.collect { stored ->
+                val effectiveNickname = if (nicknamePersistJob?.isActive == true) {
+                    pendingNickname ?: stored.nickname
+                } else {
+                    stored.nickname
                 }
-                _uiState.update { it.copy(profile = profile) }
+                val effectiveLiveVol = if (liveVolumePersistJob?.isActive == true) {
+                    pendingLiveVolume ?: stored.liveVolume
+                } else {
+                    stored.liveVolume
+                }
+                val effectiveVoiceVol = if (voiceVolumePersistJob?.isActive == true) {
+                    pendingVoiceVolume ?: stored.voiceVolume
+                } else {
+                    stored.voiceVolume
+                }
+                val mergedProfile = stored.copy(
+                    nickname = effectiveNickname,
+                    liveVolume = effectiveLiveVol,
+                    voiceVolume = effectiveVoiceVol
+                )
+                _uiState.update { it.copy(profile = mergedProfile) }
                 refreshMembersUi()
             }
         }
-        VoiceKeepAliveService.onToggleMicAction = { toggleMic() }
-        VoiceKeepAliveService.onLeaveRoomAction = { leaveRoom() }
+        VoiceKeepAliveService.onToggleMicAction = {
+            viewModelScope.launch { toggleMic() }
+        }
+        VoiceKeepAliveService.onLeaveRoomAction = {
+            viewModelScope.launch { leaveRoom() }
+        }
     }
 
+    fun setPendingRoomToJoin(roomCode: String?) {
+        pendingRoomToJoin = roomCode
+    }
+
+    fun consumePendingRoomToJoin(): String? = pendingRoomToJoin.also { pendingRoomToJoin = null }
+
     fun updateNickname(name: String) {
-        viewModelScope.launch { prefs.updateNickname(name) }
+        val clean = name.trim().take(16)
+        pendingNickname = clean.ifEmpty { null }
+        if (clean.isNotEmpty()) {
+            _uiState.update { it.copy(profile = it.profile.copy(nickname = clean)) }
+        }
+        nicknamePersistJob?.cancel()
+        nicknamePersistJob = viewModelScope.launch {
+            delay(PREF_PERSIST_DEBOUNCE_MS)
+            val target = pendingNickname ?: return@launch
+            prefs.updateNickname(target)
+        }
+    }
+
+    private suspend fun flushPendingNicknameSave() {
+        nicknamePersistJob?.cancel()
+        nicknamePersistJob = null
+        val target = pendingNickname?.trim()?.take(16)
+        pendingNickname = null
+        if (!target.isNullOrEmpty()) {
+            prefs.updateNickname(target)
+            _uiState.update { it.copy(profile = it.profile.copy(nickname = target)) }
+        }
     }
 
     fun updateAvatarId(avatarId: Int) {
@@ -161,162 +263,339 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun enterRoom(roomCode: String) {
-        val cleanRoom = roomCode.trim()
+        val cleanRoom = roomCode.trim().filter { it.isAsciiRoomChar() }.take(32)
         if (cleanRoom.isEmpty()) return
 
         if (_uiState.value.currentRoomCode != null || rtcEngine != null || syncEngine != null) {
             leaveRoom()
         }
         val sessionSeq = ++roomSessionSeq
+        initialSyncBaselineTs = null
+        voiceRetryAttempt = 0
+
+        _uiState.update {
+            it.copy(
+                currentRoomCode = cleanRoom,
+                voiceConnectionState = VoiceConnectionState.CONNECTING,
+                micEnabled = it.profile.joinMicEnabled,
+                deafened = false,
+                localSpeaking = false,
+                isBroadcastingLive = false,
+                watchingStream = null,
+                watchingHostName = "",
+                livePlaybackError = false,
+                isLandscapeFullscreen = false,
+                messages = emptyList(),
+                danmakuQueue = emptyList()
+            )
+        }
 
         viewModelScope.launch {
+            flushPendingNicknameSave()
             val uid = prefs.ensureUid()
             if (roomSessionSeq != sessionSeq) return@launch
-            val profile = _uiState.value.profile.copy(uid = uid)
+
+            val safeNickname = _uiState.value.profile.nickname.trim().ifBlank { "好友" }
+            val profile = _uiState.value.profile.copy(uid = uid, nickname = safeNickname)
+
+            // 进房时在 IO 线程一次性加载本地历史并快照基线时间戳（早于任何实时消息入列）
+            val (loadedMessages, baselineTs) = withContext(Dispatchers.IO) {
+                val entities = runCatching { messageDao.loadRoomMessages(cleanRoom) }.getOrDefault(emptyList())
+                val decoded = entities.mapNotNull { entity ->
+                    runCatching { entity.toChatItem() }.getOrNull()
+                }
+                val latestTs = runCatching { messageDao.getLatestTimestamp(cleanRoom) }.getOrNull()
+                decoded to latestTs
+            }
+            if (roomSessionSeq != sessionSeq) return@launch
+
+            initialSyncBaselineTs = baselineTs
             joinedAtMs = System.currentTimeMillis()
-
-            val engine = if (config.isArtcConfigured) {
-                AliRtcVoiceEngine(app)
-            } else {
-                NoOpRtcVoiceEngine()
+            _uiState.update { cur ->
+                cur.copy(
+                    profile = profile,
+                    messages = mergeMessagesInOrder(cur.messages, loadedMessages)
+                )
             }
-            rtcEngine = engine
+            refreshMembersUi()
 
-            val dcSender = DataChannelSender(codec = codec) { bytes ->
-                engine.sendDataChannelMessage(bytes)
-            }
-            dcSender.start(viewModelScope)
-            sender = dcSender
+            startVoiceSession(cleanRoom, sessionSeq, resetRetryCount = true)
+        }
+    }
 
-            val sync = RoomSyncEngine(
-                myUid = uid,
-                sender = dcSender,
-                codec = codec,
-                selfPresenceProvider = {
-                    val cur = _uiState.value
-                    PresenceData(
-                        name = cur.profile.nickname,
-                        avatar = cur.profile.avatarId,
-                        joinedAt = joinedAtMs,
-                        liveStream = if (cur.isBroadcastingLive) uid else null
-                    )
-                },
-                queryLocalHistory = { sinceTs, limit ->
-                    messageDao.queryRecent(cleanRoom, sinceTs, limit).map { it.toChatItem() }
-                },
-                getLatestLocalTs = { messageDao.getLatestTimestamp(cleanRoom) },
-                onChatMessageReceived = { item ->
-                    if (roomSessionSeq != sessionSeq) return@RoomSyncEngine
-                    messageDao.insert(LocalMessageEntity.fromChatItem(cleanRoom, item))
-                    pushDanmakuIfEligible(item)
-                },
-                onSyncedMessagesReceived = { items ->
-                    if (roomSessionSeq != sessionSeq) return@RoomSyncEngine
-                    messageDao.insertAll(items.map { LocalMessageEntity.fromChatItem(cleanRoom, it) })
+    fun reconnectVoice() {
+        val roomCode = _uiState.value.currentRoomCode ?: return
+        val sessionSeq = roomSessionSeq
+        // 断线期间可能错过新消息，以当前内存最新时间戳作为重连同步基线
+        val latestInMemoryTs = _uiState.value.messages.maxOfOrNull { it.ts }
+        if (latestInMemoryTs != null) {
+            initialSyncBaselineTs = latestInMemoryTs
+        }
+        startVoiceSession(roomCode, sessionSeq, resetRetryCount = true)
+    }
+
+    private fun startVoiceSession(roomCode: String, sessionSeq: Int, resetRetryCount: Boolean) {
+        if (roomSessionSeq != sessionSeq) return
+        if (resetRetryCount) {
+            voiceRetryAttempt = 0
+        }
+        voiceRetryJob?.cancel()
+        voiceRetryJob = null
+        teardownVoiceResourcesOnly()
+
+        val stateSnapshot = _uiState.value
+        val profile = stateSnapshot.profile
+        val uid = profile.uid
+        if (uid.isBlank()) return
+
+        _uiState.update {
+            it.copy(
+                voiceConnectionState = if (voiceRetryAttempt == 0) {
+                    VoiceConnectionState.CONNECTING
+                } else {
+                    VoiceConnectionState.RECONNECTING
                 }
             )
-            syncEngine = sync
+        }
 
-            _uiState.update {
-                it.copy(
-                    profile = profile,
-                    currentRoomCode = cleanRoom,
-                    micEnabled = profile.joinMicEnabled,
-                    deafened = false,
-                    localSpeaking = false,
-                    isBroadcastingLive = false,
-                    watchingStream = null,
-                    watchingHostName = "",
-                    isLandscapeFullscreen = false,
-                    danmakuQueue = emptyList()
+        val engine: RtcVoiceEngine = if (config.isArtcConfigured) {
+            AliRtcVoiceEngine(app)
+        } else {
+            NoOpRtcVoiceEngine()
+        }
+        rtcEngine = engine
+
+        val dcSender = DataChannelSender(codec = codec) { bytes ->
+            engine.sendDataChannelMessage(bytes)
+        }
+        dcSender.start(viewModelScope)
+        sender = dcSender
+
+        val sync = RoomSyncEngine(
+            myUid = uid,
+            sender = dcSender,
+            codec = codec,
+            selfPresenceProvider = {
+                val cur = _uiState.value
+                PresenceData(
+                    name = cur.profile.nickname,
+                    avatar = cur.profile.avatarId,
+                    joinedAt = joinedAtMs,
+                    liveStream = if (cur.isBroadcastingLive) uid else null
                 )
+            },
+            queryLocalHistory = { sinceTs, limit ->
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        messageDao.queryRecent(roomCode, sinceTs, limit)
+                            .mapNotNull { entity -> runCatching { entity.toChatItem() }.getOrNull() }
+                    }.getOrDefault(emptyList())
+                }
+            },
+            getLatestLocalTs = { initialSyncBaselineTs },
+            onChatMessageReceived = { item ->
+                if (roomSessionSeq != sessionSeq) return@RoomSyncEngine
+                _uiState.update { cur ->
+                    cur.copy(messages = mergeMessagesInOrder(cur.messages, listOf(item)))
+                }
+                pushDanmakuIfEligible(item)
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { messageDao.insert(LocalMessageEntity.fromChatItem(roomCode, item)) }
+                }
+            },
+            onSyncedMessagesReceived = { items ->
+                if (roomSessionSeq != sessionSeq) return@RoomSyncEngine
+                _uiState.update { cur ->
+                    cur.copy(messages = mergeMessagesInOrder(cur.messages, items))
+                }
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        messageDao.insertAll(items.map { LocalMessageEntity.fromChatItem(roomCode, it) })
+                    }
+                }
             }
+        )
+        syncEngine = sync
+        observePeers(sync)
 
-            observeRoomMessages(cleanRoom)
-            observePeers(sync)
+        val base64Token = if (config.isArtcConfigured) {
+            AliyunSigner.createArtcBase64Token(
+                appId = config.artcAppId,
+                appKey = config.artcAppKey,
+                channelId = roomCode,
+                userId = uid
+            )
+        } else {
+            ""
+        }
 
-            val base64Token = if (config.isArtcConfigured) {
-                AliyunSigner.createArtcBase64Token(
-                    appId = config.artcAppId,
-                    appKey = config.artcAppKey,
-                    channelId = cleanRoom,
-                    userId = uid
-                )
-            } else {
-                ""
-            }
-
-            engine.joinRoom(
-                base64Token = base64Token,
-                displayName = profile.nickname,
-                initialMicEnabled = profile.joinMicEnabled,
-                initialVoiceVolume = profile.voiceVolume,
-                listener = object : RtcVoiceListener {
-                    override fun onJoinResult(success: Boolean, errorMessage: String?) {
-                        if (roomSessionSeq != sessionSeq) return
+        engine.joinRoom(
+            base64Token = base64Token,
+            displayName = profile.nickname,
+            initialMicEnabled = stateSnapshot.micEnabled,
+            initialVoiceVolume = profile.voiceVolume,
+            listener = object : RtcVoiceListener {
+                override fun onJoinResult(success: Boolean, errorMessage: String?) {
+                    viewModelScope.launch {
+                        if (roomSessionSeq != sessionSeq) return@launch
                         if (success) {
+                            voiceRetryAttempt = 0
+                            _uiState.update { it.copy(voiceConnectionState = VoiceConnectionState.CONNECTED) }
+                            val cur = _uiState.value
+                            if (cur.deafened) {
+                                engine.setDeafened(true)
+                            }
                             VoiceKeepAliveService.startOrUpdate(
                                 context = app,
-                                roomCode = cleanRoom,
-                                micMuted = !_uiState.value.micEnabled
+                                roomCode = roomCode,
+                                micMuted = !cur.micEnabled
                             )
-                            sync.start(viewModelScope)
+                            sync.start(viewModelScope, initialSyncBaselineTs)
+                            refreshMembersUi()
                         } else {
-                            VoiceKeepAliveService.stop(app)
-                            if (errorMessage != null) {
-                                _uiState.update { it.copy(toastMessage = errorMessage) }
-                            }
+                            handleVoiceJoinFailure(roomCode, sessionSeq)
                         }
                     }
+                }
 
-                    override fun onDataChannelMessage(uid: String, data: ByteArray) {
-                        if (roomSessionSeq != sessionSeq) return
-                        viewModelScope.launch {
-                            if (roomSessionSeq != sessionSeq) return@launch
-                            sync.handleIncomingBytes(data)
-                        }
+                override fun onDataChannelMessage(uid: String, data: ByteArray) {
+                    viewModelScope.launch {
+                        if (roomSessionSeq != sessionSeq) return@launch
+                        sync.handleIncomingBytes(data)
                     }
+                }
 
-                    override fun onRemoteUserOffline(uid: String) {
-                        if (roomSessionSeq != sessionSeq) return
+                override fun onRemoteUserOffline(uid: String) {
+                    viewModelScope.launch {
+                        if (roomSessionSeq != sessionSeq) return@launch
                         sync.onRemoteUserOffline(uid)
                     }
+                }
 
-                    override fun onSpeakingUsersChanged(speakingUids: Set<String>, localSpeaking: Boolean) {
-                        if (roomSessionSeq != sessionSeq) return
+                override fun onSpeakingUsersChanged(speakingUids: Set<String>, localSpeaking: Boolean) {
+                    viewModelScope.launch {
+                        if (roomSessionSeq != sessionSeq) return@launch
                         sync.updateSpeakingStates(speakingUids)
                         _uiState.update { it.copy(localSpeaking = localSpeaking) }
                         refreshMembersUi()
                     }
                 }
-            )
+
+                override fun onConnectionReconnecting() {
+                    viewModelScope.launch {
+                        if (roomSessionSeq != sessionSeq) return@launch
+                        if (_uiState.value.voiceConnectionState == VoiceConnectionState.CONNECTED) {
+                            _uiState.update { it.copy(voiceConnectionState = VoiceConnectionState.RECONNECTING) }
+                        }
+                    }
+                }
+
+                override fun onConnectionRecovered() {
+                    viewModelScope.launch {
+                        if (roomSessionSeq != sessionSeq) return@launch
+                        if (_uiState.value.voiceConnectionState == VoiceConnectionState.RECONNECTING) {
+                            _uiState.update { it.copy(voiceConnectionState = VoiceConnectionState.CONNECTED) }
+                        }
+                    }
+                }
+
+                override fun onConnectionLost() {
+                    viewModelScope.launch {
+                        if (roomSessionSeq != sessionSeq) return@launch
+                        teardownVoiceSessionToFailed()
+                    }
+                }
+            }
+        )
+        refreshMembersUi()
+    }
+
+    private fun handleVoiceJoinFailure(roomCode: String, sessionSeq: Int) {
+        if (roomSessionSeq != sessionSeq) return
+        teardownVoiceResourcesOnly()
+        if (voiceRetryAttempt < VOICE_RETRY_DELAYS_MS.size) {
+            val delayMs = VOICE_RETRY_DELAYS_MS[voiceRetryAttempt]
+            voiceRetryAttempt++
+            _uiState.update {
+                it.copy(
+                    voiceConnectionState = VoiceConnectionState.RECONNECTING,
+                    localSpeaking = false
+                )
+            }
             refreshMembersUi()
+            voiceRetryJob = viewModelScope.launch {
+                delay(delayMs)
+                if (roomSessionSeq != sessionSeq) return@launch
+                startVoiceSession(roomCode, sessionSeq, resetRetryCount = false)
+            }
+        } else {
+            teardownVoiceSessionToFailed()
         }
     }
 
-    fun leaveRoom() {
-        roomSessionSeq++
-        stopWatchingLive()
+    private fun teardownVoiceResourcesOnly() {
+        peersJob?.cancel()
+        peersJob = null
         syncEngine?.stop()
         syncEngine = null
         sender?.stop()
         sender = null
-        rtcEngine?.release()
+        val oldRtc = rtcEngine
         rtcEngine = null
-        livePlayer?.release()
-        livePlayer = null
-        messagesJob?.cancel()
+        VoiceKeepAliveService.stop(app)
+        if (oldRtc != null) {
+            ioCleanupScope.launch {
+                runCatching { oldRtc.release() }
+            }
+        }
+    }
+
+    private fun teardownVoiceSessionToFailed() {
+        voiceRetryJob?.cancel()
+        voiceRetryJob = null
+        teardownVoiceResourcesOnly()
+        _uiState.update {
+            it.copy(
+                voiceConnectionState = VoiceConnectionState.FAILED,
+                localSpeaking = false
+            )
+        }
+        refreshMembersUi()
+    }
+
+    fun leaveRoom() {
+        roomSessionSeq++
+        voiceRetryJob?.cancel()
+        voiceRetryJob = null
         peersJob?.cancel()
+        peersJob = null
         uploadJob?.cancel()
         uploadJob = null
+
+        syncEngine?.stop()
+        syncEngine = null
+        sender?.stop()
+        sender = null
+
+        val oldRtc = rtcEngine
+        rtcEngine = null
+
+        currentSurface = null
+        val oldLive = livePlayer
+        livePlayer = null
+        oldLive?.setListener(null)
+
         VoiceKeepAliveService.stop(app)
 
         _uiState.update {
             it.copy(
                 currentRoomCode = null,
+                voiceConnectionState = VoiceConnectionState.CONNECTING,
+                localSpeaking = false,
                 isBroadcastingLive = false,
                 watchingStream = null,
                 watchingHostName = "",
+                livePlaybackError = false,
                 isLandscapeFullscreen = false,
                 uploadingFile = false,
                 uploadProgress = null,
@@ -325,14 +604,24 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 danmakuQueue = emptyList()
             )
         }
+
+        if (oldRtc != null || oldLive != null) {
+            ioCleanupScope.launch {
+                runCatching { oldRtc?.release() }
+                runCatching { oldLive?.release() }
+            }
+        }
     }
 
     fun toggleMic() {
         val nextEnabled = !_uiState.value.micEnabled
         _uiState.update { it.copy(micEnabled = nextEnabled) }
         rtcEngine?.setMicMuted(!nextEnabled)
-        _uiState.value.currentRoomCode?.let { room ->
-            VoiceKeepAliveService.startOrUpdate(app, room, micMuted = !nextEnabled)
+        val cur = _uiState.value
+        if (cur.voiceConnectionState == VoiceConnectionState.CONNECTED) {
+            cur.currentRoomCode?.let { room ->
+                VoiceKeepAliveService.startOrUpdate(app, room, micMuted = !nextEnabled)
+            }
         }
         refreshMembersUi()
     }
@@ -357,9 +646,16 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 watchingStream = stream,
-                watchingHostName = member.name
+                watchingHostName = member.name,
+                livePlaybackError = false
             )
         }
+        startLivePlayback(stream)
+    }
+
+    fun retryLivePlayback() {
+        val stream = _uiState.value.watchingStream ?: return
+        _uiState.update { it.copy(livePlaybackError = false) }
         startLivePlayback(stream)
     }
 
@@ -369,6 +665,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 watchingStream = null,
                 watchingHostName = "",
+                livePlaybackError = false,
                 isLandscapeFullscreen = false,
                 danmakuQueue = emptyList()
             )
@@ -412,9 +709,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setLiveVolume(volume: Float) {
         val clamped = volume.coerceIn(0f, 1f)
-        if (clamped > 0f) {
-            lastNonZeroLiveVolume = clamped
-        }
+        pendingLiveVolume = clamped
         _uiState.update {
             it.copy(
                 profile = it.profile.copy(liveVolume = clamped),
@@ -423,14 +718,20 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         }
         livePlayer?.setVolume(clamped)
         livePlayer?.setMuted(clamped == 0f)
-        viewModelScope.launch { prefs.updateLiveVolume(clamped) }
+        liveVolumePersistJob?.cancel()
+        liveVolumePersistJob = viewModelScope.launch {
+            delay(PREF_PERSIST_DEBOUNCE_MS)
+            val target = pendingLiveVolume ?: return@launch
+            prefs.updateLiveVolume(target)
+        }
     }
 
     fun toggleLiveMute() {
         val cur = _uiState.value
         val nextMuted = !cur.liveMuted
         if (!nextMuted && cur.profile.liveVolume <= 0f) {
-            val restored = lastNonZeroLiveVolume.coerceIn(0.05f, 1f)
+            val restored = DEFAULT_UNMUTE_LIVE_VOLUME
+            pendingLiveVolume = restored
             _uiState.update {
                 it.copy(
                     profile = it.profile.copy(liveVolume = restored),
@@ -439,7 +740,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             }
             livePlayer?.setVolume(restored)
             livePlayer?.setMuted(false)
-            viewModelScope.launch { prefs.updateLiveVolume(restored) }
+            liveVolumePersistJob?.cancel()
+            liveVolumePersistJob = viewModelScope.launch {
+                delay(PREF_PERSIST_DEBOUNCE_MS)
+                val target = pendingLiveVolume ?: return@launch
+                prefs.updateLiveVolume(target)
+            }
             return
         }
         _uiState.update { it.copy(liveMuted = nextMuted) }
@@ -448,9 +754,15 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setVoiceVolume(volume: Int) {
         val clamped = volume.coerceIn(0, 200)
+        pendingVoiceVolume = clamped
         _uiState.update { it.copy(profile = it.profile.copy(voiceVolume = clamped)) }
         rtcEngine?.setPlayoutVolume(clamped)
-        viewModelScope.launch { prefs.updateVoiceVolume(clamped) }
+        voiceVolumePersistJob?.cancel()
+        voiceVolumePersistJob = viewModelScope.launch {
+            delay(PREF_PERSIST_DEBOUNCE_MS)
+            val target = pendingVoiceVolume ?: return@launch
+            prefs.updateVoiceVolume(target)
+        }
     }
 
     fun sendTextMessage(rawText: String): Boolean {
@@ -483,13 +795,24 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         )
         val queued = sender?.enqueue(packet, SendPriority.HIGH) ?: false
         if (!queued) {
-            _uiState.update { it.copy(toastMessage = "消息过长，请精简后再发送") }
+            _uiState.update {
+                it.copy(
+                    toastMessage = if (_uiState.value.voiceConnectionState == VoiceConnectionState.FAILED) {
+                        "语音连接已断开，请先重新连接"
+                    } else {
+                        "消息过长，请精简后再发送"
+                    }
+                )
+            }
             return false
         }
 
-        viewModelScope.launch {
-            messageDao.insert(LocalMessageEntity.fromChatItem(roomCode, item))
-            pushDanmakuIfEligible(item)
+        _uiState.update { cur ->
+            cur.copy(messages = mergeMessagesInOrder(cur.messages, listOf(item)))
+        }
+        pushDanmakuIfEligible(item)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { messageDao.insert(LocalMessageEntity.fromChatItem(roomCode, item)) }
         }
         return true
     }
@@ -512,7 +835,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val sessionSeq = roomSessionSeq
-        uploadJob = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val selfJob = coroutineContext[Job]
             _uiState.update { it.copy(uploadingFile = true) }
             try {
                 val fileBody = withContext(Dispatchers.IO) {
@@ -561,10 +885,14 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(toastMessage = safeMsg) }
                 }
             } finally {
-                _uiState.update { it.copy(uploadingFile = false, uploadProgress = null) }
-                uploadJob = null
+                if (roomSessionSeq == sessionSeq && uploadJob === selfJob) {
+                    _uiState.update { it.copy(uploadingFile = false, uploadProgress = null) }
+                    uploadJob = null
+                }
             }
         }
+        uploadJob = job
+        job.start()
     }
 
     private fun fitFileBodyToPacketLimit(
@@ -572,44 +900,25 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         id: String,
         profile: UserProfile,
         ts: Long
-    ): FileBody {
-        fun encodedSize(body: FileBody): Int {
-            val chatData = ChatData(
-                id = id,
-                name = profile.nickname,
-                avatar = profile.avatarId,
-                type = ChatTypes.FILE,
-                body = codec.json.toJsonObject(body)
-            )
-            val packet = DcPacket(
-                v = 1,
-                k = PacketKinds.CHAT,
-                uid = profile.uid,
-                ts = ts,
-                d = codec.json.toJsonObject(chatData)
-            )
-            return codec.encode(packet).size
-        }
-        if (encodedSize(fileBody) <= MessageValidator.MAX_PACKET_BYTES) return fileBody
-
-        val dotIdx = fileBody.fileName.lastIndexOf('.')
-        val ext = if (dotIdx > 0 && fileBody.fileName.length - dotIdx <= 12) {
-            fileBody.fileName.substring(dotIdx)
-        } else {
-            ""
-        }
-        val baseSize = encodedSize(fileBody.copy(fileName = ext))
-        val avail = (MessageValidator.MAX_PACKET_BYTES - baseSize - 3).coerceAtLeast(0)
-        val stem = if (dotIdx > 0 && ext.isNotEmpty()) fileBody.fileName.substring(0, dotIdx) else fileBody.fileName
-        val shortened = if (avail > 0) {
-            MessageValidator.trimToUtf8Limit(stem, avail) + ext
-        } else {
-            MessageValidator.trimToUtf8Limit(fileBody.fileName, 48)
-        }
-        return fileBody.copy(fileName = shortened.ifBlank { "file" })
+    ): FileBody = MessageValidator.fitFileBodyToPacketLimit(fileBody) { candidate ->
+        val chatData = ChatData(
+            id = id,
+            name = profile.nickname,
+            avatar = profile.avatarId,
+            type = ChatTypes.FILE,
+            body = codec.json.toJsonObject(candidate)
+        )
+        val packet = DcPacket(
+            v = 1,
+            k = PacketKinds.CHAT,
+            uid = profile.uid,
+            ts = ts,
+            d = codec.json.toJsonObject(chatData)
+        )
+        codec.encode(packet).size
     }
 
-    private suspend fun broadcastFileMessage(roomCode: String, fileBody: FileBody) {
+    private fun broadcastFileMessage(roomCode: String, fileBody: FileBody) {
         val profile = _uiState.value.profile
         val now = System.currentTimeMillis()
         val id = UUID.randomUUID().toString()
@@ -635,7 +944,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(toastMessage = "文件信息过长，未能发送到房间") }
             return
         }
-        messageDao.insert(LocalMessageEntity.fromChatItem(roomCode, item))
+        _uiState.update { cur ->
+            cur.copy(messages = mergeMessagesInOrder(cur.messages, listOf(item)))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { messageDao.insert(LocalMessageEntity.fromChatItem(roomCode, item)) }
+        }
     }
 
     private fun startLivePlayback(streamName: String) {
@@ -643,10 +957,30 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(toastMessage = "暂未启用直播观看功能") }
             return
         }
+        val sessionSeq = roomSessionSeq
         val player = livePlayer ?: AliRtsLivePlayer(app).also {
             livePlayer = it
             it.attachSurface(currentSurface)
         }
+        player.setListener(object : LiveStreamListener {
+            override fun onPlaybackStarted() {
+                viewModelScope.launch {
+                    if (roomSessionSeq != sessionSeq) return@launch
+                    if (_uiState.value.watchingStream == streamName) {
+                        _uiState.update { it.copy(livePlaybackError = false) }
+                    }
+                }
+            }
+
+            override fun onPlaybackError() {
+                viewModelScope.launch {
+                    if (roomSessionSeq != sessionSeq) return@launch
+                    if (_uiState.value.watchingStream == streamName) {
+                        _uiState.update { it.copy(livePlaybackError = true) }
+                    }
+                }
+            }
+        })
         val playUrl = AliyunSigner.buildRtsPlayUrl(
             playDomain = config.livePlayDomain,
             appName = config.liveAppName,
@@ -658,16 +992,6 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             volume = _uiState.value.profile.liveVolume,
             muted = _uiState.value.liveMuted
         )
-    }
-
-    private fun observeRoomMessages(roomCode: String) {
-        messagesJob?.cancel()
-        messagesJob = viewModelScope.launch {
-            messageDao.observeMessages(roomCode).collect { entities ->
-                val items = entities.map { it.toChatItem() }
-                _uiState.update { it.copy(messages = items) }
-            }
-        }
     }
 
     private fun observePeers(sync: RoomSyncEngine) {
@@ -806,5 +1130,11 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         VoiceKeepAliveService.onLeaveRoomAction = null
         leaveRoom()
         super.onCleared()
+    }
+
+    private companion object {
+        val VOICE_RETRY_DELAYS_MS = longArrayOf(1_000L, 2_000L, 4_000L)
+        const val PREF_PERSIST_DEBOUNCE_MS = 300L
+        const val DEFAULT_UNMUTE_LIVE_VOLUME = 0.05f
     }
 }

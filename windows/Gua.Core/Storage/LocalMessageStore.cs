@@ -23,6 +23,7 @@ public sealed class LocalMessageStore : IDisposable
 {
     private readonly string _connectionString;
     private readonly object _gate = new();
+    private bool _disposed;
 
     public LocalMessageStore(string dbPath)
     {
@@ -36,7 +37,7 @@ public sealed class LocalMessageStore : IDisposable
         {
             DataSource = dbPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
+            Cache = SqliteCacheMode.Default,
         }.ToString();
 
         InitializeSchema();
@@ -51,6 +52,7 @@ public sealed class LocalMessageStore : IDisposable
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 PRAGMA journal_mode = WAL;
+                PRAGMA busy_timeout = 5000;
                 CREATE TABLE IF NOT EXISTS user_profile (
                     singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
                     uid TEXT NOT NULL,
@@ -81,6 +83,7 @@ public sealed class LocalMessageStore : IDisposable
     {
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             using var conn = new SqliteConnection(_connectionString);
             conn.Open();
             using (var select = conn.CreateCommand())
@@ -117,6 +120,7 @@ public sealed class LocalMessageStore : IDisposable
     {
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             using var conn = new SqliteConnection(_connectionString);
             conn.Open();
             SaveProfileInternal(conn, profile);
@@ -150,6 +154,7 @@ public sealed class LocalMessageStore : IDisposable
     {
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             using var conn = new SqliteConnection(_connectionString);
             conn.Open();
             using var cmd = conn.CreateCommand();
@@ -173,6 +178,7 @@ public sealed class LocalMessageStore : IDisposable
     {
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             using var conn = new SqliteConnection(_connectionString);
             conn.Open();
             using var tx = conn.BeginTransaction();
@@ -215,6 +221,7 @@ public sealed class LocalMessageStore : IDisposable
     {
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             using var conn = new SqliteConnection(_connectionString);
             conn.Open();
             using var cmd = conn.CreateCommand();
@@ -239,6 +246,7 @@ public sealed class LocalMessageStore : IDisposable
     {
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             using var conn = new SqliteConnection(_connectionString);
             conn.Open();
             using var cmd = conn.CreateCommand();
@@ -264,6 +272,7 @@ public sealed class LocalMessageStore : IDisposable
     {
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             using var conn = new SqliteConnection(_connectionString);
             conn.Open();
             using var cmd = conn.CreateCommand();
@@ -280,15 +289,23 @@ public sealed class LocalMessageStore : IDisposable
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
-            using var doc = JsonDocument.Parse(reader.GetString(6));
-            results.Add(new ChatItem(
-                Id: reader.GetString(0),
-                Uid: reader.GetString(1),
-                Ts: reader.GetInt64(2),
-                Name: reader.GetString(3),
-                Avatar: Math.Clamp(reader.GetInt32(4), 0, ProtocolConstants.MaxAvatarId),
-                Type: reader.GetString(5),
-                Body: doc.RootElement.Clone()));
+            try
+            {
+                using var doc = JsonDocument.Parse(reader.GetString(6));
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) continue;
+                results.Add(new ChatItem(
+                    Id: reader.GetString(0),
+                    Uid: reader.GetString(1),
+                    Ts: reader.GetInt64(2),
+                    Name: reader.GetString(3),
+                    Avatar: Math.Clamp(reader.GetInt32(4), 0, ProtocolConstants.MaxAvatarId),
+                    Type: reader.GetString(5),
+                    Body: doc.RootElement.Clone()));
+            }
+            catch
+            {
+                // 跳过损坏的历史消息行，避免整房记录无法加载
+            }
         }
         return results;
     }
@@ -298,6 +315,11 @@ public sealed class LocalMessageStore : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            SqliteConnection.ClearAllPools();
+        }
     }
 }

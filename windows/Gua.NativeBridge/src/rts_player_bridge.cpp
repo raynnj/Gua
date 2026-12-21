@@ -4,10 +4,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -16,6 +18,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <audioclient.h>
+#include <mmreg.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dxgi1_3.h>
@@ -107,47 +110,165 @@ enum RtsStateCode : int32_t {
 
 using Microsoft::WRL::ComPtr;
 
-// 轻量本地诊断日志（仅落盘到 %LOCALAPPDATA%\Gua\live.log，不暴露到用户界面）
+// 异步后台诊断日志（仅落盘到 %LOCALAPPDATA%\Gua\live.log，不暴露到用户界面）：
+// - 单后台线程 + 有界队列（满队丢弃，绝不阻塞 UI 或解码线程）
+// - 长驻 FILE* 句柄（Reset 截断重开，大小超限自动轮转，所有播放器释放时优雅关闭）
 class LiveDiagLogger {
 public:
-    static void Reset() {
-        std::lock_guard<std::mutex> lock(Mutex());
-        LineCount() = 0;
-        const std::wstring path = ResolvePath();
-        if (path.empty()) return;
-        FILE* fp = nullptr;
-        if (_wfopen_s(&fp, path.c_str(), L"wb") == 0 && fp) {
-            std::fprintf(fp, "=== Gua Live Session ===\n");
-            std::fclose(fp);
+    static void Acquire() {
+        auto& inst = Instance();
+        std::lock_guard<std::mutex> lock(inst.mu_);
+        inst.ref_count_++;
+        if (inst.ref_count_ == 1) {
+            inst.stop_ = false;
+            inst.cached_path_ = ResolvePath();
+            inst.worker_ = std::thread([&inst]() { inst.RunWorker(); });
         }
+    }
+
+    static void Release() {
+        auto& inst = Instance();
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(inst.mu_);
+            if (inst.ref_count_ <= 0) return;
+            inst.ref_count_--;
+            if (inst.ref_count_ == 0) {
+                inst.stop_ = true;
+                inst.cv_.notify_one();
+                to_join = std::move(inst.worker_);
+            }
+        }
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+    }
+
+    static void Reset() {
+        auto& inst = Instance();
+        std::lock_guard<std::mutex> lock(inst.mu_);
+        if (inst.ref_count_ <= 0 || inst.stop_) return;
+        inst.queue_.clear();
+        inst.queue_.push_back(LogEntry{ true, "=== Gua Live Session ===" });
+        inst.cv_.notify_one();
     }
 
     static void Log(const char* fmt, ...) {
-        std::lock_guard<std::mutex> lock(Mutex());
-        if (LineCount() >= 120) return;
-        const std::wstring path = ResolvePath();
-        if (path.empty()) return;
-        FILE* fp = nullptr;
-        if (_wfopen_s(&fp, path.c_str(), L"ab") == 0 && fp) {
-            va_list args;
-            va_start(args, fmt);
-            std::vfprintf(fp, fmt, args);
-            va_end(args);
-            std::fputc('\n', fp);
-            std::fclose(fp);
-            LineCount()++;
+        if (!fmt) return;
+        char buf[512]{};
+        va_list args;
+        va_start(args, fmt);
+        const int written = std::vsnprintf(buf, sizeof(buf), fmt, args);
+        va_end(args);
+        if (written <= 0) return;
+
+        std::string line(buf, static_cast<size_t>(std::min(written, static_cast<int>(sizeof(buf) - 1))));
+        SanitizeAuthKey(line);
+
+        auto& inst = Instance();
+        std::lock_guard<std::mutex> lock(inst.mu_);
+        if (inst.ref_count_ <= 0 || inst.stop_) return;
+        if (inst.queue_.size() >= kMaxQueueSize) {
+            return; // 队满直接丢弃，绝不阻塞解码或 UI 线程
         }
+        inst.queue_.push_back(LogEntry{ false, std::move(line) });
+        inst.cv_.notify_one();
     }
 
 private:
-    static std::mutex& Mutex() {
-        static std::mutex m;
-        return m;
+    static constexpr size_t kMaxQueueSize = 128;
+    static constexpr int kMaxLinesPerSession = 200;
+    static constexpr size_t kMaxFileBytes = 512 * 1024;
+
+    struct LogEntry {
+        bool reset_file{false};
+        std::string text;
+    };
+
+    static LiveDiagLogger& Instance() {
+        static LiveDiagLogger logger;
+        return logger;
     }
 
-    static int& LineCount() {
-        static int count = 0;
-        return count;
+    static void SanitizeAuthKey(std::string& line) {
+        size_t pos = 0;
+        while ((pos = line.find("auth_key=", pos)) != std::string::npos) {
+            const size_t val_start = pos + 9;
+            size_t val_end = val_start;
+            while (val_end < line.size() &&
+                   line[val_end] != '&' &&
+                   line[val_end] != ' ' &&
+                   line[val_end] != '"' &&
+                   line[val_end] != '\'') {
+                ++val_end;
+            }
+            line.replace(val_start, val_end - val_start, "***");
+            pos = val_start + 3;
+        }
+    }
+
+    void OpenFileLocked(bool truncate) {
+        if (fp_) {
+            std::fclose(fp_);
+            fp_ = nullptr;
+        }
+        if (cached_path_.empty()) return;
+        FILE* fp = nullptr;
+        if (_wfopen_s(&fp, cached_path_.c_str(), truncate ? L"wb" : L"ab") == 0 && fp) {
+            fp_ = fp;
+            if (truncate) {
+                bytes_written_ = 0;
+                session_lines_ = 0;
+            }
+        }
+    }
+
+    void RunWorker() {
+        std::deque<LogEntry> batch;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [this]() { return stop_ || !queue_.empty(); });
+                batch.swap(queue_);
+                if (stop_ && batch.empty()) {
+                    break;
+                }
+            }
+
+            for (const auto& entry : batch) {
+                if (entry.reset_file) {
+                    OpenFileLocked(true);
+                    if (fp_) {
+                        const int n = std::fprintf(fp_, "%s\n", entry.text.c_str());
+                        if (n > 0) bytes_written_ += static_cast<size_t>(n);
+                    }
+                    continue;
+                }
+
+                if (session_lines_ >= kMaxLinesPerSession) continue;
+                if (!fp_) {
+                    OpenFileLocked(false);
+                }
+                if (fp_ && bytes_written_ >= kMaxFileBytes) {
+                    OpenFileLocked(true);
+                }
+                if (fp_) {
+                    const int n = std::fprintf(fp_, "%s\n", entry.text.c_str());
+                    if (n > 0) bytes_written_ += static_cast<size_t>(n);
+                    session_lines_++;
+                }
+            }
+
+            if (fp_) {
+                std::fflush(fp_);
+            }
+            batch.clear();
+        }
+
+        if (fp_) {
+            std::fclose(fp_);
+            fp_ = nullptr;
+        }
     }
 
     static std::wstring ResolvePath() {
@@ -159,40 +280,80 @@ private:
         CreateDirectoryW(dir.c_str(), nullptr);
         return dir + L"\\live.log";
     }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<LogEntry> queue_;
+    std::thread worker_;
+    std::wstring cached_path_;
+    FILE* fp_{nullptr};
+    size_t bytes_written_{0};
+    int session_lines_{0};
+    int ref_count_{0};
+    bool stop_{false};
 };
 
 /**
  * 轻量级 WASAPI 共享模式音频输出：
  * - 不抢占系统/语音独占焦点（与 ARTC 语音平滑混音）
+ * - 同时支持 32-bit IEEE_FLOAT 与 16-bit PCM 混音格式，避免缓冲区溢出
+ * - 检测 AUDCLNT_E_DEVICE_INVALIDATED 自动重置并支持 2 秒失败退避冷却
  * - 支持 0.0 .. 1.5 软件音量增益与静音
  */
 class WasapiAudioOut {
 public:
     ~WasapiAudioOut() { Shutdown(); }
 
+    bool IsInitialized() const { return initialized_; }
+
+    bool CanRetryInit() const {
+        if (!has_init_failed_) return true;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - last_init_fail_time_).count();
+        return elapsed >= 2000;
+    }
+
     bool Init(int sample_rate, int channels) {
         Shutdown();
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         com_initialized_ = SUCCEEDED(hr);
 
+        auto fail = [this]() -> bool {
+            Shutdown();
+            has_init_failed_ = true;
+            last_init_fail_time_ = std::chrono::steady_clock::now();
+            return false;
+        };
+
         ComPtr<IMMDeviceEnumerator> enumerator;
         hr = CoCreateInstance(
             __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
             __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.GetAddressOf()));
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) return fail();
 
         ComPtr<IMMDevice> device;
         hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.GetAddressOf());
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) return fail();
 
         hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client_.GetAddressOf()));
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) return fail();
 
         WAVEFORMATEX* mix = nullptr;
         hr = client_->GetMixFormat(&mix);
-        if (FAILED(hr) || !mix) return false;
+        if (FAILED(hr) || !mix) return fail();
 
-        // 使用设备混音格式（Float32），降低重采样延迟
+        const bool format_ok = DetectMixFormat(mix, mix_format_);
+        if (!format_ok || mix->nSamplesPerSec == 0 || mix->nChannels == 0) {
+            LiveDiagLogger::Log(
+                "[wasapi] Unsupported mix format: tag=0x%X bits=%u ch=%u sr=%u",
+                static_cast<unsigned>(mix->wFormatTag),
+                static_cast<unsigned>(mix->wBitsPerSample),
+                static_cast<unsigned>(mix->nChannels),
+                static_cast<unsigned>(mix->nSamplesPerSec));
+            CoTaskMemFree(mix);
+            return fail();
+        }
+
         mix_sample_rate_ = static_cast<int>(mix->nSamplesPerSec);
         mix_channels_ = static_cast<int>(mix->nChannels);
 
@@ -201,19 +362,20 @@ public:
         constexpr REFERENCE_TIME hns_buffer = 1000000;
         hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns_buffer, 0, mix, nullptr);
         CoTaskMemFree(mix);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) return fail();
 
         hr = client_->GetBufferSize(&buffer_frames_);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) return fail();
 
         hr = client_->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(render_.GetAddressOf()));
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) return fail();
 
         hr = client_->Start();
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) return fail();
 
         input_sample_rate_ = sample_rate > 0 ? sample_rate : 48000;
         input_channels_ = channels > 0 ? channels : 2;
+        has_init_failed_ = false;
         initialized_ = true;
         return true;
     }
@@ -225,25 +387,56 @@ public:
         if (!initialized_ || !client_ || !render_ || !samples || frame_count <= 0) return;
 
         UINT32 padding = 0;
-        if (FAILED(client_->GetCurrentPadding(&padding))) return;
+        HRESULT hr = client_->GetCurrentPadding(&padding);
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+            LiveDiagLogger::Log("[wasapi] Audio endpoint invalidated (GetCurrentPadding), scheduling re-init");
+            Shutdown();
+            return;
+        }
+        if (FAILED(hr)) return;
+
         const UINT32 available = buffer_frames_ > padding ? (buffer_frames_ - padding) : 0;
         const UINT32 to_write = std::min(static_cast<UINT32>(frame_count), available);
         if (to_write == 0) return;
 
         BYTE* dst = nullptr;
-        if (FAILED(render_->GetBuffer(to_write, &dst)) || !dst) return;
+        hr = render_->GetBuffer(to_write, &dst);
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+            LiveDiagLogger::Log("[wasapi] Audio endpoint invalidated (GetBuffer), scheduling re-init");
+            Shutdown();
+            return;
+        }
+        if (FAILED(hr) || !dst) return;
 
         const float gain = muted ? 0.0f : std::clamp(volume, 0.0f, 1.5f);
-        auto* out = reinterpret_cast<float*>(dst);
         const size_t total = static_cast<size_t>(to_write) * static_cast<size_t>(mix_channels_);
-        if (gain == 0.0f) {
-            std::memset(out, 0, total * sizeof(float));
+
+        if (mix_format_ == MixFormat::Float32) {
+            auto* out = reinterpret_cast<float*>(dst);
+            if (gain == 0.0f) {
+                std::memset(out, 0, total * sizeof(float));
+            } else {
+                for (size_t i = 0; i < total; ++i) {
+                    out[i] = std::clamp(samples[i] * gain, -1.0f, 1.0f);
+                }
+            }
         } else {
-            for (size_t i = 0; i < total; ++i) {
-                out[i] = std::clamp(samples[i] * gain, -1.0f, 1.0f);
+            auto* out = reinterpret_cast<int16_t*>(dst);
+            if (gain == 0.0f) {
+                std::memset(out, 0, total * sizeof(int16_t));
+            } else {
+                for (size_t i = 0; i < total; ++i) {
+                    const float clamped = std::clamp(samples[i] * gain, -1.0f, 1.0f);
+                    out[i] = static_cast<int16_t>(std::lround(clamped * 32767.0f));
+                }
             }
         }
-        render_->ReleaseBuffer(to_write, 0);
+
+        hr = render_->ReleaseBuffer(to_write, 0);
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+            LiveDiagLogger::Log("[wasapi] Audio endpoint invalidated (ReleaseBuffer), scheduling re-init");
+            Shutdown();
+        }
     }
 
     void Shutdown() {
@@ -260,15 +453,54 @@ public:
     }
 
 private:
+    enum class MixFormat {
+        Float32,
+        Pcm16,
+    };
+
+    static bool DetectMixFormat(const WAVEFORMATEX* mix, MixFormat& out_format) {
+        static constexpr GUID kSubFormatPcm = {
+            0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+        };
+        static constexpr GUID kSubFormatIeeeFloat = {
+            0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+        };
+
+        if (mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && mix->wBitsPerSample == 32) {
+            out_format = MixFormat::Float32;
+            return true;
+        }
+        if (mix->wFormatTag == WAVE_FORMAT_PCM && mix->wBitsPerSample == 16) {
+            out_format = MixFormat::Pcm16;
+            return true;
+        }
+        if (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+            mix->cbSize >= (sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))) {
+            const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix);
+            if (std::memcmp(&ext->SubFormat, &kSubFormatIeeeFloat, sizeof(GUID)) == 0 && mix->wBitsPerSample == 32) {
+                out_format = MixFormat::Float32;
+                return true;
+            }
+            if (std::memcmp(&ext->SubFormat, &kSubFormatPcm, sizeof(GUID)) == 0 && mix->wBitsPerSample == 16) {
+                out_format = MixFormat::Pcm16;
+                return true;
+            }
+        }
+        return false;
+    }
+
     ComPtr<IAudioClient> client_;
     ComPtr<IAudioRenderClient> render_;
     UINT32 buffer_frames_{0};
+    MixFormat mix_format_{MixFormat::Float32};
     int mix_sample_rate_{48000};
     int mix_channels_{2};
     int input_sample_rate_{48000};
     int input_channels_{2};
     bool initialized_{false};
     bool com_initialized_{false};
+    bool has_init_failed_{false};
+    std::chrono::steady_clock::time_point last_init_fail_time_{};
 };
 
 /**
@@ -322,10 +554,10 @@ public:
         return SUCCEEDED(hr);
     }
 
-    void SetTargetPhysicalSize(int phys_w, int phys_h) {
+    void SetTargetLogicalSize(int dip_w, int dip_h) {
         std::lock_guard<std::mutex> lock(mu_);
-        target_phys_w_ = std::max(2, phys_w);
-        target_phys_h_ = std::max(2, phys_h);
+        target_dip_w_ = std::max(2, dip_w);
+        target_dip_h_ = std::max(2, dip_h);
         ApplyMatrixTransformUnlocked();
     }
 
@@ -410,8 +642,8 @@ public:
         if (!logged_first_present_) {
             logged_first_present_ = true;
             LiveDiagLogger::Log(
-                "[presenter] First frame presented OK (%dx%d, targetPhys=%dx%d)",
-                width, height, target_phys_w_, target_phys_h_);
+                "[presenter] First frame presented OK (%dx%d, targetDip=%dx%d)",
+                width, height, target_dip_w_, target_dip_h_);
         }
         return true;
     }
@@ -583,10 +815,12 @@ private:
         ComPtr<IDXGISwapChain2> sc2;
         if (FAILED(swap_chain_.As(&sc2)) || !sc2) return;
 
+        // WinUI 3 SwapChainPanel 已由 DirectComposition 按 DPI 缩放，
+        // 此处矩阵将 SwapChain 像素缓冲映射到逻辑 DIP 尺寸，避免高 DPI 下二次放大裁切
         DXGI_MATRIX_3X2_F m{};
-        if (target_phys_w_ > 0 && target_phys_h_ > 0) {
-            m._11 = static_cast<float>(target_phys_w_) / static_cast<float>(width_);
-            m._22 = static_cast<float>(target_phys_h_) / static_cast<float>(height_);
+        if (target_dip_w_ > 0 && target_dip_h_ > 0) {
+            m._11 = static_cast<float>(target_dip_w_) / static_cast<float>(width_);
+            m._22 = static_cast<float>(target_dip_h_) / static_cast<float>(height_);
         } else {
             m._11 = 1.0f;
             m._22 = 1.0f;
@@ -604,8 +838,8 @@ private:
     int height_{0};
     int staging_w_{0};
     int staging_h_{0};
-    int target_phys_w_{0};
-    int target_phys_h_{0};
+    int target_dip_w_{0};
+    int target_dip_h_{0};
     bool logged_first_present_{false};
     bool logged_present_err_{false};
 };
@@ -616,6 +850,7 @@ class GuaRtsPlayer {
 public:
     explicit GuaRtsPlayer(const gua_rts_callbacks& cbs) : callbacks_(cbs) {
 #ifdef _WIN32
+        LiveDiagLogger::Acquire();
         presenter_.Init();
 #endif
     }
@@ -628,6 +863,7 @@ public:
             FreeLibrary(rts_module_);
             rts_module_ = nullptr;
         }
+        LiveDiagLogger::Release();
 #endif
     }
 
@@ -646,13 +882,14 @@ public:
         surface_width_.store(w);
         surface_height_.store(h);
 #ifdef _WIN32
-        presenter_.SetTargetPhysicalSize(w, h);
+        presenter_.SetTargetLogicalSize(w, h);
 #endif
         return 0;
     }
 
     int32_t Start(const char* artc_url, float volume, bool muted) {
-        Stop();
+        std::lock_guard<std::mutex> lock(lifecycle_mu_);
+        StopLocked();
         if (!artc_url || artc_url[0] == '\0') return -1;
 
         volume_.store(std::clamp(volume, 0.0f, 1.0f));
@@ -670,6 +907,15 @@ public:
     }
 
     int32_t Stop() {
+        std::lock_guard<std::mutex> lock(lifecycle_mu_);
+        return StopLocked();
+    }
+
+    void SetVolume(float volume) { volume_.store(std::clamp(volume, 0.0f, 1.0f)); }
+    void SetMuted(bool muted) { muted_.store(muted); }
+
+private:
+    int32_t StopLocked() {
         stop_requested_.store(true);
         if (worker_.joinable()) {
             worker_.join();
@@ -681,10 +927,6 @@ public:
         return 0;
     }
 
-    void SetVolume(float volume) { volume_.store(std::clamp(volume, 0.0f, 1.0f)); }
-    void SetMuted(bool muted) { muted_.store(muted); }
-
-private:
     void NotifyState(RtsStateCode state, const char* msg) {
         if (callbacks_.on_state_changed) {
             callbacks_.on_state_changed(callbacks_.user_data, static_cast<int32_t>(state), msg ? msg : "");
@@ -791,7 +1033,8 @@ private:
             delete dec;
             return nullptr;
         }
-        av_channel_layout_default(&dec->ctx->ch_layout, channels > 0 ? channels : 2);
+        const int safe_ch = (channels > 0 && channels <= 8) ? channels : 2;
+        av_channel_layout_default(&dec->ctx->ch_layout, safe_ch);
         dec->ctx->sample_rate = sample_rate > 0 ? sample_rate : 48000;
         if (avcodec_open2(dec->ctx, codec, nullptr) < 0) {
             avcodec_free_context(&dec->ctx);
@@ -800,43 +1043,63 @@ private:
         }
         dec->frame = av_frame_alloc();
         dec->pkt = av_packet_alloc();
+        if (!dec->frame || !dec->pkt) {
+            GuaAacDecoderClose(dec);
+            return nullptr;
+        }
         dec->out_sample_rate = (sample_rate > 0 && sample_rate <= 24000) ? sample_rate * 2 : (sample_rate > 0 ? sample_rate : 48000);
-        dec->out_channels = channels > 0 ? channels : 2;
+        dec->out_channels = safe_ch;
         return dec;
     }
 
     static int GuaAacDecodeFrame(void* param, unsigned char* data, int len, unsigned char* pcm_out, unsigned int* out_len) {
         if (!param || !data || len <= 0 || !pcm_out || !out_len) return -1;
-        *out_len = 0;
         auto* dec = static_cast<GuaAacDecoder*>(param);
+        if (!dec->ctx || !dec->frame || !dec->pkt || dec->out_channels <= 0) {
+            *out_len = 0;
+            return -1;
+        }
 
+        // RTS SDK 提供的输出缓冲容量为 16 KB（4096 帧 * 2ch * S16），按声道数安全钳位防越界
+        constexpr unsigned int kRtsPcmCapBytes = 1024u * 4u * 2u * static_cast<unsigned int>(sizeof(int16_t));
+        const unsigned int caller_cap = (*out_len > 0 && *out_len <= kRtsPcmCapBytes) ? *out_len : kRtsPcmCapBytes;
+        const int bytes_per_frame = dec->out_channels * static_cast<int>(sizeof(int16_t));
+        const int max_out_frames = std::min(1024 * 4, static_cast<int>(caller_cap / static_cast<unsigned int>(bytes_per_frame)));
+        *out_len = 0;
+        if (max_out_frames <= 0) return -1;
+
+        // 通过 av_new_packet 拷贝输入数据，确保满足 FFmpeg 64B AV_INPUT_BUFFER_PADDING_SIZE 要求
         av_packet_unref(dec->pkt);
-        dec->pkt->data = data;
-        dec->pkt->size = len;
-        if (avcodec_send_packet(dec->ctx, dec->pkt) != 0) return -1;
+        if (av_new_packet(dec->pkt, len) < 0) return -1;
+        std::memcpy(dec->pkt->data, data, static_cast<size_t>(len));
+        const int send_rc = avcodec_send_packet(dec->ctx, dec->pkt);
+        av_packet_unref(dec->pkt);
+        if (send_rc != 0) return -1;
 
         unsigned int sum = 0;
         if (avcodec_receive_frame(dec->ctx, dec->frame) == 0) {
             if (!dec->swr) {
                 AVChannelLayout out_layout{};
                 av_channel_layout_default(&out_layout, dec->out_channels);
-                swr_alloc_set_opts2(
+                const int opt_rc = swr_alloc_set_opts2(
                     &dec->swr,
                     &out_layout, AV_SAMPLE_FMT_S16, dec->out_sample_rate,
                     &dec->frame->ch_layout, static_cast<AVSampleFormat>(dec->frame->format), dec->frame->sample_rate,
                     0, nullptr);
-                if (dec->swr) swr_init(dec->swr);
+                if (opt_rc < 0 || !dec->swr || swr_init(dec->swr) < 0) {
+                    if (dec->swr) swr_free(&dec->swr);
+                }
             }
             if (dec->swr) {
                 uint8_t* dst = pcm_out;
                 const int samples = swr_convert(
                     dec->swr,
                     &dst,
-                    1024 * 4,
+                    max_out_frames,
                     const_cast<const uint8_t**>(dec->frame->data),
                     dec->frame->nb_samples);
                 if (samples > 0) {
-                    sum = static_cast<unsigned int>(samples * dec->out_channels * static_cast<int>(sizeof(int16_t)));
+                    sum = static_cast<unsigned int>(samples * bytes_per_frame);
                 }
             }
             av_frame_unref(dec->frame);
@@ -863,8 +1126,21 @@ private:
     }
 
     void RunLoop() {
+        try {
+            RunLoopImpl();
+        } catch (...) {
+#ifdef _WIN32
+            LiveDiagLogger::Log("[rts] Unhandled exception in RunLoop");
+#endif
+            if (!stop_requested_.load()) {
+                NotifyState(StateError, "直播画面连接异常，请稍后重试");
+            }
+        }
+    }
+
+    void RunLoopImpl() {
         const auto* rts = LoadRtsFuncs();
-        if (!rts || rts->api_version != 2) {
+        if (!rts || rts->api_version != 2 || !rts->read) {
             NotifyState(StateError, "当前版本尚未包含直播画面播放组件");
             return;
         }
@@ -940,6 +1216,16 @@ private:
         AVFrame* frame = av_frame_alloc();
         AVFrame* sw_frame = av_frame_alloc();
         AVPacket* pkt = av_packet_alloc();
+        if (!frame || !sw_frame || !pkt) {
+            LiveDiagLogger::Log("[vdec] Failed to allocate AVFrame/AVPacket");
+            av_packet_free(&pkt);
+            av_frame_free(&sw_frame);
+            av_frame_free(&frame);
+            NotifyState(StateError, "直播解码初始化失败");
+            if (rts->close) rts->close(rts_handle);
+            return;
+        }
+
         std::vector<uint8_t> bgra_buf;
         int last_w = 0;
         int last_h = 0;
@@ -1032,8 +1318,11 @@ private:
             open_video_decoder(initial_codec, extra, extra ? stream_info.spspps_len : 0, stream_info.video_width, stream_info.video_height, true);
         }
 
-        const int default_audio_rate = stream_info.audio_sample_rate > 0 ? stream_info.audio_sample_rate : 48000;
-        const int default_audio_ch = stream_info.audio_channels > 0 ? stream_info.audio_channels : 2;
+        // 与 GuaAacDecoderCreate 保持一致的 HE-AAC (SBR) 采样率归一化（<= 24000 Hz 翻倍）
+        const int raw_audio_rate = stream_info.audio_sample_rate > 0 ? stream_info.audio_sample_rate : 48000;
+        const int default_audio_rate = raw_audio_rate <= 24000 ? raw_audio_rate * 2 : raw_audio_rate;
+        const int default_audio_ch = (stream_info.audio_channels > 0 && stream_info.audio_channels <= 8)
+            ? stream_info.audio_channels : 2;
 
         auto drain_decoded_frames = [&]() -> bool {
             bool hw_failed = false;
@@ -1191,42 +1480,45 @@ private:
                     }
 
                     if (!wait_good_keyframe) {
+                        // 使用 av_new_packet 拷贝视频帧，确保尾部满足 64B AV_INPUT_BUFFER_PADDING_SIZE
                         av_packet_unref(pkt);
-                        pkt->data = static_cast<uint8_t*>(rf->buf);
-                        pkt->size = rf->size;
-                        pkt->pts = static_cast<int64_t>(rf->pts);
-                        pkt->dts = static_cast<int64_t>(rf->dts);
-                        if (is_key) pkt->flags |= AV_PKT_FLAG_KEY;
+                        if (av_new_packet(pkt, rf->size) == 0) {
+                            std::memcpy(pkt->data, rf->buf, static_cast<size_t>(rf->size));
+                            pkt->pts = static_cast<int64_t>(rf->pts);
+                            pkt->dts = static_cast<int64_t>(rf->dts);
+                            if (is_key) pkt->flags |= AV_PKT_FLAG_KEY;
 
-                        int send_rc = avcodec_send_packet(vdec, pkt);
-                        if (send_rc == AVERROR(EAGAIN)) {
-                            drain_decoded_frames();
-                            send_rc = avcodec_send_packet(vdec, pkt);
-                        }
+                            int send_rc = avcodec_send_packet(vdec, pkt);
+                            if (send_rc == AVERROR(EAGAIN)) {
+                                drain_decoded_frames();
+                                send_rc = avcodec_send_packet(vdec, pkt);
+                            }
+                            av_packet_unref(pkt);
 
-                        if (send_rc == 0) {
-                            consecutive_send_errors = 0;
-                            if (!drain_decoded_frames() && hw_decode_active) {
-                                sw_fallback_forced = true;
-                                open_video_decoder(active_codec_id, nullptr, 0, stream_info.video_width, stream_info.video_height, false);
-                                wait_good_keyframe = false;
-                            }
-                        } else {
-                            consecutive_send_errors++;
-                            if (consecutive_send_errors == 1 || consecutive_send_errors == 10) {
-                                LiveDiagLogger::Log("[vdec] avcodec_send_packet failed rc=%d (streak=%d, hw=%d)", send_rc, consecutive_send_errors, hw_decode_active ? 1 : 0);
-                            }
-                            if (decoded_frames_count == 0 && hw_decode_active && consecutive_send_errors >= 10) {
-                                LiveDiagLogger::Log("[vdec] Hardware decode failing, falling back to software decoder");
-                                sw_fallback_forced = true;
-                                open_video_decoder(active_codec_id, nullptr, 0, stream_info.video_width, stream_info.video_height, false);
-                                wait_good_keyframe = false;
-                            } else if (decoded_frames_count == 0 && !tried_alt_codec && consecutive_send_errors >= 25) {
-                                tried_alt_codec = true;
-                                const AVCodecID alt = (active_codec_id == AV_CODEC_ID_HEVC) ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC;
-                                LiveDiagLogger::Log("[vdec] Trying alternate codec %s after %d decode errors", alt == AV_CODEC_ID_HEVC ? "HEVC" : "H264", consecutive_send_errors);
-                                open_video_decoder(alt, nullptr, 0, stream_info.video_width, stream_info.video_height, false);
-                                wait_good_keyframe = false;
+                            if (send_rc == 0) {
+                                consecutive_send_errors = 0;
+                                if (!drain_decoded_frames() && hw_decode_active) {
+                                    sw_fallback_forced = true;
+                                    open_video_decoder(active_codec_id, nullptr, 0, stream_info.video_width, stream_info.video_height, false);
+                                    wait_good_keyframe = false;
+                                }
+                            } else {
+                                consecutive_send_errors++;
+                                if (consecutive_send_errors == 1 || consecutive_send_errors == 10) {
+                                    LiveDiagLogger::Log("[vdec] avcodec_send_packet failed rc=%d (streak=%d, hw=%d)", send_rc, consecutive_send_errors, hw_decode_active ? 1 : 0);
+                                }
+                                if (decoded_frames_count == 0 && hw_decode_active && consecutive_send_errors >= 10) {
+                                    LiveDiagLogger::Log("[vdec] Hardware decode failing, falling back to software decoder");
+                                    sw_fallback_forced = true;
+                                    open_video_decoder(active_codec_id, nullptr, 0, stream_info.video_width, stream_info.video_height, false);
+                                    wait_good_keyframe = false;
+                                } else if (decoded_frames_count == 0 && !tried_alt_codec && consecutive_send_errors >= 25) {
+                                    tried_alt_codec = true;
+                                    const AVCodecID alt = (active_codec_id == AV_CODEC_ID_HEVC) ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC;
+                                    LiveDiagLogger::Log("[vdec] Trying alternate codec %s after %d decode errors", alt == AV_CODEC_ID_HEVC ? "HEVC" : "H264", consecutive_send_errors);
+                                    open_video_decoder(alt, nullptr, 0, stream_info.video_width, stream_info.video_height, false);
+                                    wait_good_keyframe = false;
+                                }
                             }
                         }
                     }
@@ -1235,33 +1527,43 @@ private:
                 // Native RTS SDK 经 AacdDecodeCallback 解码后直接输出 S16LE PCM
                 const int sr = default_audio_rate;
                 const int ch = default_audio_ch;
-                if (sr != audio_in_rate || ch != audio_in_ch) {
-                    if (audio_out.Init(sr, ch)) {
-                        audio_in_rate = sr;
-                        audio_in_ch = ch;
-                        if (swr) swr_free(&swr);
-                        AVChannelLayout in_layout{}, out_layout{};
-                        av_channel_layout_default(&in_layout, ch);
-                        av_channel_layout_default(&out_layout, audio_out.MixChannels());
-                        swr_alloc_set_opts2(
-                            &swr,
-                            &out_layout, AV_SAMPLE_FMT_FLT, audio_out.MixSampleRate(),
-                            &in_layout, AV_SAMPLE_FMT_S16, sr,
-                            0, nullptr);
-                        if (swr) swr_init(swr);
+                if (!audio_out.IsInitialized() || sr != audio_in_rate || ch != audio_in_ch) {
+                    if (audio_out.CanRetryInit()) {
+                        if (audio_out.Init(sr, ch)) {
+                            audio_in_rate = sr;
+                            audio_in_ch = ch;
+                            if (swr) swr_free(&swr);
+                            AVChannelLayout in_layout{}, out_layout{};
+                            av_channel_layout_default(&in_layout, ch);
+                            av_channel_layout_default(&out_layout, audio_out.MixChannels());
+                            const int opt_rc = swr_alloc_set_opts2(
+                                &swr,
+                                &out_layout, AV_SAMPLE_FMT_FLT, audio_out.MixSampleRate(),
+                                &in_layout, AV_SAMPLE_FMT_S16, sr,
+                                0, nullptr);
+                            if (opt_rc < 0 || !swr || swr_init(swr) < 0) {
+                                if (swr) swr_free(&swr);
+                            }
+                        } else if (swr) {
+                            swr_free(&swr);
+                        }
                     }
                 }
-                if (swr) {
+                if (audio_out.IsInitialized() && swr) {
                     const int in_samples = rf->size / (ch * 2);
-                    const int max_out = static_cast<int>(av_rescale_rnd(
-                        swr_get_delay(swr, sr) + in_samples,
-                        audio_out.MixSampleRate(), sr, AV_ROUND_UP));
-                    audio_float_buf.resize(static_cast<size_t>(max_out) * static_cast<size_t>(audio_out.MixChannels()));
-                    const uint8_t* in_planes[1] = { static_cast<const uint8_t*>(rf->buf) };
-                    uint8_t* out_planes[1] = { reinterpret_cast<uint8_t*>(audio_float_buf.data()) };
-                    const int out_frames = swr_convert(swr, out_planes, max_out, in_planes, in_samples);
-                    if (out_frames > 0) {
-                        audio_out.WriteFloatInterleaved(audio_float_buf.data(), out_frames, volume_.load(), muted_.load());
+                    if (in_samples > 0) {
+                        const int max_out = static_cast<int>(av_rescale_rnd(
+                            swr_get_delay(swr, sr) + in_samples,
+                            audio_out.MixSampleRate(), sr, AV_ROUND_UP));
+                        if (max_out > 0) {
+                            audio_float_buf.resize(static_cast<size_t>(max_out) * static_cast<size_t>(audio_out.MixChannels()));
+                            const uint8_t* in_planes[1] = { static_cast<const uint8_t*>(rf->buf) };
+                            uint8_t* out_planes[1] = { reinterpret_cast<uint8_t*>(audio_float_buf.data()) };
+                            const int out_frames = swr_convert(swr, out_planes, max_out, in_planes, in_samples);
+                            if (out_frames > 0) {
+                                audio_out.WriteFloatInterleaved(audio_float_buf.data(), out_frames, volume_.load(), muted_.load());
+                            }
+                        }
                     }
                 }
             }
@@ -1285,6 +1587,7 @@ private:
     }
 
     gua_rts_callbacks callbacks_{};
+    std::mutex lifecycle_mu_;
     std::string url_;
     std::thread worker_;
     std::atomic<bool> stop_requested_{false};

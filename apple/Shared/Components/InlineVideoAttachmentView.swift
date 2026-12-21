@@ -289,6 +289,7 @@ public struct VideoFullscreenModalView: View {
     public let onDismiss: () -> Void
 
     @State private var playbackFailed = false
+    @State private var cachedSignedUrl: String
 
     public init(
         file: FileBody,
@@ -300,6 +301,7 @@ public struct VideoFullscreenModalView: View {
         self.resolveMediaUrl = resolveMediaUrl
         self.onOpenExternally = onOpenExternally
         self.onDismiss = onDismiss
+        self._cachedSignedUrl = State(initialValue: resolveMediaUrl(file.url))
     }
 
     public var body: some View {
@@ -326,7 +328,7 @@ public struct VideoFullscreenModalView: View {
                     }
                     .buttonStyle(.plain)
                 }
-            } else if let url = URL(string: resolveMediaUrl(file.url)) {
+            } else if let url = URL(string: cachedSignedUrl) {
                 EmbeddedAVPlayerBox(
                     videoURL: url,
                     compact: false,
@@ -534,6 +536,7 @@ private struct EmbeddedAVPlayerBox: View {
     }
 
     private func setupAndMonitorPlayer() async {
+        self.player?.pause()
         let item = AVPlayerItem(url: videoURL)
         let avPlayer = AVPlayer(playerItem: item)
         avPlayer.isMuted = isMuted
@@ -553,6 +556,11 @@ private struct EmbeddedAVPlayerBox: View {
 
         if let cmDuration = try? await item.asset.load(.duration), cmDuration.seconds.isFinite && cmDuration.seconds > 0 {
             durationSec = cmDuration.seconds
+        }
+
+        guard !Task.isCancelled else {
+            avPlayer.pause()
+            return
         }
 
         avPlayer.play()

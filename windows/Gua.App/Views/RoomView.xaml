@@ -8,6 +8,7 @@
     <Grid x:Name="RoomRootGrid" Background="{StaticResource GuaBgBrush}">
         <Grid.RowDefinitions>
             <RowDefinition x:Name="TopBarRow" Height="Auto" />
+            <RowDefinition x:Name="ReconnectBarRow" Height="Auto" />
             <RowDefinition x:Name="LiveStageRow" Height="Auto" />
             <RowDefinition x:Name="MessagesRow" Height="*" />
             <RowDefinition x:Name="InputBarRow" Height="Auto" />
@@ -94,10 +95,44 @@
             </Grid>
         </Border>
 
+        <!-- 断链重连状态条（仅在 ConnectionState == Failed 时展示，正常连接时完全隐藏） -->
+        <Border
+            x:Name="ReconnectBanner"
+            Grid.Row="1"
+            Visibility="Collapsed"
+            Background="#2BEF4444"
+            BorderBrush="#4DEF4444"
+            BorderThickness="0,0,0,1"
+            Padding="14,7">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock
+                    Grid.Column="0"
+                    Text="语音连接已断开"
+                    FontSize="12"
+                    Foreground="#FCA5A5"
+                    VerticalAlignment="Center" />
+                <Button
+                    x:Name="ReconnectVoiceButton"
+                    Grid.Column="1"
+                    Content="重新连接"
+                    FontSize="12"
+                    Padding="12,4"
+                    CornerRadius="8"
+                    Background="#4DEF4444"
+                    Foreground="White"
+                    BorderThickness="0"
+                    Click="OnReconnectVoiceClick" />
+            </Grid>
+        </Border>
+
         <!-- 看播画面区（竖屏/常规嵌入 16:9，全屏时自动铺满整个窗口） -->
         <Grid
             x:Name="LiveStageContainer"
-            Grid.Row="1"
+            Grid.Row="2"
             Visibility="Collapsed"
             Background="#05070B"
             Height="360"
@@ -126,6 +161,23 @@
                 FontSize="14"
                 Foreground="#CBD5E1"
                 Visibility="Collapsed" />
+
+            <!-- 全屏弹幕发送失败轻提示 -->
+            <Border
+                x:Name="FullscreenDanmakuErrorBanner"
+                Visibility="Collapsed"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Bottom"
+                Margin="0,0,0,62"
+                Padding="12,6"
+                CornerRadius="10"
+                Background="#CC7F1D1D"
+                IsHitTestVisible="False">
+                <TextBlock
+                    x:Name="FullscreenDanmakuErrorText"
+                    FontSize="12"
+                    Foreground="#FEE2E2" />
+            </Border>
 
             <!-- 左上：LIVE + 主播名 -->
             <Border
@@ -244,6 +296,7 @@
                         CornerRadius="16"
                         Background="#66141722"
                         BorderBrush="{StaticResource GuaBorderBrush}"
+                        TextChanged="OnFullscreenDanmakuTextChanged"
                         KeyDown="OnFullscreenDanmakuKeyDown" />
 
                     <!-- 右下：全屏麦克风 + 静音 + 全屏切换 -->
@@ -288,7 +341,7 @@
         </Grid>
 
         <!-- 消息流区域 + 严格限定在本区域内的右侧浮动语音列（绝不遮挡底部输入栏） -->
-        <Grid x:Name="MessagesAreaGrid" Grid.Row="2">
+        <Grid x:Name="MessagesAreaGrid" Grid.Row="3">
             <ScrollViewer
                 x:Name="MessagesScroller"
                 VerticalScrollBarVisibility="Auto"
@@ -327,7 +380,7 @@
         <!-- 底部输入栏：左侧 + 菜单（图片/视频、文件、开播）、文本框、静默字节计数、68 纯动图表情面板、发送 -->
         <Border
             x:Name="InputBarBorder"
-            Grid.Row="3"
+            Grid.Row="4"
             Background="{StaticResource GuaSurfaceBrush}"
             BorderBrush="{StaticResource GuaBorderBrush}"
             BorderThickness="0,1,0,0"

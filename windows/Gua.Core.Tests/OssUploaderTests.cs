@@ -214,4 +214,169 @@ public sealed class OssUploaderTests
             if (File.Exists(ckptFile)) File.Delete(ckptFile);
         }
     }
+
+    [Fact]
+    public async Task MultipartUpload_RecoversOnceFromHttp404StaleCheckpointOnPartUpload()
+    {
+        var tmpFile = Path.Combine(Path.GetTempPath(), $"gua_404_part_{Guid.NewGuid():N}.bin");
+        var ckptFile = Path.Combine(Path.GetTempPath(), $"gua_ckpt_{Guid.NewGuid():N}.json");
+        try
+        {
+            await using (var fs = File.Create(tmpFile))
+            {
+                fs.SetLength(OssUploader.MultipartThresholdBytes);
+            }
+
+            // 1) 先制造一次中途失败以持久化旧 uploadId=up_stale
+            var seedHandler = new RecordingHandler((req, _) =>
+            {
+                var url = req.RequestUri?.ToString() ?? string.Empty;
+                if (req.Method == HttpMethod.Post && url.Contains("?uploads"))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("<InitiateMultipartUploadResult><UploadId>up_stale</UploadId></InitiateMultipartUploadResult>")
+                    });
+                }
+                if (req.Method == HttpMethod.Put && url.Contains("partNumber=1"))
+                {
+                    var resp = new HttpResponseMessage(HttpStatusCode.OK);
+                    resp.Headers.ETag = new EntityTagHeaderValue("\"etag_old_1\"");
+                    return Task.FromResult(resp);
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            });
+
+            using (var seedHttp = new HttpClient(seedHandler))
+            {
+                var seedUploader = new OssUploader(seedHttp, ckptFile);
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    seedUploader.UploadFileAsync(MakeOssConfig(), tmpFile));
+            }
+            Assert.Contains("up_stale", await File.ReadAllTextAsync(ckptFile));
+
+            // 2) 恢复上传时对 up_stale 返回 404 NoSuchUpload，应自动清理断点并重新初始化 up_fresh 完成上传
+            var recoverHandler = new RecordingHandler((req, _) =>
+            {
+                var url = req.RequestUri?.ToString() ?? string.Empty;
+                if (url.Contains("uploadId=up_stale", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
+                    {
+                        Content = new StringContent("<Error><Code>NoSuchUpload</Code></Error>")
+                    });
+                }
+                if (req.Method == HttpMethod.Post && url.Contains("?uploads", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("<InitiateMultipartUploadResult><UploadId>up_fresh</UploadId></InitiateMultipartUploadResult>")
+                    });
+                }
+                if (req.Method == HttpMethod.Put && url.Contains("uploadId=up_fresh", StringComparison.Ordinal))
+                {
+                    var resp = new HttpResponseMessage(HttpStatusCode.OK);
+                    resp.Headers.ETag = new EntityTagHeaderValue("\"etag_fresh\"");
+                    return Task.FromResult(resp);
+                }
+                if (req.Method == HttpMethod.Post && url.Contains("uploadId=up_fresh", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest));
+            });
+
+            using var recoverHttp = new HttpClient(recoverHandler);
+            var uploader = new OssUploader(recoverHttp, ckptFile);
+            var body = await uploader.UploadFileAsync(MakeOssConfig(), tmpFile);
+
+            Assert.Equal(OssUploader.MultipartThresholdBytes, body.Size);
+            Assert.Contains(recoverHandler.Requests, r => r.Method == HttpMethod.Put && r.Url.Contains("uploadId=up_stale"));
+            Assert.Single(recoverHandler.Requests, r => r.Method == HttpMethod.Post && r.Url.Contains("?uploads"));
+            Assert.Single(recoverHandler.Requests, r => r.Method == HttpMethod.Post && r.Url.Contains("uploadId=up_fresh"));
+            Assert.DoesNotContain("up_stale", await File.ReadAllTextAsync(ckptFile));
+        }
+        finally
+        {
+            if (File.Exists(tmpFile)) File.Delete(tmpFile);
+            if (File.Exists(ckptFile)) File.Delete(ckptFile);
+        }
+    }
+
+    [Fact]
+    public async Task MultipartUpload_RecoversOnceFromHttp404OnComplete_AndIgnoresInvalidChunkSizeCheckpoint()
+    {
+        var tmpFile = Path.Combine(Path.GetTempPath(), $"gua_404_complete_{Guid.NewGuid():N}.bin");
+        var ckptFile = Path.Combine(Path.GetTempPath(), $"gua_ckpt_{Guid.NewGuid():N}.json");
+        try
+        {
+            await using (var fs = File.Create(tmpFile))
+            {
+                fs.SetLength(OssUploader.MultipartThresholdBytes);
+            }
+
+            // 写入 ChunkSize == 0 的损坏断点，验证加载时被忽略不会除零崩溃
+            var cfg = MakeOssConfig();
+            var fi = new FileInfo(tmpFile);
+            var key = $"{cfg.OssBucket}|{fi.Name}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
+            var invalidCkpt = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                [key] = new
+                {
+                    ObjectKey = "gua/bad.bin",
+                    UploadId = "up_zero_chunk",
+                    ChunkSize = 0L,
+                    CompletedParts = new Dictionary<int, string>(),
+                    UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                }
+            });
+            await File.WriteAllTextAsync(ckptFile, invalidCkpt);
+
+            var initCount = 0;
+            var handler = new RecordingHandler((req, _) =>
+            {
+                var url = req.RequestUri?.ToString() ?? string.Empty;
+                if (req.Method == HttpMethod.Post && url.Contains("?uploads", StringComparison.Ordinal))
+                {
+                    var id = Interlocked.Increment(ref initCount) == 1 ? "up_first" : "up_second";
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent($"<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>")
+                    });
+                }
+                if (req.Method == HttpMethod.Put && url.Contains("partNumber=", StringComparison.Ordinal))
+                {
+                    var resp = new HttpResponseMessage(HttpStatusCode.OK);
+                    resp.Headers.ETag = new EntityTagHeaderValue("\"etag_ok\"");
+                    return Task.FromResult(resp);
+                }
+                if (req.Method == HttpMethod.Post && url.Contains("uploadId=up_first", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
+                    {
+                        Content = new StringContent("<Error><Code>NoSuchUpload</Code></Error>")
+                    });
+                }
+                if (req.Method == HttpMethod.Post && url.Contains("uploadId=up_second", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest));
+            });
+
+            using var http = new HttpClient(handler);
+            var uploader = new OssUploader(http, ckptFile);
+            var body = await uploader.UploadFileAsync(MakeOssConfig(), tmpFile);
+
+            Assert.Equal(OssUploader.MultipartThresholdBytes, body.Size);
+            Assert.Equal(2, initCount);
+            Assert.DoesNotContain(handler.Requests, r => r.Url.Contains("up_zero_chunk", StringComparison.Ordinal));
+            Assert.Single(handler.Requests, r => r.Method == HttpMethod.Post && r.Url.Contains("uploadId=up_second"));
+        }
+        finally
+        {
+            if (File.Exists(tmpFile)) File.Delete(tmpFile);
+            if (File.Exists(ckptFile)) File.Delete(ckptFile);
+        }
+    }
 }

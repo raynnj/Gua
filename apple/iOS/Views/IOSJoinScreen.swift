@@ -134,7 +134,7 @@ public struct IOSJoinScreen: View {
                                 .autocorrectionDisabled(true)
                                 .onChange(of: roomCode) { _, newValue in
                                     let filtered = String(
-                                        newValue.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+                                        newValue.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
                                             .prefix(32)
                                     )
                                     if filtered != newValue { roomCode = filtered }

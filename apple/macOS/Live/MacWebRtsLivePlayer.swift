@@ -10,6 +10,9 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
     private static let fallbackCdnUrl = "https://g.alicdn.com/apsara-media-box/imp-web-rts-sdk/2.15.0/aliyun-rts-sdk.js"
     private static let logMessageHandlerName = "guaLog"
 
+    public var onPlaybackError: (@MainActor (String) -> Void)?
+
+    private let diagLogger = AsyncDiagLogger()
     private var webView: WKWebView?
     private weak var containerView: NSView?
     private var pageLoaded = false
@@ -79,13 +82,22 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
 
     public func releasePlayer() {
         stop()
+        teardownWebView()
+        containerView = nil
+        onPlaybackError = nil
+        diagLogger.close()
+    }
+
+    private func teardownWebView() {
         if let wv = webView {
-            wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.logMessageHandlerName)
+            wv.stopLoading()
             wv.navigationDelegate = nil
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.logMessageHandlerName)
+            wv.configuration.userContentController.removeAllUserScripts()
+            wv.loadHTMLString("", baseURL: nil)
             wv.removeFromSuperview()
         }
         webView = nil
-        containerView = nil
         pageLoaded = false
     }
 
@@ -159,6 +171,7 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
         pageLoaded = true
         appendDiagnosticLog("WKWebView didFinish navigation")
         if let url = pendingUrl {
@@ -167,11 +180,19 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
     }
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else { return }
+        if (error as NSError).code == NSURLErrorCancelled { return }
         appendDiagnosticLog("WKWebView didFail navigation: \(error.localizedDescription)")
+        teardownWebView()
+        onPlaybackError?("直播画面加载失败，请稍后重试")
     }
 
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else { return }
+        if (error as NSError).code == NSURLErrorCancelled { return }
         appendDiagnosticLog("WKWebView didFailProvisionalNavigation: \(error.localizedDescription)")
+        teardownWebView()
+        onPlaybackError?("直播画面加载失败，请稍后重试")
     }
 
     fileprivate func handleScriptLog(_ message: String) {
@@ -184,27 +205,7 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
     }
 
     private func appendDiagnosticLog(_ line: String) {
-        let formatter = ISO8601DateFormatter()
-        let entry = "[\(formatter.string(from: Date()))] \(line)\n"
-        guard let data = entry.data(using: .utf8),
-              let logsDir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
-                .appendingPathComponent("Logs/Gua", isDirectory: true) else {
-            return
-        }
-        do {
-            try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
-            let logFile = logsDir.appendingPathComponent("live.log")
-            if FileManager.default.fileExists(atPath: logFile.path) {
-                let handle = try FileHandle(forWritingTo: logFile)
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                try handle.write(contentsOf: data)
-            } else {
-                try data.write(to: logFile, options: .atomic)
-            }
-        } catch {
-            // 诊断日志写入失败不影响播放主流程
-        }
+        diagLogger.log(line)
     }
 
     private func buildPlayerHTML(useCdnFallback: Bool) -> String {
@@ -373,6 +374,101 @@ private final class ScriptMessageProxy: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         owner?.handleScriptLog(String(describing: message.body))
+    }
+}
+
+/// 后台串行诊断日志记录器：复用单个 ISO8601DateFormatter 与长驻 FileHandle，超 512 KB 自动截断轮转并脱敏 auth_key。
+private final class AsyncDiagLogger: @unchecked Sendable {
+    private static let maxLogBytes: UInt64 = 512 * 1024
+    private static let authKeyRegex = try? NSRegularExpression(
+        pattern: #"auth_key=[^&\s"']+"#,
+        options: [.caseInsensitive]
+    )
+
+    private let queue = DispatchQueue(label: "com.gua.macos.live.diaglog", qos: .utility)
+    private let formatter = ISO8601DateFormatter()
+    private var fileHandle: FileHandle?
+    private var currentSize: UInt64 = 0
+
+    deinit {
+        if let handle = fileHandle {
+            try? handle.close()
+        }
+    }
+
+    func log(_ rawLine: String) {
+        let now = Date()
+        queue.async { [weak self] in
+            self?.writeOnQueue(rawLine, timestamp: now)
+        }
+    }
+
+    func close() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let handle = self.fileHandle {
+                try? handle.close()
+                self.fileHandle = nil
+            }
+            self.currentSize = 0
+        }
+    }
+
+    private func writeOnQueue(_ rawLine: String, timestamp: Date) {
+        let redacted = Self.redactSensitiveTokens(rawLine)
+        let entry = "[\(formatter.string(from: timestamp))] \(redacted)\n"
+        guard let data = entry.data(using: .utf8) else { return }
+        guard let handle = ensureHandle() else { return }
+
+        do {
+            if currentSize + UInt64(data.count) > Self.maxLogBytes {
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+                currentSize = 0
+            }
+            try handle.write(contentsOf: data)
+            currentSize += UInt64(data.count)
+        } catch {
+            try? handle.close()
+            fileHandle = nil
+            currentSize = 0
+        }
+    }
+
+    private func ensureHandle() -> FileHandle? {
+        if let existing = fileHandle {
+            return existing
+        }
+        guard let logsDir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Logs/Gua", isDirectory: true) else {
+            return nil
+        }
+        do {
+            try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            let logFile = logsDir.appendingPathComponent("live.log")
+            if !FileManager.default.fileExists(atPath: logFile.path) {
+                FileManager.default.createFile(atPath: logFile.path, contents: nil)
+            }
+            let handle = try FileHandle(forUpdating: logFile)
+            let endOffset = try handle.seekToEnd()
+            if endOffset > Self.maxLogBytes {
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+                currentSize = 0
+            } else {
+                currentSize = endOffset
+            }
+            fileHandle = handle
+            return handle
+        } catch {
+            return nil
+        }
+    }
+
+    private static func redactSensitiveTokens(_ text: String) -> String {
+        guard let regex = authKeyRegex else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "auth_key=<redacted>")
     }
 }
 

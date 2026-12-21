@@ -3,11 +3,17 @@ import UIKit
 
 @MainActor
 final class GuaIOSAppDelegate: NSObject, UIApplicationDelegate {
+    var onWillTerminate: (@MainActor () -> Void)?
+
     func application(
         _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
         OrientationManager.shared.orientationLock
+    }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        onWillTerminate?()
     }
 }
 
@@ -39,6 +45,12 @@ struct GuaIOSApp: App {
                 )
             }
             .preferredColorScheme(.dark)
+            .onAppear {
+                appDelegate.onWillTerminate = { [viewModel] in
+                    viewModel.leaveRoom()
+                }
+                PlatformUtils.sweepStaleUploadTempFiles()
+            }
             .onChange(of: viewModel.watchingStream) { _, watching in
                 UIApplication.shared.isIdleTimerDisabled = (watching != nil)
             }

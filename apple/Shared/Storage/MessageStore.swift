@@ -22,8 +22,13 @@ public actor MessageStore {
         var handle: OpaquePointer?
         if sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK {
             self.db = handle
+            sqlite3_busy_timeout(handle, 3000)
+            sqlite3_exec(handle, "PRAGMA journal_mode=WAL;", nil, nil, nil)
             Self.createSchema(db: handle)
         } else {
+            if let handle {
+                sqlite3_close(handle)
+            }
             self.db = nil
         }
     }
@@ -83,14 +88,57 @@ public actor MessageStore {
     @discardableResult
     public func insertAll(roomCode: String, items: [ChatItem]) -> Int {
         guard let db, !items.isEmpty else { return 0 }
-        sqlite3_exec(db, "BEGIN TRANSACTION;", nil, nil, nil)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            return 0
+        }
+        let sql = """
+        INSERT OR IGNORE INTO local_messages
+        (id, room_code, sender_uid, sender_name, sender_avatar, ts, type, body_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return 0
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let encoder = ProtocolJSON.makeEncoder()
         var inserted = 0
+        var failed = false
         for item in items {
-            if insert(roomCode: roomCode, item: item) {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+
+            let clampedAvatar = min(max(item.avatar, 0), AvatarSpec.maxAvatarId)
+            let bodyJson = (try? encoder.encode(item.body))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+
+            sqlite3_bind_text(stmt, 1, item.id, -1, sqliteTransient)
+            sqlite3_bind_text(stmt, 2, roomCode, -1, sqliteTransient)
+            sqlite3_bind_text(stmt, 3, item.uid, -1, sqliteTransient)
+            sqlite3_bind_text(stmt, 4, item.name, -1, sqliteTransient)
+            sqlite3_bind_int(stmt, 5, Int32(clampedAvatar))
+            sqlite3_bind_int64(stmt, 6, item.ts)
+            sqlite3_bind_text(stmt, 7, item.type, -1, sqliteTransient)
+            sqlite3_bind_text(stmt, 8, bodyJson, -1, sqliteTransient)
+
+            if sqlite3_step(stmt) != SQLITE_DONE {
+                failed = true
+                break
+            }
+            if sqlite3_changes(db) > 0 {
                 inserted += 1
             }
         }
-        sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+        if failed {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return 0
+        }
+        if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return 0
+        }
         return inserted
     }
 

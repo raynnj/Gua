@@ -47,6 +47,8 @@ resolve_val() {
 
 swift_escape() {
   local s="$1"
+  s="${s//$'\r'/}"
+  s="${s//$'\n'/}"
   s="${s//\\/\\\\}"
   s="${s//\"/\\\"}"
   printf '%s' "$s"

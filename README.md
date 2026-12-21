@@ -50,7 +50,7 @@ Gua/
 
 ## 本地配置（编译期注入）
 
-为避免在 App 界面暴露配置入口且防止密钥泄露，阿里云相关配置通过本地配置文件在构建时注入，**切勿提交到 Git 仓库**。分别在 `android/local.properties` 或 `windows/local.secrets.props`（参考对应 `.example` 模板）中填入：
+为避免在 App 界面暴露配置入口且防止密钥泄露，阿里云相关配置通过本地配置文件在构建时注入，**切勿提交到 Git 仓库**。分别在 `android/local.properties`、`windows/local.secrets.props` 或 `apple/Config/LocalSecrets.xcconfig`（参考对应 `.example` 模板）中填入：
 
 ```properties
 GUA_ARTC_APP_ID=your_artc_app_id

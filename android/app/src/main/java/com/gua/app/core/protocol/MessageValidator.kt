@@ -77,6 +77,69 @@ object MessageValidator {
     }
 
     /**
+     * 按实际序列化后的报文体积（<= MAX_PACKET_BYTES）安全截断附件文件名：
+     * - 后缀原始 UTF-8 字节限制 <= 16 B
+     * - 按 Unicode 码点边界收缩主文件名，每次用实测序列化字节数校验（覆盖 JSON 转义膨胀）
+     * - 若主文件名缩空后仍超限，回退 "file" + ext -> "file"，绝不反向放大
+     */
+    fun fitFileBodyToPacketLimit(
+        fileBody: FileBody,
+        measurePacketBytes: (FileBody) -> Int
+    ): FileBody {
+        if (measurePacketBytes(fileBody) <= MAX_PACKET_BYTES) return fileBody
+
+        val rawName = fileBody.fileName
+        val dotIdx = rawName.lastIndexOf('.')
+        val rawExt = if (dotIdx > 0 && dotIdx < rawName.lastIndex) {
+            rawName.substring(dotIdx)
+        } else {
+            ""
+        }
+        val ext = if (rawExt.isNotEmpty() && utf8ByteLength(rawExt) <= 16) rawExt else ""
+        val stem = if (ext.isNotEmpty()) rawName.substring(0, dotIdx) else rawName
+
+        val boundaries = buildList {
+            add(0)
+            var idx = 0
+            while (idx < stem.length) {
+                idx += Character.charCount(stem.codePointAt(idx))
+                add(idx)
+            }
+        }
+
+        var lo = 1
+        var hi = boundaries.lastIndex
+        var bestBoundaryIdx = 0
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val candidateName = stem.substring(0, boundaries[mid]) + ext
+            val candidate = fileBody.copy(fileName = candidateName)
+            if (measurePacketBytes(candidate) <= MAX_PACKET_BYTES) {
+                bestBoundaryIdx = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+
+        if (bestBoundaryIdx > 0) {
+            val fittedName = stem.substring(0, boundaries[bestBoundaryIdx]) + ext
+            if (fittedName.isNotBlank()) {
+                return fileBody.copy(fileName = fittedName)
+            }
+        }
+
+        if (ext.isNotEmpty()) {
+            val fallbackWithExt = fileBody.copy(fileName = "file$ext")
+            if (measurePacketBytes(fallbackWithExt) <= MAX_PACKET_BYTES) {
+                return fallbackWithExt
+            }
+        }
+
+        return fileBody.copy(fileName = "file")
+    }
+
+    /**
      * 横屏弹幕严格过滤非文字消息（仅消费 text，忽略 file）。
      */
     fun isDanmakuEligible(item: ChatItem): Boolean = item.type == ChatTypes.TEXT

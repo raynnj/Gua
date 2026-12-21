@@ -27,11 +27,19 @@ GUA_API int32_t GUA_CALL gua_bridge_get_capabilities(void);
 
 // -------------------- ARTC Voice + DataChannel --------------------
 
+// Normalized connection status codes for gua_artc_conn_status_cb
+static const int32_t GUA_ARTC_CONN_DISCONNECTED = 0;
+static const int32_t GUA_ARTC_CONN_CONNECTING   = 1;
+static const int32_t GUA_ARTC_CONN_CONNECTED    = 2;
+static const int32_t GUA_ARTC_CONN_RECONNECTING = 3;
+static const int32_t GUA_ARTC_CONN_FAILED       = 4;
+
 typedef void (GUA_CALL *gua_artc_join_cb)(void* user_data, int32_t result, const char* channel_id, const char* user_id);
 typedef void (GUA_CALL *gua_artc_leave_cb)(void* user_data, int32_t result);
 typedef void (GUA_CALL *gua_artc_peer_cb)(void* user_data, const char* uid, int32_t is_online);
 typedef void (GUA_CALL *gua_artc_dc_cb)(void* user_data, const char* uid, const uint8_t* data, int32_t length);
 typedef void (GUA_CALL *gua_artc_volume_cb)(void* user_data, const char* uid, int32_t is_speaking, int32_t volume);
+typedef void (GUA_CALL *gua_artc_conn_status_cb)(void* user_data, int32_t status, int32_t reason);
 
 typedef struct gua_artc_callbacks {
     void* user_data;
@@ -40,6 +48,7 @@ typedef struct gua_artc_callbacks {
     gua_artc_peer_cb on_peer_presence;
     gua_artc_dc_cb on_data_channel_msg;
     gua_artc_volume_cb on_audio_volume;
+    gua_artc_conn_status_cb on_connection_status;
 } gua_artc_callbacks;
 
 GUA_API void* GUA_CALL gua_artc_create(const gua_artc_callbacks* callbacks);

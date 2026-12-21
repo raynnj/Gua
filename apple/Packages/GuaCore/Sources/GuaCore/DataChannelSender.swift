@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 
 public enum SendPriority: Sendable {
@@ -26,7 +27,7 @@ public actor DataChannelSender {
     private var normalQueue: [QueuedPacket] = []
     private var lowQueue: [QueuedPacket] = []
     private var recentWindow: [(tsMs: Int64, size: Int)] = []
-    private var lastLowSendMs: Int64 = 0
+    private var lastLowSendMs: Int64?
 
     private var workerTask: Task<Void, Never>?
     private var wakeupContinuation: CheckedContinuation<Void, Never>?
@@ -36,7 +37,7 @@ public actor DataChannelSender {
         maxBytesPerSec: Int = 20 * 1024,
         maxPacketsPerSec: Int = 30,
         lowPrioritySpacingMs: Int64 = 50,
-        clockMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+        clockMs: @escaping @Sendable () -> Int64 = { Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000) },
         transmit: @escaping @Sendable (Data) -> Void
     ) {
         self.codec = codec
@@ -61,7 +62,7 @@ public actor DataChannelSender {
         normalQueue.removeAll()
         lowQueue.removeAll()
         recentWindow.removeAll()
-        lastLowSendMs = 0
+        lastLowSendMs = nil
         if let continuation = wakeupContinuation {
             wakeupContinuation = nil
             continuation.resume()
@@ -97,24 +98,35 @@ public actor DataChannelSender {
         return true
     }
 
-    private func pollNext() -> QueuedPacket? {
-        if !highQueue.isEmpty {
-            return highQueue.removeFirst()
+    private func peekNext() -> QueuedPacket? {
+        if let first = highQueue.first {
+            return first
         }
-        if !normalQueue.isEmpty {
-            return normalQueue.removeFirst()
+        if let first = normalQueue.first {
+            return first
         }
-        if !lowQueue.isEmpty {
-            return lowQueue.removeFirst()
+        if let first = lowQueue.first {
+            return first
         }
         return nil
     }
 
+    private func popNext(priority: SendPriority) -> QueuedPacket? {
+        switch priority {
+        case .high:
+            return highQueue.isEmpty ? nil : highQueue.removeFirst()
+        case .normal:
+            return normalQueue.isEmpty ? nil : normalQueue.removeFirst()
+        case .low:
+            return lowQueue.isEmpty ? nil : lowQueue.removeFirst()
+        }
+    }
+
     private func runLoop() async {
         while !Task.isCancelled {
-            guard let next = pollNext() else {
+            guard let candidate = peekNext() else {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    if Task.isCancelled || !highQueue.isEmpty || !normalQueue.isEmpty || !lowQueue.isEmpty {
+                    if Task.isCancelled || peekNext() != nil {
                         continuation.resume()
                     } else {
                         wakeupContinuation = continuation
@@ -123,7 +135,16 @@ public actor DataChannelSender {
                 continue
             }
 
-            await waitForRateBudget(next)
+            let waitMs = computeWaitMs(for: candidate)
+            if waitMs > 0 {
+                try? await Task.sleep(for: .milliseconds(waitMs))
+                // 醒来后重新按 HIGH > NORMAL > LOW 优先级 peek，防止 LOW 包阻塞新到达的 HIGH 聊天包
+                continue
+            }
+
+            guard let next = popNext(priority: candidate.priority) else {
+                continue
+            }
             if Task.isCancelled { break }
             transmit(next.data)
             let now = clockMs()
@@ -134,29 +155,28 @@ public actor DataChannelSender {
         }
     }
 
-    private func waitForRateBudget(_ item: QueuedPacket) async {
-        while !Task.isCancelled {
-            let now = clockMs()
-            while let first = recentWindow.first, now - first.tsMs >= 1000 {
-                recentWindow.removeFirst()
-            }
-            let usedBytes = recentWindow.reduce(0) { $0 + $1.size }
-            let usedPackets = recentWindow.count
-            let lowDelay: Int64 = item.priority == .low
-                ? max(0, lowPrioritySpacingMs - (now - lastLowSendMs))
-                : 0
-            let overBytes = usedBytes + item.data.count > maxBytesPerSec
-            let overCount = usedPackets + 1 > maxPacketsPerSec
-            if !overBytes && !overCount && lowDelay == 0 {
-                return
-            }
-            let windowWait: Int64 = if (overBytes || overCount), let first = recentWindow.first {
-                max(10, 1000 - (now - first.tsMs))
-            } else {
-                0
-            }
-            let waitMs = max(10, max(windowWait, lowDelay))
-            try? await Task.sleep(for: .milliseconds(waitMs))
+    private func computeWaitMs(for item: QueuedPacket) -> Int64 {
+        let now = clockMs()
+        while let first = recentWindow.first, now - first.tsMs >= 1000 || first.tsMs > now {
+            recentWindow.removeFirst()
         }
+        let usedBytes = recentWindow.reduce(0) { $0 + $1.size }
+        let usedPackets = recentWindow.count
+        let lowDelay: Int64 = if item.priority == .low, let lastLow = lastLowSendMs {
+            max(0, lowPrioritySpacingMs - max(0, now - lastLow))
+        } else {
+            0
+        }
+        let overBytes = usedBytes + item.data.count > maxBytesPerSec
+        let overCount = usedPackets + 1 > maxPacketsPerSec
+        if !overBytes && !overCount && lowDelay == 0 {
+            return 0
+        }
+        let windowWait: Int64 = if (overBytes || overCount), let first = recentWindow.first {
+            max(10, 1000 - max(0, now - first.tsMs))
+        } else {
+            0
+        }
+        return max(10, max(windowWait, lowDelay))
     }
 }

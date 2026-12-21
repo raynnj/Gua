@@ -65,11 +65,11 @@ class AliRtcVoiceEngine(
     }
 
     override fun leaveRoom() {
+        listener = null
         engine?.apply {
             unRegisterAudioVolumeObserver()
             leaveChannel()
         }
-        listener = null
     }
 
     override fun setMicMuted(muted: Boolean) {
@@ -101,13 +101,16 @@ class AliRtcVoiceEngine(
     }
 
     override fun release() {
-        engine?.apply {
+        listener = null
+        val rtc = engine
+        engine = null
+        rtc?.apply {
+            setRtcEngineEventListener(null)
+            setRtcEngineNotify(null)
             unRegisterAudioVolumeObserver()
             leaveChannel()
             destroy()
         }
-        engine = null
-        listener = null
     }
 
     private fun ensureEngine(): AliRtcEngine {
@@ -124,6 +127,24 @@ class AliRtcVoiceEngine(
             listener?.onJoinResult(result == 0, if (result == 0) null else "进入语音房间失败，请稍后重试")
         }
 
+        override fun onConnectionStatusChange(
+            status: AliRtcEngine.AliRtcConnectionStatus?,
+            reason: AliRtcEngine.AliRtcConnectionStatusChangeReason?
+        ) {
+            when (status) {
+                AliRtcEngine.AliRtcConnectionStatus.AliRtcConnectionStatusReconnecting -> {
+                    listener?.onConnectionReconnecting()
+                }
+                AliRtcEngine.AliRtcConnectionStatus.AliRtcConnectionStatusConnected -> {
+                    listener?.onConnectionRecovered()
+                }
+                AliRtcEngine.AliRtcConnectionStatus.AliRtcConnectionStatusFailed -> {
+                    listener?.onConnectionLost()
+                }
+                else -> Unit
+            }
+        }
+
         override fun onOccurError(error: Int, message: String?) {
             // 留作日志排查，不直接向用户界面泄露错误码术语
         }
@@ -136,6 +157,10 @@ class AliRtcVoiceEngine(
             }
         }
 
+        override fun onBye(code: Int) {
+            listener?.onConnectionLost()
+        }
+
         override fun onDataChannelMessage(uid: String?, msg: AliRtcEngine.AliRtcDataChannelMsg?) {
             val payload = msg?.data ?: return
             if (!uid.isNullOrBlank()) {
@@ -146,7 +171,10 @@ class AliRtcVoiceEngine(
 
     private val volumeObserver = object : AliRtcEngine.AliRtcAudioVolumeObserver() {
         override fun onAudioVolume(speakers: MutableList<AliRtcEngine.AliRtcAudioVolume>?, totalVolume: Int) {
-            if (speakers.isNullOrEmpty()) return
+            if (speakers.isNullOrEmpty()) {
+                listener?.onSpeakingUsersChanged(emptySet(), false)
+                return
+            }
             var localSpeaking = false
             val remoteSpeaking = mutableSetOf<String>()
             for (item in speakers) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <sstream>
@@ -54,8 +55,28 @@ std::string EscapeJson(const std::string& s) {
 
 #if GUA_HAS_ARTC_SDK
 
+template <typename Fn>
+struct MemberFnArg1;
+
+template <typename C, typename R, typename A1>
+struct MemberFnArg1<R (C::*)(A1)> {
+    using Arg1 = A1;
+};
+
+template <typename Fn>
+struct MemberFnArgs2;
+
+template <typename C, typename R, typename A1, typename A2>
+struct MemberFnArgs2<R (C::*)(A1, A2)> {
+    using Arg1 = A1;
+    using Arg2 = A2;
+};
+
 class GuaArtcContext final : public AliRTCSdk::AliEngineEventListener {
 public:
+    using OnByeSig = MemberFnArg1<decltype(&AliRTCSdk::AliEngineEventListener::OnBye)>;
+    using OnConnStatusSig = MemberFnArgs2<decltype(&AliRTCSdk::AliEngineEventListener::OnConnectionStatusChange)>;
+
     explicit GuaArtcContext(const gua_artc_callbacks& cbs) : callbacks_(cbs) {
         engine_ = AliRTCSdk::AliEngine::Create("");
         if (engine_) {
@@ -81,17 +102,24 @@ public:
     }
 
     ~GuaArtcContext() override {
-        std::lock_guard<std::mutex> lock(mu_);
-        destroyed_.store(true);
-        if (audio_mgr_) {
-            audio_mgr_->Release();
+        AliRTCSdk::IAliEngineAudioDeviceManager* audio_mgr = nullptr;
+        AliRTCSdk::AliEngine* engine = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            destroyed_.store(true);
+            audio_mgr = audio_mgr_;
             audio_mgr_ = nullptr;
-        }
-        if (engine_) {
-            engine_->SetEngineEventListener(nullptr);
-            engine_->LeaveChannel();
-            AliRTCSdk::AliEngine::Destroy();
+            engine = engine_;
             engine_ = nullptr;
+        }
+        // 释放锁后再执行 SDK 销毁与退房，避免 SDK 内部回调线程反向等待 mu_ 导致析构死锁
+        if (audio_mgr) {
+            audio_mgr->Release();
+        }
+        if (engine) {
+            engine->SetEngineEventListener(nullptr);
+            engine->LeaveChannel();
+            AliRTCSdk::AliEngine::Destroy();
         }
     }
 
@@ -237,6 +265,43 @@ public:
             }
         }
         callbacks_.on_audio_volume(callbacks_.user_data, "__commit__", 0, 0);
+    }
+
+    void OnConnectionLost() override {
+        if (destroyed_.load() || !callbacks_.on_connection_status) return;
+        callbacks_.on_connection_status(callbacks_.user_data, GUA_ARTC_CONN_RECONNECTING, 0);
+    }
+
+    void OnTryToReconnect() override {
+        if (destroyed_.load() || !callbacks_.on_connection_status) return;
+        callbacks_.on_connection_status(callbacks_.user_data, GUA_ARTC_CONN_RECONNECTING, 0);
+    }
+
+    void OnConnectionRecovery() override {
+        if (destroyed_.load() || !callbacks_.on_connection_status) return;
+        callbacks_.on_connection_status(callbacks_.user_data, GUA_ARTC_CONN_CONNECTED, 0);
+    }
+
+    void OnConnectionStatusChange(OnConnStatusSig::Arg1 status, OnConnStatusSig::Arg2 reason) override {
+        if (destroyed_.load() || !callbacks_.on_connection_status) return;
+        // AliEngineConnectionStatus: 0=Init, 1=Disconnected, 2=Connecting, 3=Connected, 4=Reconnecting, 5=Failed
+        const int s = static_cast<int>(status);
+        int32_t mapped = -1;
+        if (s == 3) {
+            mapped = GUA_ARTC_CONN_CONNECTED;
+        } else if (s == 4) {
+            mapped = GUA_ARTC_CONN_RECONNECTING;
+        } else if (s == 5) {
+            mapped = GUA_ARTC_CONN_FAILED;
+        }
+        if (mapped >= 0) {
+            callbacks_.on_connection_status(callbacks_.user_data, mapped, static_cast<int32_t>(reason));
+        }
+    }
+
+    void OnBye(OnByeSig::Arg1 code) override {
+        if (destroyed_.load() || !callbacks_.on_connection_status) return;
+        callbacks_.on_connection_status(callbacks_.user_data, GUA_ARTC_CONN_FAILED, static_cast<int32_t>(code));
     }
 
 private:

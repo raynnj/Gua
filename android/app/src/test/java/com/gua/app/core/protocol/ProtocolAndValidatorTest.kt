@@ -167,6 +167,140 @@ class ProtocolAndValidatorTest {
         assertTrue("Worst-case 680B text packet must be <= 900B, got ${encoded.size}", encoded.size <= MessageValidator.MAX_PACKET_BYTES)
     }
 
+    @Test
+    fun fitFileBodyToPacketLimit_handlesJsonEscapeExpansionLongExtAndZeroAvailFallback() {
+        fun measurePacket(body: FileBody): Int {
+            val chatData = ChatData(
+                id = "550e8400-e29b-41d4-a716-446655440000",
+                name = "测试好友",
+                avatar = 5,
+                type = ChatTypes.FILE,
+                body = json.toJsonObject(body)
+            )
+            val packet = DcPacket(
+                v = 1,
+                k = PacketKinds.CHAT,
+                uid = "u_12345678",
+                ts = 1_765_800_000_000L,
+                d = json.toJsonObject(chatData)
+            )
+            return codec.encode(packet).size
+        }
+
+        // 1) 包含大量 JSON 转义字符（引号、反斜杠）的长文件名，截断后实际 JSON 字节必须 <= 900B 且保留扩展名
+        val trickyName = ("\"\\quote\\slash\"").repeat(45) + ".mp4"
+        val trickyBody = FileBody(
+            kind = FileKinds.VIDEO,
+            url = "https://files.example.com/gua/20261221/abcdef123456.mp4",
+            fileName = trickyName,
+            mime = "video/mp4",
+            size = 12_345_678L,
+            w = 1920,
+            h = 1080,
+            dur = 60_000L
+        )
+        assertTrue(measurePacket(trickyBody) > MessageValidator.MAX_PACKET_BYTES)
+        val fittedTricky = MessageValidator.fitFileBodyToPacketLimit(trickyBody, ::measurePacket)
+        assertTrue(
+            "Escaped filename packet must fit <= 900B, got ${measurePacket(fittedTricky)}",
+            measurePacket(fittedTricky) <= MessageValidator.MAX_PACKET_BYTES
+        )
+        assertTrue("Short extension .mp4 should be preserved", fittedTricky.fileName.endsWith(".mp4"))
+
+        // 2) 超长扩展名（> 16 UTF-8 bytes）不得挤占截断空间，应按普通文件名截断
+        val hugeExtBody = trickyBody.copy(fileName = "clip." + "x".repeat(400))
+        val fittedHugeExt = MessageValidator.fitFileBodyToPacketLimit(hugeExtBody, ::measurePacket)
+        assertTrue(measurePacket(fittedHugeExt) <= MessageValidator.MAX_PACKET_BYTES)
+
+        // 3) 极长 URL 导致剩余可用空间为 0 时，必须安全回退为 "file"（绝不反向膨胀为 48 字节）
+        val hugeUrlBody = FileBody(
+            kind = FileKinds.FILE,
+            url = "https://files.example.com/" + "a".repeat(720),
+            fileName = "verylongfilename_that_must_shrink.bin",
+            mime = "application/octet-stream",
+            size = 1024L
+        )
+        val fittedZeroAvail = MessageValidator.fitFileBodyToPacketLimit(hugeUrlBody, ::measurePacket)
+        assertTrue(
+            "Fallback filename must be 'file' or 'file.bin', got ${fittedZeroAvail.fileName}",
+            fittedZeroAvail.fileName == "file" || fittedZeroAvail.fileName == "file.bin"
+        )
+        assertTrue(fittedZeroAvail.fileName.length <= "file.bin".length)
+
+        // 4) 含 4 字节 emoji 代理对的文件名截断后不得产生孤立代理字符
+        val emojiBody = trickyBody.copy(fileName = "\uD83D\uDE80".repeat(200) + ".png")
+        val fittedEmoji = MessageValidator.fitFileBodyToPacketLimit(emojiBody, ::measurePacket)
+        assertTrue(measurePacket(fittedEmoji) <= MessageValidator.MAX_PACKET_BYTES)
+        assertTrue(fittedEmoji.fileName.endsWith(".png"))
+        val stemOnly = fittedEmoji.fileName.removeSuffix(".png")
+        assertFalse(stemOnly.isNotEmpty() && Character.isHighSurrogate(stemOnly.last()))
+    }
+
+    @Test
+    fun codec_ignoresUnknownKeys_andHandlesNullableOrOmittedFileBodyFields() {
+        val rawEnvelope = """
+            {
+              "v": 1,
+              "k": "chat",
+              "uid": "u_peer",
+              "ts": 1765800000000,
+              "extraTop": "ignored",
+              "d": {
+                "id": "m_1",
+                "name": "Peer",
+                "avatar": 2,
+                "type": "file",
+                "futureField": 123,
+                "body": {
+                  "kind": "file",
+                  "url": "https://example.com/a.bin",
+                  "fileName": "a.bin",
+                  "size": 42,
+                  "unknownBodyKey": true
+                }
+              }
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val decoded = codec.decode(rawEnvelope)
+        assertEquals(PacketKinds.CHAT, decoded.k)
+        val item = json.fromJsonObject<ChatItem>(decoded.d)
+        val omittedFileBody = json.fromJsonObject<FileBody>(item.body)
+        assertNull(omittedFileBody.mime)
+        assertNull(omittedFileBody.w)
+        assertNull(omittedFileBody.h)
+        assertNull(omittedFileBody.dur)
+        assertEquals("a.bin", omittedFileBody.fileName)
+
+        // Explicit nulls for optional fields
+        val explicitNullJson = """
+            {"kind":"image","url":"https://example.com/b.png","fileName":"b.png","mime":null,"size":10,"w":null,"h":null,"dur":null}
+        """.trimIndent()
+        val parsedNulls = json.decodeFromString<FileBody>(explicitNullJson)
+        assertNull(parsedNulls.mime)
+        assertNull(parsedNulls.w)
+        assertNull(parsedNulls.h)
+        assertNull(parsedNulls.dur)
+    }
+
+    @Test
+    fun mergeMessagesInOrder_deduplicatesByIdAndSortsByTsThenId() {
+        fun msg(id: String, ts: Long) = ChatItem(
+            id = id,
+            uid = "u1",
+            ts = ts,
+            name = "A",
+            avatar = 0,
+            type = ChatTypes.TEXT,
+            body = json.toJsonObject(TextBody(id))
+        )
+
+        val existing = listOf(msg("m2", 200L), msg("m4", 300L))
+        val incoming = listOf(msg("m1", 100L), msg("m2", 200L), msg("m3", 200L))
+        val merged = com.gua.app.ui.room.mergeMessagesInOrder(existing, incoming)
+        assertEquals(listOf("m1", "m2", "m3", "m4"), merged.map { it.id })
+    }
+
     private fun resolveSharedDir(): File =
         File("../shared").takeIf { it.exists() }
             ?: File("../../shared")

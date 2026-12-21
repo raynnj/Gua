@@ -30,14 +30,12 @@ import com.gua.app.ui.theme.GuaTheme
 class MainActivity : ComponentActivity() {
 
     private val viewModel: RoomViewModel by viewModels()
-    private var pendingRoomToJoin: String? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         val micGranted = results[Manifest.permission.RECORD_AUDIO] == true || hasMicPermission()
-        val room = pendingRoomToJoin
-        pendingRoomToJoin = null
+        val room = viewModel.consumePendingRoomToJoin()
         if (micGranted && room != null) {
             viewModel.enterRoom(room)
         } else if (!micGranted) {
@@ -106,10 +104,12 @@ class MainActivity : ComponentActivity() {
                     RoomScreen(
                         state = state,
                         onLeaveRoom = viewModel::leaveRoom,
+                        onReconnectVoice = viewModel::reconnectVoice,
                         onToggleMic = viewModel::toggleMic,
                         onToggleDeafen = viewModel::toggleDeafen,
                         onMemberClick = viewModel::watchStreamer,
                         onCloseLive = viewModel::stopWatchingLive,
+                        onRetryLivePlayback = viewModel::retryLivePlayback,
                         onAttachSurface = viewModel::attachVideoSurface,
                         onSurfaceChanged = viewModel::onVideoSurfaceChanged,
                         onDetachSurface = viewModel::detachVideoSurface,
@@ -148,7 +148,7 @@ class MainActivity : ComponentActivity() {
         if (needed.isEmpty()) {
             viewModel.enterRoom(roomCode)
         } else {
-            pendingRoomToJoin = roomCode
+            viewModel.setPendingRoomToJoin(roomCode)
             permissionLauncher.launch(needed.toTypedArray())
         }
     }

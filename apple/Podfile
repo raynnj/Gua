@@ -22,9 +22,16 @@ post_install do |installer|
     aggregate_target.user_project.native_targets.each do |user_target|
       next unless user_target.name == 'Gua'
       user_target.build_configurations.each do |config|
-        flags = config.build_settings['SWIFT_ACTIVE_COMPILATION_CONDITIONS'] || '$(inherited)'
-        unless flags.to_s.include?('GUA_ENABLE_ALIYUN_SDK')
-          config.build_settings['SWIFT_ACTIVE_COMPILATION_CONDITIONS'] = "#{flags} GUA_ENABLE_ALIYUN_SDK"
+        flags = config.build_settings['SWIFT_ACTIVE_COMPILATION_CONDITIONS']
+        if flags.is_a?(Array)
+          unless flags.include?('GUA_ENABLE_ALIYUN_SDK')
+            config.build_settings['SWIFT_ACTIVE_COMPILATION_CONDITIONS'] = flags + ['GUA_ENABLE_ALIYUN_SDK']
+          end
+        else
+          flags_str = (flags || '$(inherited)').to_s
+          unless flags_str.split.include?('GUA_ENABLE_ALIYUN_SDK')
+            config.build_settings['SWIFT_ACTIVE_COMPILATION_CONDITIONS'] = "#{flags_str} GUA_ENABLE_ALIYUN_SDK".strip
+          end
         end
       end
     end

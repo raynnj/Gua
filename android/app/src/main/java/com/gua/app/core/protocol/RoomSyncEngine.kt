@@ -37,7 +37,7 @@ class RoomSyncEngine(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val selfPresenceProvider: () -> PresenceData,
     private val queryLocalHistory: suspend (sinceTs: Long, limit: Int) -> List<ChatItem>,
-    private val getLatestLocalTs: suspend () -> Long?,
+    private val getLatestLocalTs: suspend () -> Long? = { null },
     private val onChatMessageReceived: suspend (ChatItem) -> Unit,
     private val onSyncedMessagesReceived: suspend (List<ChatItem>) -> Unit = { items ->
         for (item in items) onChatMessageReceived(item)
@@ -64,6 +64,18 @@ class RoomSyncEngine(
     @Volatile private var receivedSyncResponseForActiveReq = false
 
     fun start(scope: CoroutineScope) {
+        startInternal(scope = scope, hasExplicitBaseline = false, explicitBaselineTs = null)
+    }
+
+    fun start(scope: CoroutineScope, initialBaselineTs: Long?) {
+        startInternal(scope = scope, hasExplicitBaseline = true, explicitBaselineTs = initialBaselineTs)
+    }
+
+    private fun startInternal(
+        scope: CoroutineScope,
+        hasExplicitBaseline: Boolean,
+        explicitBaselineTs: Long?
+    ) {
         stop()
         // 单一 3 秒定时心跳 + 超时清理
         heartbeatJob = scope.launch {
@@ -73,10 +85,11 @@ class RoomSyncEngine(
                 delay(PRESENCE_INTERVAL_MS)
             }
         }
-        // 进房后等待收集心跳并自动发起最近 10 分钟 / 100 条历史同步
+        // 进房后等待收集心跳并自动发起最近 10 分钟 / 100 条历史同步（基线时间戳在等待前固定，避免被等待期新消息污染）
         syncJob = scope.launch {
+            val baselineTs = if (hasExplicitBaseline) explicitBaselineTs else getLatestLocalTs()
             delay(SYNC_INITIAL_WAIT_MS)
-            performAutoSync()
+            performAutoSync(baselineTs)
         }
     }
 
@@ -145,9 +158,11 @@ class RoomSyncEngine(
 
     private suspend fun handleChat(packet: DcPacket) {
         val item = runCatching { json.fromJsonObject<ChatItem>(packet.d) }.getOrNull() ?: return
+        if (item.id.isBlank() || item.name.isBlank() || item.type.isBlank()) return
         val normalized = item.copy(
             uid = item.uid.ifBlank { packet.uid },
-            ts = if (item.ts > 0L) item.ts else packet.ts
+            ts = if (item.ts > 0L) item.ts else packet.ts,
+            avatar = item.avatar.coerceIn(0, AvatarSpec.MAX_AVATAR_ID)
         )
         onChatMessageReceived(normalized)
     }
@@ -181,11 +196,20 @@ class RoomSyncEngine(
             receivedSyncResponseForActiveReq = true
         }
         if (res.items.isNotEmpty()) {
-            onSyncedMessagesReceived(res.items)
+            val sanitized = res.items.mapNotNull { item ->
+                if (item.id.isBlank() || item.name.isBlank() || item.type.isBlank()) {
+                    null
+                } else {
+                    item.copy(avatar = item.avatar.coerceIn(0, AvatarSpec.MAX_AVATAR_ID))
+                }
+            }
+            if (sanitized.isNotEmpty()) {
+                onSyncedMessagesReceived(sanitized)
+            }
         }
     }
 
-    private suspend fun performAutoSync() {
+    private suspend fun performAutoSync(baselineTs: Long?) {
         val tried = mutableSetOf<String>()
         var attempts = 0
         while (attempts <= SYNC_MAX_RETRIES) {
@@ -199,8 +223,7 @@ class RoomSyncEngine(
 
             val now = clockMs()
             val windowFloor = now - SYNC_WINDOW_MS - SYNC_CLOCK_SKEW_MS
-            val latestTs = getLatestLocalTs() ?: 0L
-            val sinceTs = max(latestTs, windowFloor)
+            val sinceTs = max(baselineTs ?: 0L, windowFloor)
 
             val reqPacket = DcPacket(
                 v = PROTOCOL_VERSION,

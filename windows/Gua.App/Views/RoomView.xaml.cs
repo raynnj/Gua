@@ -36,14 +36,18 @@ public sealed partial class RoomView : UserControl
     private bool _danmakuEnabled = true;
     private bool _emojiGridBuilt;
     private bool _updatingSliders;
+    private bool _dialogOpen;
+    private bool _reconnectingClickInFlight;
     private int _danmakuLane;
+    private int _danmakuErrorSeq;
     private int _renderedMessageCount;
     private int _videoWidth = 1280;
     private int _videoHeight = 720;
     private bool _wasWatching;
     private readonly List<MemberRailEntry> _voiceRailEntries = [];
     private readonly List<MemberRailEntry> _fullscreenHostEntries = [];
-    private readonly List<MediaPlayerElement> _chatVideoPlayers = [];
+    private readonly List<(MediaPlayerElement Element, MediaSource Source)> _chatVideoPlayers = [];
+    private readonly List<Storyboard> _activeDanmakuStoryboards = [];
 
     private sealed class MemberRailEntry
     {
@@ -91,7 +95,7 @@ public sealed partial class RoomView : UserControl
 
     private void ReleaseChatVideoPlayers()
     {
-        foreach (var player in _chatVideoPlayers)
+        foreach (var (player, source) in _chatVideoPlayers)
         {
             try
             {
@@ -101,6 +105,14 @@ public sealed partial class RoomView : UserControl
             catch
             {
                 // ignore media teardown errors
+            }
+            try
+            {
+                source.Dispose();
+            }
+            catch
+            {
+                // ignore media source dispose errors
             }
         }
         _chatVideoPlayers.Clear();
@@ -143,11 +155,8 @@ public sealed partial class RoomView : UserControl
             LiveSwapChainPanel.Height = fitH;
         }
 
-        var compX = LiveSwapChainPanel.CompositionScaleX > 0.1f ? LiveSwapChainPanel.CompositionScaleX : 1.0f;
-        var compY = LiveSwapChainPanel.CompositionScaleY > 0.1f ? LiveSwapChainPanel.CompositionScaleY : 1.0f;
-        var physW = (int)Math.Max(2, Math.Round(fitW * compX));
-        var physH = (int)Math.Max(2, Math.Round(fitH * compY));
-        _controller.ResizeLiveSurface(physW, physH);
+        // 传入逻辑 DIP 尺寸（fitW, fitH），不叠加 CompositionScale，避免高 DPI 下二次放大裁切
+        _controller.ResizeLiveSurface((int)fitW, (int)fitH);
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -162,10 +171,12 @@ public sealed partial class RoomView : UserControl
     {
         _isFullscreen = false;
         _wasWatching = false;
-        _renderedMessageCount = 0;
-        ReleaseChatVideoPlayers();
-        MessagesStack.Children.Clear();
-        RebuildAllMessages();
+        FullscreenDanmakuErrorBanner.Visibility = Visibility.Collapsed;
+        ClearDanmaku();
+        if (_renderedMessageCount != _controller.Messages.Count)
+        {
+            RebuildAllMessages();
+        }
         AttachSwapChainPanel();
         UpdateLivePanelLayout();
         BuildEmojiGridIfNeeded();
@@ -179,8 +190,9 @@ public sealed partial class RoomView : UserControl
             SetFullscreenMode(false);
         }
         _wasWatching = false;
+        FullscreenDanmakuErrorBanner.Visibility = Visibility.Collapsed;
         ReleaseChatVideoPlayers();
-        DanmakuCanvas.Children.Clear();
+        ClearDanmaku();
     }
 
     private void AttachSwapChainPanel()
@@ -234,7 +246,8 @@ public sealed partial class RoomView : UserControl
             {
                 var token = $"::{code}::";
                 var next = MessageInputBox.Text + token;
-                if (MessageValidator.GetUtf8ByteLength(next) <= MessageValidator.MaxTextUtf8Bytes)
+                var normalizedTrimmed = next.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+                if (MessageValidator.GetUtf8ByteLength(normalizedTrimmed) <= MessageValidator.MaxTextUtf8Bytes)
                 {
                     MessageInputBox.Text = next;
                     MessageInputBox.SelectionStart = MessageInputBox.Text.Length;
@@ -249,7 +262,18 @@ public sealed partial class RoomView : UserControl
         RoomIdText.Text = _controller.RoomId;
         OnlineCountText.Text = $"{_controller.Members.Count} 人在线";
 
-        if (!string.IsNullOrWhiteSpace(_controller.StatusHint))
+        ReconnectBanner.Visibility =
+            (!_isFullscreen && _controller.ConnectionState == VoiceConnectionState.Failed)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+
+        if (_controller.ConnectionState == VoiceConnectionState.Reconnecting)
+        {
+            StatusHintText.Text = "正在重连…";
+            StatusHintText.Visibility = Visibility.Visible;
+        }
+        else if (_controller.ConnectionState != VoiceConnectionState.Failed &&
+                 !string.IsNullOrWhiteSpace(_controller.StatusHint))
         {
             StatusHintText.Text = _controller.StatusHint;
             StatusHintText.Visibility = Visibility.Visible;
@@ -487,16 +511,34 @@ public sealed partial class RoomView : UserControl
 
     private void OnMessagesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        if (e.Action == NotifyCollectionChangedAction.Add &&
-            e.NewStartingIndex == _renderedMessageCount &&
-            e.NewItems is not null)
+        if (e.Action == NotifyCollectionChangedAction.Add && e.NewItems is not null)
         {
+            var idx = e.NewStartingIndex;
+            var appendingToEnd = idx < 0 || idx >= MessagesStack.Children.Count;
             foreach (ChatItem item in e.NewItems)
             {
-                MessagesStack.Children.Add(BuildMessageRow(item));
+                var row = BuildMessageRow(item);
+                if (idx >= 0 && idx <= MessagesStack.Children.Count)
+                {
+                    MessagesStack.Children.Insert(idx, row);
+                    idx++;
+                }
+                else
+                {
+                    MessagesStack.Children.Add(row);
+                }
                 _renderedMessageCount++;
             }
-            ScrollMessagesToBottom();
+            if (appendingToEnd)
+            {
+                ScrollMessagesToBottom();
+            }
+        }
+        else if (e.Action == NotifyCollectionChangedAction.Reset && _controller.Messages.Count == 0)
+        {
+            ReleaseChatVideoPlayers();
+            MessagesStack.Children.Clear();
+            _renderedMessageCount = 0;
         }
         else
         {
@@ -669,21 +711,32 @@ public sealed partial class RoomView : UserControl
                 BorderBrush = new SolidColorBrush(Color.FromArgb(32, 255, 255, 255)),
                 Content = img,
             };
-            btn.Click += async (_, _) => await ShowImageLightboxAsync(resolvedUrl, file.FileName);
+            btn.Click += async (_, _) =>
+            {
+                try
+                {
+                    await ShowImageLightboxAsync(resolvedUrl, file.FileName);
+                }
+                catch
+                {
+                    // ignore lightbox errors
+                }
+            };
             return btn;
         }
 
         if (hasValidUri && mediaUri is not null && file.Kind == FileKinds.Video)
         {
+            var mediaSource = MediaSource.CreateFromUri(mediaUri);
             var player = new MediaPlayerElement
             {
                 Width = 340,
                 Height = 196,
                 AreTransportControlsEnabled = true,
                 AutoPlay = false,
-                Source = MediaSource.CreateFromUri(mediaUri),
+                Source = mediaSource,
             };
-            _chatVideoPlayers.Add(player);
+            _chatVideoPlayers.Add((player, mediaSource));
             return new Border
             {
                 CornerRadius = new CornerRadius(12),
@@ -742,22 +795,51 @@ public sealed partial class RoomView : UserControl
         return card;
     }
 
+    private async Task<ContentDialogResult?> ShowDialogSafeAsync(ContentDialog dialog)
+    {
+        if (_dialogOpen || XamlRoot is null) return null;
+        _dialogOpen = true;
+        try
+        {
+            dialog.XamlRoot = XamlRoot;
+            return await dialog.ShowAsync();
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            _dialogOpen = false;
+        }
+    }
+
     private async Task ShowImageLightboxAsync(string url, string title)
     {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return;
         var dialog = new ContentDialog
         {
             Title = title,
             CloseButtonText = "关闭",
-            XamlRoot = XamlRoot,
             Content = new Image
             {
                 MaxWidth = 760,
                 MaxHeight = 520,
                 Stretch = Stretch.Uniform,
-                Source = new BitmapImage(new Uri(url)),
+                Source = new BitmapImage(uri),
             },
         };
-        await dialog.ShowAsync();
+        await ShowDialogSafeAsync(dialog);
+    }
+
+    private void ClearDanmaku()
+    {
+        foreach (var sb in _activeDanmakuStoryboards.ToArray())
+        {
+            try { sb.Stop(); } catch { /* ignore */ }
+        }
+        _activeDanmakuStoryboards.Clear();
+        DanmakuCanvas.Children.Clear();
     }
 
     private void OnDanmakuArrived(string senderName, string text)
@@ -820,6 +902,9 @@ public sealed partial class RoomView : UserControl
             Child = rtb,
         };
 
+        pill.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+        var pillWidth = pill.DesiredSize.Width > 0 ? pill.DesiredSize.Width : 360;
+
         var tt = new TranslateTransform { X = width + 20, Y = laneY };
         pill.RenderTransform = tt;
         DanmakuCanvas.Children.Add(pill);
@@ -827,14 +912,19 @@ public sealed partial class RoomView : UserControl
         var anim = new DoubleAnimation
         {
             From = width + 20,
-            To = -520,
+            To = -(pillWidth + 40),
             Duration = TimeSpan.FromSeconds(7),
         };
         var sb = new Storyboard();
         Storyboard.SetTarget(anim, tt);
         Storyboard.SetTargetProperty(anim, "X");
         sb.Children.Add(anim);
-        sb.Completed += (_, _) => DanmakuCanvas.Children.Remove(pill);
+        _activeDanmakuStoryboards.Add(sb);
+        sb.Completed += (_, _) =>
+        {
+            _activeDanmakuStoryboards.Remove(sb);
+            DanmakuCanvas.Children.Remove(pill);
+        };
         sb.Begin();
     }
 
@@ -853,12 +943,14 @@ public sealed partial class RoomView : UserControl
 
     private void OnMessageInputTextChanged(object sender, TextChangedEventArgs e)
     {
-        var bytes = MessageValidator.GetUtf8ByteLength(MessageInputBox.Text);
+        var normalized = MessageInputBox.Text.Replace("\r\n", "\n").Replace('\r', '\n');
+        var trimmed = normalized.Trim();
+        var bytes = MessageValidator.GetUtf8ByteLength(trimmed);
         if (bytes > MessageValidator.MaxTextUtf8Bytes)
         {
-            MessageInputBox.Text = MessageValidator.TrimToUtf8Bytes(MessageInputBox.Text, MessageValidator.MaxTextUtf8Bytes);
+            MessageInputBox.Text = MessageValidator.TrimToUtf8Bytes(trimmed, MessageValidator.MaxTextUtf8Bytes);
             MessageInputBox.SelectionStart = MessageInputBox.Text.Length;
-            bytes = MessageValidator.GetUtf8ByteLength(MessageInputBox.Text);
+            bytes = MessageValidator.GetUtf8ByteLength(MessageInputBox.Text.Trim());
         }
 
         // 遵守 specs/design.md：仅在接近 680B 上限（>= 500B）时显示静默计数
@@ -873,6 +965,37 @@ public sealed partial class RoomView : UserControl
         else
         {
             ByteCountText.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void OnFullscreenDanmakuTextChanged(object sender, TextChangedEventArgs e)
+    {
+        var normalized = FullscreenDanmakuInput.Text.Replace("\r\n", "\n").Replace('\r', '\n');
+        var trimmed = normalized.Trim();
+        if (MessageValidator.GetUtf8ByteLength(trimmed) > MessageValidator.MaxTextUtf8Bytes)
+        {
+            FullscreenDanmakuInput.Text = MessageValidator.TrimToUtf8Bytes(trimmed, MessageValidator.MaxTextUtf8Bytes);
+            FullscreenDanmakuInput.SelectionStart = FullscreenDanmakuInput.Text.Length;
+            _ = ShowFullscreenDanmakuErrorAsync($"弹幕最多 {MessageValidator.MaxTextUtf8Bytes} 字节");
+        }
+    }
+
+    private async Task ShowFullscreenDanmakuErrorAsync(string message)
+    {
+        var seq = ++_danmakuErrorSeq;
+        FullscreenDanmakuErrorText.Text = message;
+        FullscreenDanmakuErrorBanner.Visibility = Visibility.Visible;
+        try
+        {
+            await Task.Delay(2200);
+            if (_danmakuErrorSeq == seq)
+            {
+                FullscreenDanmakuErrorBanner.Visibility = Visibility.Collapsed;
+            }
+        }
+        catch
+        {
+            // ignore
         }
     }
 
@@ -904,9 +1027,14 @@ public sealed partial class RoomView : UserControl
         if (e.Key == VirtualKey.Enter)
         {
             e.Handled = true;
-            if (_controller.TrySendTextMessage(FullscreenDanmakuInput.Text, out _))
+            if (_controller.TrySendTextMessage(FullscreenDanmakuInput.Text, out var err))
             {
                 FullscreenDanmakuInput.Text = string.Empty;
+                FullscreenDanmakuErrorBanner.Visibility = Visibility.Collapsed;
+            }
+            else if (!string.IsNullOrWhiteSpace(err))
+            {
+                _ = ShowFullscreenDanmakuErrorAsync(err);
             }
         }
     }
@@ -918,6 +1046,26 @@ public sealed partial class RoomView : UserControl
     private void OnToggleLiveMuteClick(object sender, RoutedEventArgs e) => _controller.ToggleLiveMuted();
     private void OnCancelUploadClick(object sender, RoutedEventArgs e) => _controller.CancelUpload();
 
+    private async void OnReconnectVoiceClick(object sender, RoutedEventArgs e)
+    {
+        if (_reconnectingClickInFlight) return;
+        _reconnectingClickInFlight = true;
+        try
+        {
+            ReconnectVoiceButton.IsEnabled = false;
+            await _controller.ReconnectVoiceAsync();
+        }
+        catch
+        {
+            // ignore reconnect errors (controller updates ConnectionState)
+        }
+        finally
+        {
+            ReconnectVoiceButton.IsEnabled = true;
+            _reconnectingClickInFlight = false;
+        }
+    }
+
     private void OnToggleRailCollapseClick(object sender, RoutedEventArgs e)
     {
         _railCollapsed = !_railCollapsed;
@@ -928,7 +1076,7 @@ public sealed partial class RoomView : UserControl
     {
         _danmakuEnabled = !_danmakuEnabled;
         FullscreenDanmakuToggle.Content = _danmakuEnabled ? "弹幕开" : "弹幕关";
-        if (!_danmakuEnabled) DanmakuCanvas.Children.Clear();
+        if (!_danmakuEnabled) ClearDanmaku();
     }
 
     private void OnToggleFullscreenClick(object sender, RoutedEventArgs e) =>
@@ -940,12 +1088,22 @@ public sealed partial class RoomView : UserControl
         _onFullscreenChanged(fullscreen);
 
         TopBarBorder.Visibility = fullscreen ? Visibility.Collapsed : Visibility.Visible;
+        ReconnectBanner.Visibility =
+            (!fullscreen && _controller.ConnectionState == VoiceConnectionState.Failed)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
         MessagesAreaGrid.Visibility = fullscreen ? Visibility.Collapsed : Visibility.Visible;
         InputBarBorder.Visibility = fullscreen ? Visibility.Collapsed : Visibility.Visible;
 
         LiveStageRow.Height = fullscreen ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
         MessagesRow.Height = fullscreen ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
         LiveStageContainer.Height = fullscreen ? double.NaN : 360;
+
+        if (!fullscreen)
+        {
+            ClearDanmaku();
+            FullscreenDanmakuErrorBanner.Visibility = Visibility.Collapsed;
+        }
 
         DanmakuCanvas.Visibility = fullscreen ? Visibility.Visible : Visibility.Collapsed;
         FullscreenDanmakuToggle.Visibility = fullscreen ? Visibility.Visible : Visibility.Collapsed;
@@ -964,11 +1122,9 @@ public sealed partial class RoomView : UserControl
 
     private void OnLivePanelSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        var compX = LiveSwapChainPanel.CompositionScaleX > 0.1f ? LiveSwapChainPanel.CompositionScaleX : 1.0f;
-        var compY = LiveSwapChainPanel.CompositionScaleY > 0.1f ? LiveSwapChainPanel.CompositionScaleY : 1.0f;
-        var physW = (int)Math.Max(2, Math.Round(e.NewSize.Width * compX));
-        var physH = (int)Math.Max(2, Math.Round(e.NewSize.Height * compY));
-        _controller.ResizeLiveSurface(physW, physH);
+        var dipW = (int)Math.Max(2, Math.Round(e.NewSize.Width));
+        var dipH = (int)Math.Max(2, Math.Round(e.NewSize.Height));
+        _controller.ResizeLiveSurface(dipW, dipH);
     }
 
     private void OnLivePanelCompositionScaleChanged(SwapChainPanel sender, object args)
@@ -1042,31 +1198,57 @@ public sealed partial class RoomView : UserControl
 
     private async void OnPickMediaClick(object sender, RoutedEventArgs e)
     {
-        await PickAndSendFileAsync([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".mov", ".mkv", ".webm"]);
+        try
+        {
+            await PickAndSendFileAsync([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".mov", ".mkv", ".webm"]);
+        }
+        catch
+        {
+            // ignore unexpected picker errors
+        }
     }
 
     private async void OnPickFileClick(object sender, RoutedEventArgs e)
     {
-        await PickAndSendFileAsync(["*"]);
+        try
+        {
+            await PickAndSendFileAsync(["*"]);
+        }
+        catch
+        {
+            // ignore unexpected picker errors
+        }
     }
 
     private async Task PickAndSendFileAsync(string[] extensions)
     {
+        var sessionSeq = _controller.CurrentSessionSeq;
         var picker = new FileOpenPicker();
         InitializeWithWindow.Initialize(picker, _hwnd);
         foreach (var ext in extensions) picker.FileTypeFilter.Add(ext);
 
         var file = await picker.PickSingleFileAsync();
-        if (file is null) return;
+        if (file is null || _controller.CurrentSessionSeq != sessionSeq || !_controller.IsInRoom) return;
 
         try
         {
             var metadata = await ExtractLocalMediaMetadataAsync(file);
+            if (_controller.CurrentSessionSeq != sessionSeq || !_controller.IsInRoom) return;
             await _controller.SendFileAsync(file.Path, metadata);
+        }
+        catch (OperationCanceledException) when (_controller.IsUploadCancelRequested)
+        {
+            // 用户主动取消上传
         }
         catch (OperationCanceledException)
         {
-            // 用户主动取消上传
+            var timeoutDialog = new ContentDialog
+            {
+                Title = "发送失败",
+                Content = "上传超时，请检查网络后重试",
+                CloseButtonText = "确定",
+            };
+            await ShowDialogSafeAsync(timeoutDialog);
         }
         catch (Exception ex)
         {
@@ -1082,9 +1264,8 @@ public sealed partial class RoomView : UserControl
                 Title = "发送失败",
                 Content = safeMsg,
                 CloseButtonText = "确定",
-                XamlRoot = XamlRoot,
             };
-            await errDialog.ShowAsync();
+            await ShowDialogSafeAsync(errDialog);
         }
     }
 
@@ -1125,132 +1306,144 @@ public sealed partial class RoomView : UserControl
 
     private async void OnOpenBroadcastDialogClick(object sender, RoutedEventArgs e)
     {
-        var creds = _controller.BuildFreshBroadcastCredentials();
-        if (creds is null)
+        try
         {
-            var unconfigured = new ContentDialog
+            var creds = _controller.BuildFreshBroadcastCredentials();
+            if (creds is null)
             {
-                Title = "电脑开播",
-                Content = "当前版本暂未开启直播功能。",
-                CloseButtonText = "关闭",
-                XamlRoot = XamlRoot,
-            };
-            await unconfigured.ShowAsync();
-            return;
-        }
+                var unconfigured = new ContentDialog
+                {
+                    Title = "电脑开播",
+                    Content = "当前版本暂未开启直播功能。",
+                    CloseButtonText = "关闭",
+                };
+                await ShowDialogSafeAsync(unconfigured);
+                return;
+            }
 
-        static Grid BuildCopyField(string label, string value)
-        {
-            var wrapper = new Grid { RowSpacing = 4 };
-            wrapper.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            wrapper.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-            wrapper.Children.Add(new TextBlock
+            static Grid BuildCopyField(string label, string value)
             {
-                Text = label,
+                var wrapper = new Grid { RowSpacing = 4 };
+                wrapper.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                wrapper.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+                wrapper.Children.Add(new TextBlock
+                {
+                    Text = label,
+                    FontSize = 12,
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
+                });
+
+                var box = new Border
+                {
+                    Background = new SolidColorBrush(Color.FromArgb(255, 0x0D, 0x0F, 0x16)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(10, 8, 8, 8),
+                };
+                var row = new Grid { ColumnSpacing = 8 };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                row.Children.Add(new TextBlock
+                {
+                    Text = value,
+                    FontSize = 12,
+                    FontFamily = new FontFamily("Consolas"),
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 0xA5, 0xB4, 0xFC)),
+                    TextWrapping = TextWrapping.Wrap,
+                    IsTextSelectionEnabled = true,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+
+                var copyBtn = new Button
+                {
+                    Content = "复制",
+                    FontSize = 12,
+                    Padding = new Thickness(10, 4, 10, 4),
+                    CornerRadius = new CornerRadius(8),
+                };
+                copyBtn.Click += async (_, _) =>
+                {
+                    try
+                    {
+                        var pkg = new DataPackage();
+                        pkg.SetText(value);
+                        Clipboard.SetContent(pkg);
+                        copyBtn.Content = "已复制";
+                        await Task.Delay(1500);
+                        copyBtn.Content = "复制";
+                    }
+                    catch
+                    {
+                        // ignore clipboard contention errors
+                    }
+                };
+                Grid.SetColumn(copyBtn, 1);
+                row.Children.Add(copyBtn);
+                box.Child = row;
+                Grid.SetRow(box, 1);
+                wrapper.Children.Add(box);
+                return wrapper;
+            }
+
+            // 同时展示 eRTMP（推荐，OBS 选「自定义...」填入服务器 + 推流码）与 WHIP 推流地址
+            var body = new StackPanel { Spacing = 14, Width = 460 };
+
+            var ertmpPanel = new StackPanel { Spacing = 8 };
+            ertmpPanel.Children.Add(new TextBlock
+            {
+                Text = "方式一：自定义推流（eRTMP 推荐）",
+                FontSize = 13,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            });
+            ertmpPanel.Children.Add(new TextBlock
+            {
+                Text = "在 OBS「设置 → 直播」中将服务选为「自定义...」，分别填入下方服务器与推流码；编码器推荐关闭 B 帧、关键帧间隔 1~2 秒。",
                 FontSize = 12,
                 Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
-            });
-
-            var box = new Border
-            {
-                Background = new SolidColorBrush(Color.FromArgb(255, 0x0D, 0x0F, 0x16)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(10, 8, 8, 8),
-            };
-            var row = new Grid { ColumnSpacing = 8 };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            row.Children.Add(new TextBlock
-            {
-                Text = value,
-                FontSize = 12,
-                FontFamily = new FontFamily("Consolas"),
-                Foreground = new SolidColorBrush(Color.FromArgb(255, 0xA5, 0xB4, 0xFC)),
                 TextWrapping = TextWrapping.Wrap,
-                IsTextSelectionEnabled = true,
-                VerticalAlignment = VerticalAlignment.Center,
             });
+            ertmpPanel.Children.Add(BuildCopyField("服务器", creds.Ertmp.Server));
+            ertmpPanel.Children.Add(BuildCopyField("推流码", creds.Ertmp.StreamKey));
+            body.Children.Add(ertmpPanel);
 
-            var copyBtn = new Button
+            var whipPanel = new StackPanel { Spacing = 8 };
+            whipPanel.Children.Add(new TextBlock
             {
-                Content = "复制",
+                Text = "方式二：WHIP 推流",
+                FontSize = 13,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            });
+            whipPanel.Children.Add(new TextBlock
+            {
+                Text = "在 OBS「设置 → 直播」中将服务选为「WHIP」，粘贴下方地址，Bearer Token 留空。",
                 FontSize = 12,
-                Padding = new Thickness(10, 4, 10, 4),
-                CornerRadius = new CornerRadius(8),
-            };
-            copyBtn.Click += async (_, _) =>
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
+                TextWrapping = TextWrapping.Wrap,
+            });
+            whipPanel.Children.Add(BuildCopyField("WHIP 地址", creds.WhipUrl));
+            body.Children.Add(whipPanel);
+
+            var dialog = new ContentDialog
             {
-                var pkg = new DataPackage();
-                pkg.SetText(value);
-                Clipboard.SetContent(pkg);
-                copyBtn.Content = "已复制";
-                await Task.Delay(1500);
-                copyBtn.Content = "复制";
+                Title = "电脑开播",
+                Content = new ScrollViewer { MaxHeight = 460, Content = body },
+                PrimaryButtonText = _controller.IsBroadcastingLive ? "结束直播" : "开始直播",
+                CloseButtonText = "关闭",
+                DefaultButton = ContentDialogButton.Primary,
             };
-            Grid.SetColumn(copyBtn, 1);
-            row.Children.Add(copyBtn);
-            box.Child = row;
-            Grid.SetRow(box, 1);
-            wrapper.Children.Add(box);
-            return wrapper;
+
+            var result = await ShowDialogSafeAsync(dialog);
+            if (result == ContentDialogResult.Primary)
+            {
+                _controller.ToggleBroadcastLive();
+            }
         }
-
-        // 同时展示 eRTMP（推荐，OBS 选「自定义...」填入服务器 + 推流码）与 WHIP 推流地址
-        var body = new StackPanel { Spacing = 14, Width = 460 };
-
-        var ertmpPanel = new StackPanel { Spacing = 8 };
-        ertmpPanel.Children.Add(new TextBlock
+        catch
         {
-            Text = "方式一：自定义推流（eRTMP 推荐）",
-            FontSize = 13,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-        });
-        ertmpPanel.Children.Add(new TextBlock
-        {
-            Text = "在 OBS「设置 → 直播」中将服务选为「自定义...」，分别填入下方服务器与推流码；编码器推荐关闭 B 帧、关键帧间隔 1~2 秒。",
-            FontSize = 12,
-            Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
-            TextWrapping = TextWrapping.Wrap,
-        });
-        ertmpPanel.Children.Add(BuildCopyField("服务器", creds.Ertmp.Server));
-        ertmpPanel.Children.Add(BuildCopyField("推流码", creds.Ertmp.StreamKey));
-        body.Children.Add(ertmpPanel);
-
-        var whipPanel = new StackPanel { Spacing = 8 };
-        whipPanel.Children.Add(new TextBlock
-        {
-            Text = "方式二：WHIP 推流",
-            FontSize = 13,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-        });
-        whipPanel.Children.Add(new TextBlock
-        {
-            Text = "在 OBS「设置 → 直播」中将服务选为「WHIP」，粘贴下方地址，Bearer Token 留空。",
-            FontSize = 12,
-            Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
-            TextWrapping = TextWrapping.Wrap,
-        });
-        whipPanel.Children.Add(BuildCopyField("WHIP 地址", creds.WhipUrl));
-        body.Children.Add(whipPanel);
-
-        var dialog = new ContentDialog
-        {
-            Title = "电脑开播",
-            Content = new ScrollViewer { MaxHeight = 460, Content = body },
-            PrimaryButtonText = _controller.IsBroadcastingLive ? "结束直播" : "开始直播",
-            CloseButtonText = "关闭",
-            DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = XamlRoot,
-        };
-
-        var result = await dialog.ShowAsync();
-        if (result == ContentDialogResult.Primary)
-        {
-            _controller.ToggleBroadcastLive();
+            // ignore unexpected dialog errors
         }
     }
 }

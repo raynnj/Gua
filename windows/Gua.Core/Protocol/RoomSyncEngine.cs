@@ -45,6 +45,7 @@ public sealed class RoomSyncEngine : IDisposable
     private readonly IPacketCodec _codec;
     private readonly IRoomSyncCallbacks _callbacks;
     private readonly Func<long> _nowProvider;
+    private readonly int _syncTimeoutMs;
 
     private readonly object _gate = new();
     private readonly Dictionary<string, PeerPresence> _peers = new(StringComparer.Ordinal);
@@ -56,6 +57,7 @@ public sealed class RoomSyncEngine : IDisposable
     private Timer? _syncRetryTimer;
 
     private string? _activeSyncReqId;
+    private long? _initialBaselineTs;
     private bool _syncResponded;
     private int _retryCount;
     private volatile bool _stopped = true;
@@ -66,25 +68,28 @@ public sealed class RoomSyncEngine : IDisposable
         DataChannelSender sender,
         IPacketCodec codec,
         IRoomSyncCallbacks callbacks,
-        Func<long>? nowProvider = null)
+        Func<long>? nowProvider = null,
+        int syncTimeoutMs = SyncTimeoutMs)
     {
         _myUid = myUid;
         _sender = sender;
         _codec = codec;
         _callbacks = callbacks;
         _nowProvider = nowProvider ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        _syncTimeoutMs = syncTimeoutMs > 0 ? syncTimeoutMs : SyncTimeoutMs;
     }
 
-    public void Start()
+    public void Start(long? initialBaselineTs = null)
     {
         Stop();
         lock (_gate)
         {
             if (_disposed) return;
             _stopped = false;
-            _presenceTimer = new Timer(_ => SendPresenceHeartbeat(), null, 0, PresenceIntervalMs);
-            _pruneTimer = new Timer(_ => PruneExpiredPeers(), null, 2000, 2000);
-            _syncStartTimer = new Timer(_ => _ = TriggerHistorySyncAsync(), null, SyncInitialDelayMs, Timeout.Infinite);
+            _initialBaselineTs = initialBaselineTs;
+            _presenceTimer = new Timer(_ => SendPresenceHeartbeatSafe(), null, 0, PresenceIntervalMs);
+            _pruneTimer = new Timer(_ => PruneExpiredPeersSafe(), null, 2000, 2000);
+            _syncStartTimer = new Timer(_ => FireAndForgetTriggerSync(), null, SyncInitialDelayMs, Timeout.Infinite);
         }
     }
 
@@ -103,6 +108,7 @@ public sealed class RoomSyncEngine : IDisposable
             _syncRetryTimer = null;
             _peers.Clear();
             _activeSyncReqId = null;
+            _initialBaselineTs = null;
             _syncResponded = false;
             _triedTargets.Clear();
             _retryCount = 0;
@@ -135,6 +141,7 @@ public sealed class RoomSyncEngine : IDisposable
         IReadOnlyList<PeerPresence>? snapshot = null;
         lock (_gate)
         {
+            if (_stopped) return;
             if (_peers.Remove(uid))
             {
                 snapshot = GetPeersSnapshotLocked();
@@ -151,6 +158,7 @@ public sealed class RoomSyncEngine : IDisposable
         IReadOnlyList<PeerPresence>? snapshot = null;
         lock (_gate)
         {
+            if (_stopped) return;
             var now = _nowProvider();
             List<string>? expired = null;
             foreach (var kv in _peers)
@@ -214,28 +222,29 @@ public sealed class RoomSyncEngine : IDisposable
         }
     }
 
-    public async Task<bool> TriggerHistorySyncAsync()
+    public Task<bool> TriggerHistorySyncAsync()
     {
-        if (_stopped) return false;
+        if (_stopped) return Task.FromResult(false);
 
         PeerPresence? target;
+        long? baselineTs;
         lock (_gate)
         {
+            if (_stopped) return Task.FromResult(false);
             target = SelectNextSyncTargetLocked(_triedTargets);
+            baselineTs = _initialBaselineTs;
         }
-        if (target is null) return false;
+        if (target is null) return Task.FromResult(false);
 
         var now = _nowProvider();
         var minWindowTs = now - (SyncWindowMs + SyncClockSkewMs);
-        var latestLocal = await _callbacks.GetLatestLocalTsAsync().ConfigureAwait(false);
-        if (_stopped) return false;
-
-        var sinceTs = latestLocal.HasValue ? Math.Max(latestLocal.Value, minWindowTs) : minWindowTs;
+        // 使用进房初始化时快照的 initialBaselineTs，防止 3.5s 等待期收到的实时消息跳过前 10 分钟历史
+        var sinceTs = baselineTs.HasValue ? Math.Max(baselineTs.Value, minWindowTs) : minWindowTs;
         var reqId = $"s_{Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant()}";
 
         lock (_gate)
         {
-            if (_stopped) return false;
+            if (_stopped) return Task.FromResult(false);
             _activeSyncReqId = reqId;
             _syncResponded = false;
             _triedTargets.Add(target.Uid);
@@ -249,10 +258,51 @@ public sealed class RoomSyncEngine : IDisposable
             if (!_stopped)
             {
                 _syncRetryTimer?.Dispose();
-                _syncRetryTimer = new Timer(_ => OnSyncRetryTimeout(), null, SyncTimeoutMs, Timeout.Infinite);
+                _syncRetryTimer = new Timer(_ => OnSyncRetryTimeout(), null, _syncTimeoutMs, Timeout.Infinite);
             }
         }
-        return true;
+        return Task.FromResult(true);
+    }
+
+    private void SendPresenceHeartbeatSafe()
+    {
+        try
+        {
+            SendPresenceHeartbeat();
+        }
+        catch
+        {
+            // ignore timer callback exception
+        }
+    }
+
+    private void PruneExpiredPeersSafe()
+    {
+        try
+        {
+            PruneExpiredPeers();
+        }
+        catch
+        {
+            // ignore timer callback exception
+        }
+    }
+
+    private void FireAndForgetTriggerSync()
+    {
+        _ = RunTriggerSyncSafeAsync();
+    }
+
+    private async Task RunTriggerSyncSafeAsync()
+    {
+        try
+        {
+            await TriggerHistorySyncAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            // ignore background sync trigger failure
+        }
     }
 
     private void OnSyncRetryTimeout()
@@ -268,7 +318,7 @@ public sealed class RoomSyncEngine : IDisposable
         }
         if (shouldRetry)
         {
-            _ = TriggerHistorySyncAsync();
+            FireAndForgetTriggerSync();
         }
     }
 
@@ -283,6 +333,7 @@ public sealed class RoomSyncEngine : IDisposable
         IReadOnlyList<PeerPresence> snapshot;
         lock (_gate)
         {
+            if (_stopped) return;
             _peers[packet.Uid] = new PeerPresence(
                 Uid: packet.Uid,
                 Name: d.Name,
@@ -322,7 +373,9 @@ public sealed class RoomSyncEngine : IDisposable
     private async Task HandleSyncReqAsync(DcPacket packet)
     {
         var req = _codec.DecodePayload<SyncReqData>(packet.D);
-        if (req is null || !string.Equals(req.TargetUid, _myUid, StringComparison.Ordinal))
+        if (req is null ||
+            string.IsNullOrWhiteSpace(req.ReqId) ||
+            !string.Equals(req.TargetUid, _myUid, StringComparison.Ordinal))
         {
             return;
         }
@@ -359,6 +412,7 @@ public sealed class RoomSyncEngine : IDisposable
 
         lock (_gate)
         {
+            if (_stopped) return;
             if (_activeSyncReqId is not null && string.Equals(res.ReqId, _activeSyncReqId, StringComparison.Ordinal))
             {
                 _syncResponded = true;
@@ -369,7 +423,32 @@ public sealed class RoomSyncEngine : IDisposable
 
         if (res.Items is { Count: > 0 })
         {
-            await _callbacks.OnSyncedMessagesAsync(res.Items).ConfigureAwait(false);
+            var sanitized = new List<ChatItem>(res.Items.Count);
+            foreach (var raw in res.Items)
+            {
+                if (raw is null ||
+                    string.IsNullOrWhiteSpace(raw.Id) ||
+                    string.IsNullOrWhiteSpace(raw.Uid) ||
+                    string.IsNullOrWhiteSpace(raw.Type) ||
+                    raw.Body.ValueKind != System.Text.Json.JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                sanitized.Add(new ChatItem(
+                    Id: raw.Id,
+                    Uid: raw.Uid,
+                    Ts: raw.Ts,
+                    Name: string.IsNullOrWhiteSpace(raw.Name) ? "好友" : raw.Name,
+                    Avatar: Math.Clamp(raw.Avatar, 0, ProtocolConstants.MaxAvatarId),
+                    Type: raw.Type,
+                    Body: raw.Body.Clone()));
+            }
+
+            if (sanitized.Count > 0)
+            {
+                await _callbacks.OnSyncedMessagesAsync(sanitized).ConfigureAwait(false);
+            }
         }
     }
 

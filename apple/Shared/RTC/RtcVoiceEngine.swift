@@ -15,6 +15,7 @@ public protocol RtcVoiceListener: AnyObject, Sendable {
     func onDataChannelMessage(uid: String, data: Data)
     func onRemoteUserOffline(uid: String)
     func onSpeakingUsersChanged(speakingUids: Set<String>, localSpeaking: Bool)
+    func onConnectionLost(reason: String?)
 }
 
 public protocol RtcVoiceEngine: AnyObject, Sendable {

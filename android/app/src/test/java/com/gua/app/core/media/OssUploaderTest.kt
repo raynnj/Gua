@@ -147,4 +147,128 @@ class OssUploaderTest {
         assertEquals("image/webp", OssUploader.inferMimeType("", "shot.webp"))
         assertEquals("application/octet-stream", OssUploader.inferMimeType("", "readme.pdf"))
     }
+
+    @Test
+    fun `completeMultipart sends exact application-xml Content-Type without charset and matching OSS V1 signature`() =
+        kotlinx.coroutines.test.runTest {
+            var capturedRequestLine: String? = null
+            val capturedHeaders = mutableMapOf<String, String>()
+            var capturedBody: String? = null
+
+            val serverSocket = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+            val serverThread = Thread {
+                runCatching {
+                    serverSocket.accept().use { socket ->
+                        val input = socket.getInputStream()
+                        val headerBuf = java.io.ByteArrayOutputStream()
+                        var prev3 = 0
+                        var prev2 = 0
+                        var prev1 = 0
+                        while (true) {
+                            val b = input.read()
+                            if (b < 0) break
+                            headerBuf.write(b)
+                            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+                                break
+                            }
+                            prev3 = prev2
+                            prev2 = prev1
+                            prev1 = b
+                        }
+                        val headerText = headerBuf.toString(StandardCharsets.UTF_8.name())
+                        val lines = headerText.split("\r\n").filter { it.isNotEmpty() }
+                        capturedRequestLine = lines.firstOrNull()
+                        for (line in lines.drop(1)) {
+                            val colon = line.indexOf(':')
+                            if (colon > 0) {
+                                val k = line.substring(0, colon).trim().lowercase(java.util.Locale.US)
+                                val v = line.substring(colon + 1).trim()
+                                capturedHeaders[k] = v
+                            }
+                        }
+                        val contentLen = capturedHeaders["content-length"]?.toIntOrNull() ?: 0
+                        val bodyBytes = ByteArray(contentLen)
+                        var offset = 0
+                        while (offset < contentLen) {
+                            val r = input.read(bodyBytes, offset, contentLen - offset)
+                            if (r <= 0) break
+                            offset += r
+                        }
+                        capturedBody = String(bodyBytes, 0, offset, StandardCharsets.UTF_8)
+
+                        val respXml = "<CompleteMultipartUploadResult/>"
+                        val respBytes = respXml.toByteArray(StandardCharsets.UTF_8)
+                        val resp = buildString {
+                            append("HTTP/1.1 200 OK\r\n")
+                            append("Content-Type: application/xml\r\n")
+                            append("Content-Length: ${respBytes.size}\r\n")
+                            append("Connection: close\r\n\r\n")
+                        }
+                        socket.getOutputStream().apply {
+                            write(resp.toByteArray(StandardCharsets.US_ASCII))
+                            write(respBytes)
+                            flush()
+                        }
+                    }
+                }
+            }.apply { start() }
+
+            try {
+                val cfg = com.gua.app.config.CloudConfig(
+                    artcAppId = "",
+                    artcAppKey = "",
+                    livePushDomain = "",
+                    livePlayDomain = "",
+                    liveAppName = "gua",
+                    liveAuthKey = "",
+                    ossEndpoint = "  https://oss-cn-shanghai.aliyuncs.com/  ",
+                    ossBucket = "my-bucket",
+                    ossAccessKeyId = "AK_MOCK",
+                    ossAccessKeySecret = "SK_MOCK_SECRET",
+                    ossPublicBaseUrl = ""
+                )
+                val uploader = OssUploader(
+                    config = cfg,
+                    baseUrlOverride = "http://127.0.0.1:${serverSocket.localPort}"
+                )
+
+                val objectKey = "gua/20261221/video.mp4"
+                val uploadId = "UP_12345"
+                uploader.completeMultipart(
+                    objectKey = objectKey,
+                    uploadId = uploadId,
+                    completedParts = mapOf(2 to "ETAG2", 1 to "\"ETAG1\"")
+                )
+                serverThread.join(3_000L)
+
+                assertEquals("POST /$objectKey?uploadId=$uploadId HTTP/1.1", capturedRequestLine)
+                // 关键断言：OkHttp 4 不得自动追加 "; charset=utf-8"
+                val wireContentType = capturedHeaders["content-type"]
+                assertEquals("application/xml", wireContentType)
+
+                val expectedAuth = OssUploader.buildOssV1Authorization(
+                    accessKeyId = "AK_MOCK",
+                    accessKeySecret = "SK_MOCK_SECRET",
+                    method = "POST",
+                    contentType = wireContentType!!,
+                    gmtDate = capturedHeaders["date"]!!,
+                    bucket = "my-bucket",
+                    objectKey = objectKey,
+                    subResource = "uploadId=$uploadId"
+                )
+                assertEquals(expectedAuth, capturedHeaders["authorization"])
+                assertEquals(
+                    "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"ETAG1\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"ETAG2\"</ETag></Part></CompleteMultipartUpload>",
+                    capturedBody
+                )
+
+                // Verify trimmed ossEndpoint also signs private URLs accurately
+                val rawUrl = "https://my-bucket.oss-cn-shanghai.aliyuncs.com/$objectKey"
+                val signed = uploader.resolveSignedGetUrl(rawUrl, nowSec = 1765980000L)
+                assertTrue(signed.contains("Signature="))
+            } finally {
+                runCatching { serverSocket.close() }
+                serverThread.join(1_000L)
+            }
+        }
 }

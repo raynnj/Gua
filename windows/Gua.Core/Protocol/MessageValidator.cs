@@ -105,4 +105,90 @@ public static partial class MessageValidator
         }
         return segments;
     }
+
+    /// <summary>
+    /// 按实际 JSON 编码后的整包字节数收缩 FileBody.FileName，确保 <= 900B：
+    /// - 扩展名 UTF-8 字节上限 16B，防止超长后缀挤占空间
+    /// - 按完整 Unicode 标量值（Rune）二分收缩文件名主体并逐次校验实际编码体积（自动覆盖 JSON 转义膨胀）
+    /// - 若无剩余空间，依次回退 "file" + ext -> "file"，绝不反向放大
+    /// </summary>
+    public static FileBody FitFileBodyToPacketLimit(FileBody body, Func<FileBody, int> measurePacketBytes)
+    {
+        var originalBytes = measurePacketBytes(body);
+        if (originalBytes <= MaxPacketUtf8Bytes)
+        {
+            return body;
+        }
+
+        var name = body.FileName ?? string.Empty;
+        var dotIdx = name.LastIndexOf('.');
+        var ext = string.Empty;
+        var stem = name;
+        if (dotIdx > 0 && dotIdx < name.Length - 1)
+        {
+            var candidateExt = name[dotIdx..];
+            if (GetUtf8ByteLength(candidateExt) <= 16)
+            {
+                ext = candidateExt;
+                stem = name[..dotIdx];
+            }
+        }
+
+        var runes = stem.EnumerateRunes().ToArray();
+        var low = 1;
+        var high = runes.Length;
+        var best = 0;
+
+        static string BuildPrefix(Rune[] src, int count)
+        {
+            var sb = new StringBuilder(count * 2);
+            for (var i = 0; i < count; i++)
+            {
+                sb.Append(src[i]);
+            }
+            return sb.ToString();
+        }
+
+        while (low <= high)
+        {
+            var mid = low + ((high - low) / 2);
+            var candidate = body with { FileName = BuildPrefix(runes, mid) + ext };
+            if (measurePacketBytes(candidate) <= MaxPacketUtf8Bytes)
+            {
+                best = mid;
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid - 1;
+            }
+        }
+
+        if (best > 0)
+        {
+            var stemPrefix = BuildPrefix(runes, best);
+            if (!string.IsNullOrWhiteSpace(stemPrefix))
+            {
+                return body with { FileName = stemPrefix + ext };
+            }
+        }
+
+        if (!string.IsNullOrEmpty(ext))
+        {
+            var withExt = body with { FileName = "file" + ext };
+            if (measurePacketBytes(withExt) <= MaxPacketUtf8Bytes)
+            {
+                return withExt;
+            }
+        }
+
+        var fileFallback = body with { FileName = "file" };
+        if (measurePacketBytes(fileFallback) <= MaxPacketUtf8Bytes ||
+            measurePacketBytes(fileFallback) <= originalBytes)
+        {
+            return fileFallback;
+        }
+
+        return body;
+    }
 }

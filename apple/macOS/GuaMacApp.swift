@@ -48,6 +48,7 @@ struct GuaMacApp: App {
                 appDelegate.onWillTerminate = { [viewModel] in
                     viewModel.leaveRoom()
                 }
+                PlatformUtils.sweepStaleUploadTempFiles()
             }
         }
         .defaultSize(width: 1080, height: 720)

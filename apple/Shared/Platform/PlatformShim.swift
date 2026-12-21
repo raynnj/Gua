@@ -44,6 +44,22 @@ public enum PlatformUtils {
         }
         #endif
     }
+
+    public static func sweepStaleUploadTempFiles() {
+        Task.detached(priority: .background) {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("gua_uploads", isDirectory: true)
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil
+            ) else {
+                return
+            }
+            for item in items {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+    }
 }
 
 public extension Image {

@@ -5,6 +5,9 @@ interface RtcVoiceListener {
     fun onDataChannelMessage(uid: String, data: ByteArray)
     fun onRemoteUserOffline(uid: String)
     fun onSpeakingUsersChanged(speakingUids: Set<String>, localSpeaking: Boolean)
+    fun onConnectionReconnecting() {}
+    fun onConnectionRecovered() {}
+    fun onConnectionLost() {}
 }
 
 interface RtcVoiceEngine {

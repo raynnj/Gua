@@ -3,6 +3,11 @@ import GuaCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum MacImportMode {
+    case media
+    case file
+}
+
 /// macOS 桌面端房间主屏：
 /// - 观看直播时默认采用桌面左右分栏（左侧大画布 + 右侧 360pt 聊天栏），支持一键切换剧场全屏与纯文字弹幕
 /// - 顶栏提供音频输入/输出设备选择与双轨混音 Popover、麦克风与闭耳控制
@@ -16,8 +21,7 @@ public struct MacRoomScreen: View {
     @State private var showPlusPopover: Bool = false
     @State private var showEmojiPopover: Bool = false
     @State private var showObsSheet: Bool = false
-    @State private var showMediaImporter: Bool = false
-    @State private var showFileImporter: Bool = false
+    @State private var activeImportMode: MacImportMode?
     @State private var isDropTargeted: Bool = false
     @State private var fullscreenVideo: FileBody?
     @State private var previewImageFile: FileBody?
@@ -40,19 +44,14 @@ public struct MacRoomScreen: View {
             .frame(width: 500)
         }
         .fileImporter(
-            isPresented: $showMediaImporter,
-            allowedContentTypes: [.image, .movie],
+            isPresented: Binding(
+                get: { activeImportMode != nil },
+                set: { if !$0 { activeImportMode = nil } }
+            ),
+            allowedContentTypes: activeImportMode == .media ? [.image, .movie] : [.item],
             allowsMultipleSelection: false
         ) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                handleImportedDocument(url)
-            }
-        }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: false
-        ) { result in
+            activeImportMode = nil
             if case .success(let urls) = result, let url = urls.first {
                 handleImportedDocument(url)
             }
@@ -80,6 +79,10 @@ public struct MacRoomScreen: View {
     private var standardDesktopBody: some View {
         VStack(spacing: 0) {
             topHeaderBar
+
+            if viewModel.voiceConnectionState == .failed {
+                VoiceDisconnectedBannerView(onReconnect: { viewModel.reconnectVoice() })
+            }
 
             if viewModel.watchingStream != nil {
                 HStack(spacing: 0) {
@@ -146,6 +149,13 @@ public struct MacRoomScreen: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
                 .glassEffect(.regular, in: .capsule)
+
+                if case .reconnecting = viewModel.voiceConnectionState {
+                    Text("正在重连…")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(GuaColors.deafenAmber)
+                        .lineLimit(1)
+                }
             }
 
             Spacer()
@@ -273,6 +283,7 @@ public struct MacRoomScreen: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                 handleDroppedProviders(providers)
             }
@@ -286,7 +297,8 @@ public struct MacRoomScreen: View {
     }
 
     private var desktopInputBar: some View {
-        let byteCount = MessageValidator.utf8ByteLength(inputText)
+        let trimmedInput = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let byteCount = MessageValidator.utf8ByteLength(trimmedInput)
         let overLimit = byteCount > MessageValidator.maxTextUtf8Bytes
 
         return VStack(spacing: 4) {
@@ -388,11 +400,11 @@ public struct MacRoomScreen: View {
         VStack(spacing: 4) {
             desktopMenuRow(icon: "photo.on.rectangle", tint: Color(hex: 0x38BDF8), title: "图片 / 视频", badgeLive: false) {
                 showPlusPopover = false
-                showMediaImporter = true
+                activeImportMode = .media
             }
             desktopMenuRow(icon: "doc.fill", tint: Color(hex: 0xA78BFA), title: "文件", badgeLive: false) {
                 showPlusPopover = false
-                showFileImporter = true
+                activeImportMode = .file
             }
             desktopMenuRow(
                 icon: "video.fill",
@@ -491,20 +503,26 @@ public struct MacRoomScreen: View {
 
     @MainActor
     private static func importDocument(_ sourceUrl: URL, into viewModel: RoomViewModel) {
-        let accessed = sourceUrl.startAccessingSecurityScopedResource()
-        defer { if accessed { sourceUrl.stopAccessingSecurityScopedResource() } }
-        let fileName = sourceUrl.lastPathComponent.isEmpty
-            ? "file_\(Int(Date().timeIntervalSince1970))"
-            : sourceUrl.lastPathComponent
-        let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("gua_uploads", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-            let dest = destDir.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
-            try FileManager.default.copyItem(at: sourceUrl, to: dest)
-            let mime = UTType(filenameExtension: dest.pathExtension)?.preferredMIMEType
-            viewModel.sendLocalFile(fileUrl: dest, fileName: fileName, mimeType: mime, deleteAfterUpload: true)
-        } catch {
-            viewModel.toastMessage = "无法读取所选文件"
+        Task.detached(priority: .userInitiated) {
+            let accessed = sourceUrl.startAccessingSecurityScopedResource()
+            defer { if accessed { sourceUrl.stopAccessingSecurityScopedResource() } }
+            let fileName = sourceUrl.lastPathComponent.isEmpty
+                ? "file_\(Int(Date().timeIntervalSince1970))"
+                : sourceUrl.lastPathComponent
+            let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("gua_uploads", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+                let dest = destDir.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
+                try FileManager.default.copyItem(at: sourceUrl, to: dest)
+                let mime = UTType(filenameExtension: dest.pathExtension)?.preferredMIMEType
+                await MainActor.run {
+                    viewModel.sendLocalFile(fileUrl: dest, fileName: fileName, mimeType: mime, deleteAfterUpload: true)
+                }
+            } catch {
+                await MainActor.run {
+                    viewModel.toastMessage = "无法读取所选文件"
+                }
+            }
         }
     }
 
@@ -556,25 +574,15 @@ private struct MacLiveStageView: View {
     let onClose: () -> Void
 
     @State private var showMixerPopover = false
-    @State private var hostViewRef: NSView?
 
     var body: some View {
         ZStack {
             Color.black
 
             MacLiveVideoHostView(
-                onAttach: { view in
-                    hostViewRef = view
-                    onAttachView(view)
-                },
+                onAttach: onAttachView,
                 onDetach: onDetachView
             )
-            .onDisappear {
-                if let ref = hostViewRef {
-                    onDetachView(ref)
-                    hostViewRef = nil
-                }
-            }
 
             VStack {
                 HStack(spacing: 8) {
@@ -712,25 +720,15 @@ private struct MacLiveStageView: View {
 private struct MacTheaterLiveOverlay: View {
     @Bindable var viewModel: RoomViewModel
     @State private var quickText: String = ""
-    @State private var hostViewRef: NSView?
 
     var body: some View {
         ZStack {
             Color.black
 
             MacLiveVideoHostView(
-                onAttach: { view in
-                    hostViewRef = view
-                    viewModel.attachLiveView(view)
-                },
+                onAttach: { viewModel.attachLiveView($0) },
                 onDetach: { viewModel.detachLiveView($0) }
             )
-            .onDisappear {
-                if let ref = hostViewRef {
-                    viewModel.detachLiveView(ref)
-                    hostViewRef = nil
-                }
-            }
 
             if viewModel.danmakuEnabled {
                 MacDanmakuLayer(

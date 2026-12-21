@@ -155,6 +155,149 @@ final class ProtocolAndValidatorTests: XCTestCase {
         )
     }
 
+    func testTrimToUtf8LimitPreservesZwjEmojiGraphemeClusters() {
+        let family = "👨‍👩‍👧‍👦" // 25 UTF-8 bytes, 1 extended grapheme cluster
+        XCTAssertEqual(MessageValidator.utf8ByteLength(family), 25)
+
+        let text = "a\(family)b"
+        XCTAssertEqual(MessageValidator.trimToUtf8Limit(text, maxBytes: 0), "")
+        XCTAssertEqual(MessageValidator.trimToUtf8Limit(text, maxBytes: 20), "a")
+        XCTAssertEqual(MessageValidator.trimToUtf8Limit(text, maxBytes: 26), "a\(family)")
+        XCTAssertEqual(MessageValidator.trimToUtf8Limit(text, maxBytes: 27), text)
+    }
+
+    func testFitFileBodyToPacketLimitHandlesJsonEscapingAvailZeroAndLongExt() {
+        func measure(_ body: FileBody) -> Int {
+            guard let bodyObj = try? ProtocolJSON.toJSONObject(body) else { return Int.max }
+            let chatData = ChatData(
+                id: "550e8400-e29b-41d4-a716-446655440000",
+                name: String(repeating: "测", count: 16),
+                avatar: AvatarSpec.maxAvatarId,
+                type: ChatTypes.file,
+                body: bodyObj
+            )
+            guard let dObj = try? ProtocolJSON.toJSONObject(chatData) else { return Int.max }
+            let pkt = DcPacket(v: 1, k: PacketKinds.chat, uid: "u_12345678", ts: 1_765_800_000_000, d: dObj)
+            return (try? codec.encode(pkt).count) ?? Int.max
+        }
+
+        // 1) Already within limit -> unchanged
+        let normal = FileBody(
+            kind: FileKinds.image,
+            url: "https://files.example.com/gua/20261221/abc.png",
+            fileName: "screenshot.png",
+            mime: "image/png",
+            size: 12345,
+            w: 1920,
+            h: 1080
+        )
+        XCTAssertEqual(MessageValidator.fitFileBodyToPacketLimit(normal, measurePacketBytes: measure), normal)
+
+        // 2) Quotes and backslashes expand 2x when JSON-escaped; must still fit <= 900B and keep .png
+        let trickyName = String(repeating: "\"\\", count: 250) + ".png"
+        let trickyBody = FileBody(
+            kind: FileKinds.image,
+            url: "https://files.example.com/gua/20261221/tricky.png",
+            fileName: trickyName,
+            mime: "image/png",
+            size: 4096
+        )
+        let fittedTricky = MessageValidator.fitFileBodyToPacketLimit(trickyBody, measurePacketBytes: measure)
+        XCTAssertLessThanOrEqual(measure(fittedTricky), MessageValidator.maxPacketBytes)
+        XCTAssertTrue(fittedTricky.fileName.hasSuffix(".png"))
+
+        // 3) Very long URL leaving avail == 0 for stem must fall back to "file" + ext / "file", never enlarge to 48B
+        let longUrl = "https://files.example.com/gua/" + String(repeating: "a", count: 620) + "/clip.mp4"
+        let tightBody = FileBody(
+            kind: FileKinds.video,
+            url: longUrl,
+            fileName: String(repeating: "中", count: 80) + ".mp4",
+            mime: "video/mp4",
+            size: 9_999_999,
+            w: 1920,
+            h: 1080,
+            dur: 60_000
+        )
+        let fittedTight = MessageValidator.fitFileBodyToPacketLimit(tightBody, measurePacketBytes: measure)
+        XCTAssertTrue(
+            fittedTight.fileName == "file.mp4" || fittedTight.fileName == "file",
+            "Expected fallback 'file.mp4' or 'file' when avail == 0, got '\(fittedTight.fileName)'"
+        )
+        XCTAssertLessThanOrEqual(
+            MessageValidator.utf8ByteLength(fittedTight.fileName),
+            8,
+            "Must never enlarge filename back to 48B when budget is exhausted"
+        )
+
+        // 4) Overlong extension (> 16 UTF-8 bytes) is ignored instead of starving stem
+        let longExtBody = FileBody(
+            kind: FileKinds.file,
+            url: "https://files.example.com/gua/20261221/doc",
+            fileName: String(repeating: "a", count: 700) + ".superlongextension12345",
+            mime: "application/octet-stream",
+            size: 100
+        )
+        let fittedLongExt = MessageValidator.fitFileBodyToPacketLimit(longExtBody, measurePacketBytes: measure)
+        XCTAssertLessThanOrEqual(measure(fittedLongExt), MessageValidator.maxPacketBytes)
+        XCTAssertFalse(fittedLongExt.fileName.hasSuffix(".superlongextension12345"))
+    }
+
+    func testDecodersIgnoreUnknownKeysAndHandleOptionalFileBodyFields() throws {
+        // 1) Unknown keys in envelope and payload are ignored cleanly
+        let rawPacket = """
+        {
+          "v": 1,
+          "k": "presence",
+          "uid": "u_peer",
+          "ts": 1765800000000,
+          "futureEnvelopeField": "ignored",
+          "d": {
+            "name": "小李",
+            "avatar": 5,
+            "joinedAt": 1765799000000,
+            "liveStream": null,
+            "futurePresenceField": [1, 2, 3]
+          }
+        }
+        """
+        let decodedPacket = try codec.decode(Data(rawPacket.utf8))
+        XCTAssertEqual(decodedPacket.uid, "u_peer")
+        let presence = try ProtocolJSON.decode(PresenceData.self, from: decodedPacket.d)
+        XCTAssertEqual(presence.name, "小李")
+        XCTAssertEqual(presence.avatar, 5)
+        XCTAssertNil(presence.liveStream)
+
+        // 2) FileBody with omitted optional fields
+        let omittedJson = """
+        {"kind":"file","url":"https://example.com/a.bin","fileName":"a.bin","size":42,"extra":true}
+        """
+        let omitted = try ProtocolJSON.makeDecoder().decode(FileBody.self, from: Data(omittedJson.utf8))
+        XCTAssertNil(omitted.mime)
+        XCTAssertNil(omitted.w)
+        XCTAssertNil(omitted.h)
+        XCTAssertNil(omitted.dur)
+
+        // 3) FileBody with explicit null optional fields
+        let nullJson = """
+        {"kind":"image","url":"https://example.com/b.png","fileName":"b.png","mime":null,"size":100,"w":null,"h":null,"dur":null}
+        """
+        let nulled = try ProtocolJSON.makeDecoder().decode(FileBody.self, from: Data(nullJson.utf8))
+        XCTAssertNil(nulled.mime)
+        XCTAssertNil(nulled.w)
+        XCTAssertNil(nulled.h)
+        XCTAssertNil(nulled.dur)
+
+        // 4) FileBody with explicit 0 optional fields
+        let zeroJson = """
+        {"kind":"video","url":"https://example.com/c.mp4","fileName":"c.mp4","mime":"video/mp4","size":0,"w":0,"h":0,"dur":0}
+        """
+        let zeroed = try ProtocolJSON.makeDecoder().decode(FileBody.self, from: Data(zeroJson.utf8))
+        XCTAssertEqual(zeroed.mime, "video/mp4")
+        XCTAssertEqual(zeroed.w, 0)
+        XCTAssertEqual(zeroed.h, 0)
+        XCTAssertEqual(zeroed.dur, 0)
+    }
+
     private func resolveSharedDir() throws -> URL {
         var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         for _ in 0..<8 {

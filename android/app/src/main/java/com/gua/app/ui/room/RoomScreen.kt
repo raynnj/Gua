@@ -63,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -113,10 +114,12 @@ private enum class BottomPanel { NONE, PLUS, EMOJI }
 fun RoomScreen(
     state: GuaUiState,
     onLeaveRoom: () -> Unit,
+    onReconnectVoice: () -> Unit = {},
     onToggleMic: () -> Unit,
     onToggleDeafen: () -> Unit,
     onMemberClick: (VoiceMemberUi) -> Unit,
     onCloseLive: () -> Unit,
+    onRetryLivePlayback: () -> Unit = {},
     onAttachSurface: (Surface?) -> Unit,
     onSurfaceChanged: () -> Unit = {},
     onDetachSurface: (Surface) -> Unit = { onAttachSurface(null) },
@@ -137,6 +140,7 @@ fun RoomScreen(
         LandscapeLiveOverlay(
             state = state,
             onExitFullscreen = { onSetFullscreen(false) },
+            onRetryPlayback = onRetryLivePlayback,
             onAttachSurface = onAttachSurface,
             onSurfaceChanged = onSurfaceChanged,
             onDetachSurface = onDetachSurface,
@@ -173,10 +177,28 @@ fun RoomScreen(
     }
 
     val listState = rememberLazyListState()
-    LaunchedEffect(state.messages.size) {
-        if (state.messages.isNotEmpty()) {
-            listState.animateScrollToItem(state.messages.lastIndex)
+    var lastRenderedCount by remember(state.currentRoomCode) { mutableIntStateOf(0) }
+    var lastMessageId by remember(state.currentRoomCode) { mutableStateOf<String?>(null) }
+    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.id) {
+        val currentSize = state.messages.size
+        val currentLast = state.messages.lastOrNull()
+        if (currentSize == 0 || currentLast == null) {
+            lastRenderedCount = 0
+            lastMessageId = null
+            return@LaunchedEffect
         }
+        if (lastRenderedCount == 0) {
+            listState.scrollToItem(state.messages.lastIndex)
+        } else if (currentLast.id != lastMessageId) {
+            val lastVisibleIdx = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val wasNearBottom = lastVisibleIdx >= (lastRenderedCount - 3).coerceAtLeast(0)
+            val isSelfNewest = currentLast.uid == state.profile.uid
+            if (wasNearBottom || isSelfNewest) {
+                listState.animateScrollToItem(state.messages.lastIndex)
+            }
+        }
+        lastRenderedCount = currentSize
+        lastMessageId = currentLast.id
     }
 
     Column(
@@ -235,12 +257,28 @@ fun RoomScreen(
                         modifier = Modifier
                             .size(6.dp)
                             .clip(CircleShape)
-                            .background(GuaColors.Speaking)
+                            .background(
+                                when (state.voiceConnectionState) {
+                                    VoiceConnectionState.CONNECTED -> GuaColors.Speaking
+                                    VoiceConnectionState.FAILED -> GuaColors.LiveRed
+                                    else -> GuaColors.DeafenAmber
+                                }
+                            )
                     )
                     Text(
                         text = "${state.members.size}",
                         color = GuaColors.TextSecondary,
                         fontSize = 12.sp
+                    )
+                }
+
+                if (state.voiceConnectionState == VoiceConnectionState.RECONNECTING) {
+                    Text(
+                        text = "正在重连…",
+                        color = GuaColors.DeafenAmber,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -261,6 +299,41 @@ fun RoomScreen(
             }
         }
 
+        // 语音断链后的持久轻量状态条（仅在 FAILED 时展示，CONNECTED 完全隐藏）
+        if (state.voiceConnectionState == VoiceConnectionState.FAILED) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF2B1D20))
+                    .border(0.5.dp, GuaColors.LiveRed.copy(alpha = 0.28f))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "语音连接已断开",
+                    color = Color(0xFFFCA5A5),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(GuaColors.Accent)
+                        .clickable { onReconnectVoice() }
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "重新连接",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
         // 竖屏 16:9 直播画面（仅在点击观看某位主播时展开）
         if (state.watchingStream != null) {
             PortraitLiveSection(
@@ -268,10 +341,12 @@ fun RoomScreen(
                 liveVolume = state.profile.liveVolume,
                 voiceVolume = state.profile.voiceVolume,
                 liveMuted = state.liveMuted,
+                playbackError = state.livePlaybackError,
                 mixerExpanded = mixerExpanded,
                 onAttachSurface = onAttachSurface,
                 onSurfaceChanged = onSurfaceChanged,
                 onDetachSurface = onDetachSurface,
+                onRetryPlayback = onRetryLivePlayback,
                 onToggleMixer = { mixerExpanded = !mixerExpanded },
                 onLiveVolumeChange = onLiveVolumeChange,
                 onVoiceVolumeChange = onVoiceVolumeChange,
@@ -323,8 +398,8 @@ fun RoomScreen(
             )
         }
 
-        // 底部输入条
-        val byteLen = remember(inputText) { MessageValidator.utf8ByteLength(inputText) }
+        // 底部输入条（按 trim 后 UTF-8 字节计数，与协议校验严格一致）
+        val byteLen = remember(inputText) { MessageValidator.utf8ByteLength(inputText.trim()) }
         val overLimit = byteLen > MessageValidator.MAX_TEXT_UTF8_BYTES
 
         // 上传进度条（大文件自动分片并发上传并支持断点续传）
@@ -899,10 +974,12 @@ private fun PortraitLiveSection(
     liveVolume: Float,
     voiceVolume: Int,
     liveMuted: Boolean,
+    playbackError: Boolean,
     mixerExpanded: Boolean,
     onAttachSurface: (Surface?) -> Unit,
     onSurfaceChanged: () -> Unit,
     onDetachSurface: (Surface) -> Unit,
+    onRetryPlayback: () -> Unit,
     onToggleMixer: () -> Unit,
     onLiveVolumeChange: (Float) -> Unit,
     onVoiceVolumeChange: (Int) -> Unit,
@@ -926,6 +1003,13 @@ private fun PortraitLiveSection(
                 onDetachSurface = onDetachSurface,
                 modifier = Modifier.fillMaxSize()
             )
+
+            if (playbackError) {
+                LiveErrorOverlay(
+                    onRetry = onRetryPlayback,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
 
             // 顶部信息条
             Row(
@@ -1079,9 +1163,47 @@ private fun PortraitLiveSection(
 }
 
 @Composable
+private fun LiveErrorOverlay(
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xB8000000))
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "直播画面加载失败",
+            color = Color.White,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium
+        )
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(10.dp))
+                .background(GuaColors.Accent)
+                .clickable { onRetry() }
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "重试",
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
+
+@Composable
 private fun LandscapeLiveOverlay(
     state: GuaUiState,
     onExitFullscreen: () -> Unit,
+    onRetryPlayback: () -> Unit,
     onAttachSurface: (Surface?) -> Unit,
     onSurfaceChanged: () -> Unit,
     onDetachSurface: (Surface) -> Unit,
@@ -1105,6 +1227,13 @@ private fun LandscapeLiveOverlay(
             modifier = Modifier.fillMaxSize()
         )
 
+        if (state.livePlaybackError) {
+            LiveErrorOverlay(
+                onRetry = onRetryPlayback,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+
         // 横屏弹幕层：严格仅消费 text 消息（忽略全部 file）
         if (state.danmakuEnabled) {
             val textOnly = remember(state.danmakuQueue) {
@@ -1117,9 +1246,11 @@ private fun LandscapeLiveOverlay(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 textOnly.forEach { msg ->
-                    val body = runCatching {
-                        JsonPacketCodec.DefaultProtocolJson.fromJsonObject<TextBody>(msg.body)
-                    }.getOrNull()
+                    val body = remember(msg.id, msg.body) {
+                        runCatching {
+                            JsonPacketCodec.DefaultProtocolJson.fromJsonObject<TextBody>(msg.body)
+                        }.getOrNull()
+                    }
                     if (body != null) {
                         Row(
                             modifier = Modifier

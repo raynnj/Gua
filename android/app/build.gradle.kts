@@ -59,16 +59,17 @@ android {
     val keystorePassword = rawProp("GUA_KEYSTORE_PASSWORD")
     val keyAliasName = rawProp("GUA_KEY_ALIAS")
     val keyPasswordValue = rawProp("GUA_KEY_PASSWORD")
-    val hasReleaseSigning = keystorePath.isNotBlank() &&
+    val keystoreFile = keystorePath.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
+    val hasReleaseSigning = keystoreFile != null &&
         keystorePassword.isNotBlank() &&
         keyAliasName.isNotBlank() &&
         keyPasswordValue.isNotBlank() &&
-        file(keystorePath).exists()
+        keystoreFile.exists()
 
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(keystorePath)
+                storeFile = keystoreFile
                 storePassword = keystorePassword
                 keyAlias = keyAliasName
                 keyPassword = keyPasswordValue
@@ -113,6 +114,10 @@ android {
         getByName("main") {
             assets.srcDirs("src/main/assets", "../../shared")
         }
+    }
+
+    androidResources {
+        ignoreAssetsPattern = "!protocol-fixtures:!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~"
     }
 
     packaging {

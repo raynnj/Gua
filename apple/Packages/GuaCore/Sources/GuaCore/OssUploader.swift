@@ -192,6 +192,16 @@ public final class OssUploader: Sendable {
         self.checkpointStore = checkpointStore
     }
 
+    public static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        return Task.isCancelled
+    }
+
     public func uploadData(
         _ data: Data,
         fileName: String,
@@ -237,7 +247,15 @@ public final class OssUploader: Sendable {
         request.setValue(resolvedMime, forHTTPHeaderField: "Content-Type")
         request.setValue(authHeader, forHTTPHeaderField: "Authorization")
 
-        let (_, response) = try await session.upload(for: request, from: data)
+        let (_, response): (Data, URLResponse)
+        do {
+            (_, response) = try await session.upload(for: request, from: data)
+        } catch {
+            if Self.isCancellationError(error) {
+                throw CancellationError()
+            }
+            throw error
+        }
         guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw OssUploadError.httpFailure("上传失败 (\(code))")
@@ -382,7 +400,15 @@ public final class OssUploader: Sendable {
         request.setValue(mime, forHTTPHeaderField: "Content-Type")
         request.setValue(auth, forHTTPHeaderField: "Authorization")
 
-        let (_, response) = try await session.upload(for: request, fromFile: fileUrl)
+        let (_, response): (Data, URLResponse)
+        do {
+            (_, response) = try await session.upload(for: request, fromFile: fileUrl)
+        } catch {
+            if Self.isCancellationError(error) {
+                throw CancellationError()
+            }
+            throw error
+        }
         guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw OssUploadError.httpFailure("上传失败 (\(code))")
@@ -566,10 +592,15 @@ public final class OssUploader: Sendable {
                 resumed: resumed
             ))
             return objectKey
-        } catch is CancellationError {
-            checkpointStore.remove(fingerprint)
-            await abortMultipart(objectKey: objectKey, uploadId: uploadId)
-            throw CancellationError()
+        } catch {
+            if Self.isCancellationError(error) {
+                checkpointStore.remove(fingerprint)
+                await Task.detached {
+                    await self.abortMultipart(objectKey: objectKey, uploadId: uploadId)
+                }.value
+                throw CancellationError()
+            }
+            throw error
         }
     }
 
@@ -620,14 +651,19 @@ public final class OssUploader: Sendable {
                     throw OssUploadError.missingETag
                 }
                 return etag
-            } catch is CancellationError {
-                throw CancellationError()
             } catch OssUploadError.noSuchUpload {
                 throw OssUploadError.noSuchUpload
             } catch {
+                if Self.isCancellationError(error) {
+                    throw CancellationError()
+                }
                 lastError = error
                 if attempt < Self.partMaxRetries {
-                    try? await Task.sleep(for: .seconds(attempt))
+                    do {
+                        try await Task.sleep(for: .seconds(attempt))
+                    } catch {
+                        throw CancellationError()
+                    }
                 }
             }
         }
@@ -656,7 +692,15 @@ public final class OssUploader: Sendable {
         request.setValue(mime, forHTTPHeaderField: "Content-Type")
         request.setValue(auth, forHTTPHeaderField: "Authorization")
 
-        let (respData, response) = try await session.data(for: request)
+        let (respData, response): (Data, URLResponse)
+        do {
+            (respData, response) = try await session.data(for: request)
+        } catch {
+            if Self.isCancellationError(error) {
+                throw CancellationError()
+            }
+            throw error
+        }
         guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw OssUploadError.httpFailure("初始化上传失败 (\(code))")
@@ -696,7 +740,15 @@ public final class OssUploader: Sendable {
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.setValue(auth, forHTTPHeaderField: "Authorization")
 
-        let (respData, response) = try await session.upload(for: request, from: Data(xmlBody.utf8))
+        let (respData, response): (Data, URLResponse)
+        do {
+            (respData, response) = try await session.upload(for: request, from: Data(xmlBody.utf8))
+        } catch {
+            if Self.isCancellationError(error) {
+                throw CancellationError()
+            }
+            throw error
+        }
         guard let httpResp = response as? HTTPURLResponse else {
             throw OssUploadError.httpFailure("合并文件失败")
         }

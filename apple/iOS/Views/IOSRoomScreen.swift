@@ -140,6 +140,10 @@ public struct IOSRoomScreen: View {
         VStack(spacing: 0) {
             topHeaderBar
 
+            if viewModel.voiceConnectionState == .failed {
+                VoiceDisconnectedBannerView(onReconnect: { viewModel.reconnectVoice() })
+            }
+
             if viewModel.watchingStream != nil {
                 IOSPortraitLiveSection(
                     hostName: viewModel.watchingHostName,
@@ -213,6 +217,7 @@ public struct IOSRoomScreen: View {
                 .padding(.bottom, 10)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
 
             if let progress = viewModel.uploadProgress {
                 UploadProgressBannerView(progress: progress, onCancel: { viewModel.cancelUpload() })
@@ -258,6 +263,13 @@ public struct IOSRoomScreen: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .glassEffect(.regular, in: .capsule)
+
+                if case .reconnecting = viewModel.voiceConnectionState {
+                    Text("正在重连…")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(GuaColors.deafenAmber)
+                        .lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -288,7 +300,8 @@ public struct IOSRoomScreen: View {
     }
 
     private var inputBar: some View {
-        let byteLen = MessageValidator.utf8ByteLength(inputText)
+        let trimmedInput = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let byteLen = MessageValidator.utf8ByteLength(trimmedInput)
         let overLimit = byteLen > MessageValidator.maxTextUtf8Bytes
 
         return HStack {
@@ -465,20 +478,27 @@ public struct IOSRoomScreen: View {
     }
 
     private func handleImportedDocument(_ securityScopedUrl: URL) {
-        let accessed = securityScopedUrl.startAccessingSecurityScopedResource()
-        defer { if accessed { securityScopedUrl.stopAccessingSecurityScopedResource() } }
-        let fileName = securityScopedUrl.lastPathComponent.isEmpty
-            ? "file_\(Int(Date().timeIntervalSince1970))"
-            : securityScopedUrl.lastPathComponent
-        let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("gua_uploads", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-            let dest = destDir.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
-            try FileManager.default.copyItem(at: securityScopedUrl, to: dest)
-            let mime = UTType(filenameExtension: dest.pathExtension)?.preferredMIMEType
-            viewModel.sendLocalFile(fileUrl: dest, fileName: fileName, mimeType: mime, deleteAfterUpload: true)
-        } catch {
-            viewModel.toastMessage = "无法读取所选文件"
+        let vm = viewModel
+        Task.detached(priority: .userInitiated) {
+            let accessed = securityScopedUrl.startAccessingSecurityScopedResource()
+            defer { if accessed { securityScopedUrl.stopAccessingSecurityScopedResource() } }
+            let fileName = securityScopedUrl.lastPathComponent.isEmpty
+                ? "file_\(Int(Date().timeIntervalSince1970))"
+                : securityScopedUrl.lastPathComponent
+            let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("gua_uploads", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+                let dest = destDir.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
+                try FileManager.default.copyItem(at: securityScopedUrl, to: dest)
+                let mime = UTType(filenameExtension: dest.pathExtension)?.preferredMIMEType
+                await MainActor.run {
+                    vm.sendLocalFile(fileUrl: dest, fileName: fileName, mimeType: mime, deleteAfterUpload: true)
+                }
+            } catch {
+                await MainActor.run {
+                    vm.toastMessage = "无法读取所选文件"
+                }
+            }
         }
     }
 
@@ -691,9 +711,11 @@ private struct IOSLandscapeLiveOverlay: View {
                             .padding(.vertical, 4)
                             .background(Color.black.opacity(0.40))
                             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .transition(.opacity)
                         }
                     }
                 }
+                .animation(.easeOut(duration: 0.25), value: textOnly.map(\.id))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .padding(.top, 56)
                 .padding(.leading, 20)
@@ -820,6 +842,7 @@ private struct IOSLandscapeLiveOverlay: View {
             }
         }
         .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
     }
 
     private func sendQuickDanmaku() {

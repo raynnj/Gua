@@ -98,10 +98,14 @@ public sealed partial class OssUploader
         return SafeExtRegex().IsMatch(ext) ? ext : string.Empty;
     }
 
+    private sealed class StaleMultipartUploadException(string message) : Exception(message);
+
     public static string InferMimeType(string? rawMime, string fileName)
     {
         var trimmed = (rawMime ?? string.Empty).Trim();
-        if (!string.IsNullOrEmpty(trimmed) && !trimmed.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrEmpty(trimmed) &&
+            !trimmed.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase) &&
+            MediaTypeHeaderValue.TryParse(trimmed, out _))
         {
             return trimmed;
         }
@@ -280,156 +284,201 @@ public sealed partial class OssUploader
                 Dur: metadata?.DurationMs);
         }
 
-        // >= 10MB 分片并发上传 + 断点续传
+        // >= 10MB 分片并发上传 + 断点续传（遇 HTTP 404 过期会话时自动清除旧断点并全新重传一次）
         var fingerprint = $"{config.OssBucket}|{fileName}|{fileSize}|{fileInfo.LastWriteTimeUtc.Ticks}";
-        var existing = TryLoadCheckpoint(fingerprint);
-        var resumed = existing is not null && existing.CompletedParts.Count > 0;
-        var checkpoint = existing ?? new UploadCheckpoint
-        {
-            ObjectKey = $"gua/{DateTime.UtcNow:yyyyMMdd}/{RandomHex12()}{suffix}",
-            UploadId = string.Empty,
-            ChunkSize = ComputeChunkSize(fileSize),
-            CompletedParts = [],
-            UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-        };
 
-        if (string.IsNullOrEmpty(checkpoint.UploadId))
+        for (var multipartAttempt = 0; multipartAttempt < 2; multipartAttempt++)
         {
-            checkpoint.UploadId = await InitiateMultipartAsync(config, checkpoint.ObjectKey, mime, ct).ConfigureAwait(false);
-            SaveCheckpoint(fingerprint, checkpoint);
-        }
-
-        var totalParts = (int)Math.Ceiling((double)fileSize / checkpoint.ChunkSize);
-        var pendingParts = new ConcurrentQueue<int>();
-        for (var i = 1; i <= totalParts; i++)
-        {
-            if (!checkpoint.CompletedParts.ContainsKey(i)) pendingParts.Enqueue(i);
-        }
-
-        var inFlight = new ConcurrentDictionary<int, long>();
-        void EmitProgress()
-        {
-            long uploaded = 0;
-            lock (_checkpointGate)
+            var existing = multipartAttempt == 0 ? TryLoadCheckpoint(fingerprint) : null;
+            var resumed = existing is not null && existing.CompletedParts.Count > 0;
+            var checkpoint = existing ?? new UploadCheckpoint
             {
-                foreach (var p in checkpoint.CompletedParts.Keys)
-                {
-                    var start = (long)(p - 1) * checkpoint.ChunkSize;
-                    uploaded += Math.Min(checkpoint.ChunkSize, fileSize - start);
-                }
+                ObjectKey = $"gua/{DateTime.UtcNow:yyyyMMdd}/{RandomHex12()}{suffix}",
+                UploadId = string.Empty,
+                ChunkSize = ComputeChunkSize(fileSize),
+                CompletedParts = [],
+                UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            };
+
+            if (string.IsNullOrEmpty(checkpoint.UploadId))
+            {
+                checkpoint.UploadId = await InitiateMultipartAsync(config, checkpoint.ObjectKey, mime, ct).ConfigureAwait(false);
+                SaveCheckpoint(fingerprint, checkpoint);
             }
-            foreach (var v in inFlight.Values) uploaded += v;
-            var clamped = Math.Min(fileSize, uploaded);
-            var pct = fileSize > 0 ? Math.Min(99, (int)(clamped * 100 / fileSize)) : 100;
-            progress?.Report(new UploadProgressInfo(fileName, clamped, fileSize, pct, resumed));
-        }
 
-        EmitProgress();
-
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var workerCount = Math.Min(UploadConcurrency, Math.Max(1, pendingParts.Count));
-        var workers = Enumerable.Range(0, workerCount).Select(workerIndex => Task.Run(async () =>
-        {
-            while (pendingParts.TryDequeue(out var partNum))
+            var totalParts = (int)Math.Ceiling((double)fileSize / checkpoint.ChunkSize);
+            var pendingParts = new ConcurrentQueue<int>();
+            for (var i = 1; i <= totalParts; i++)
             {
-                linkedCts.Token.ThrowIfCancellationRequested();
-                var start = (long)(partNum - 1) * checkpoint.ChunkSize;
-                var len = (int)Math.Min(checkpoint.ChunkSize, fileSize - start);
+                if (!checkpoint.CompletedParts.ContainsKey(i)) pendingParts.Enqueue(i);
+            }
 
-                var buffer = new byte[len];
-                await using (var fs = File.OpenRead(localFilePath))
+            var inFlight = new ConcurrentDictionary<int, long>();
+            void EmitProgress()
+            {
+                long uploaded = 0;
+                lock (_checkpointGate)
                 {
-                    fs.Seek(start, SeekOrigin.Begin);
-                    await fs.ReadExactlyAsync(buffer, 0, len, linkedCts.Token).ConfigureAwait(false);
-                }
-
-                Exception? lastErr = null;
-                for (var attempt = 1; attempt <= PartMaxRetries; attempt++)
-                {
-                    try
+                    foreach (var p in checkpoint.CompletedParts.Keys)
                     {
-                        var (partUrl, _) = BuildPresignedUrl(
-                            "PUT", config.OssEndpoint, config.OssBucket, checkpoint.ObjectKey,
-                            "application/octet-stream", config.OssAccessKeyId, config.OssAccessKeySecret,
-                            subResource: $"partNumber={partNum}&uploadId={checkpoint.UploadId}");
+                        var start = (long)(p - 1) * checkpoint.ChunkSize;
+                        uploaded += Math.Min(checkpoint.ChunkSize, fileSize - start);
+                    }
+                }
+                foreach (var v in inFlight.Values) uploaded += v;
+                var clamped = Math.Min(fileSize, uploaded);
+                var pct = fileSize > 0 ? Math.Min(99, (int)(clamped * 100 / fileSize)) : 100;
+                progress?.Report(new UploadProgressInfo(fileName, clamped, fileSize, pct, resumed));
+            }
 
-                        using var ms = new MemoryStream(buffer, writable: false);
-                        using var partContent = new ProgressStreamContent(ms, len, "application/octet-stream", loaded =>
+            EmitProgress();
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            StaleMultipartUploadException? staleEx = null;
+            Exception? firstWorkerFailure = null;
+            var workerCount = Math.Min(UploadConcurrency, Math.Max(1, pendingParts.Count));
+            var workers = Enumerable.Range(0, workerCount).Select(workerIndex => Task.Run(async () =>
+            {
+                while (pendingParts.TryDequeue(out var partNum))
+                {
+                    linkedCts.Token.ThrowIfCancellationRequested();
+                    var start = (long)(partNum - 1) * checkpoint.ChunkSize;
+                    var len = (int)Math.Min(checkpoint.ChunkSize, fileSize - start);
+
+                    var buffer = new byte[len];
+                    await using (var fs = File.OpenRead(localFilePath))
+                    {
+                        fs.Seek(start, SeekOrigin.Begin);
+                        await fs.ReadExactlyAsync(buffer, 0, len, linkedCts.Token).ConfigureAwait(false);
+                    }
+
+                    Exception? lastErr = null;
+                    for (var attempt = 1; attempt <= PartMaxRetries; attempt++)
+                    {
+                        try
                         {
-                            inFlight[partNum] = loaded;
+                            var (partUrl, _) = BuildPresignedUrl(
+                                "PUT", config.OssEndpoint, config.OssBucket, checkpoint.ObjectKey,
+                                "application/octet-stream", config.OssAccessKeyId, config.OssAccessKeySecret,
+                                subResource: $"partNumber={partNum}&uploadId={checkpoint.UploadId}");
+
+                            using var ms = new MemoryStream(buffer, writable: false);
+                            using var partContent = new ProgressStreamContent(ms, len, "application/octet-stream", loaded =>
+                            {
+                                inFlight[partNum] = loaded;
+                                EmitProgress();
+                            });
+
+                            using var resp = await _http.PutAsync(partUrl, partContent, linkedCts.Token).ConfigureAwait(false);
+                            inFlight.TryRemove(partNum, out _);
+
+                            if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+                            {
+                                var stale = new StaleMultipartUploadException($"分片 #{partNum} 上传会话已失效 (404)");
+                                Interlocked.CompareExchange(ref staleEx, stale, null);
+                                linkedCts.Cancel();
+                                throw stale;
+                            }
+
+                            if (!resp.IsSuccessStatusCode)
+                            {
+                                throw new InvalidOperationException($"分片 #{partNum} 上传失败 ({(int)resp.StatusCode})");
+                            }
+
+                            var etag = resp.Headers.ETag?.Tag;
+                            if (string.IsNullOrWhiteSpace(etag))
+                            {
+                                throw new InvalidOperationException("上传校验失败，请重试");
+                            }
+
+                            lock (_checkpointGate)
+                            {
+                                checkpoint.CompletedParts[partNum] = etag;
+                            }
+                            SaveCheckpoint(fingerprint, checkpoint);
                             EmitProgress();
-                        });
-
-                        using var resp = await _http.PutAsync(partUrl, partContent, linkedCts.Token).ConfigureAwait(false);
-                        inFlight.TryRemove(partNum, out _);
-
-                        if (!resp.IsSuccessStatusCode)
-                        {
-                            throw new InvalidOperationException($"分片 #{partNum} 上传失败 ({(int)resp.StatusCode})");
+                            lastErr = null;
+                            break;
                         }
-
-                        var etag = resp.Headers.ETag?.Tag;
-                        if (string.IsNullOrWhiteSpace(etag))
+                        catch (StaleMultipartUploadException)
                         {
-                            throw new InvalidOperationException("上传校验失败，请重试");
+                            inFlight.TryRemove(partNum, out _);
+                            throw;
                         }
-
-                        lock (_checkpointGate)
+                        catch (OperationCanceledException)
                         {
-                            checkpoint.CompletedParts[partNum] = etag;
+                            inFlight.TryRemove(partNum, out _);
+                            throw;
                         }
-                        SaveCheckpoint(fingerprint, checkpoint);
-                        EmitProgress();
-                        lastErr = null;
-                        break;
+                        catch (Exception ex)
+                        {
+                            inFlight.TryRemove(partNum, out _);
+                            lastErr = ex;
+                            if (attempt < PartMaxRetries)
+                            {
+                                await Task.Delay(attempt * 1000, linkedCts.Token).ConfigureAwait(false);
+                            }
+                        }
                     }
-                    catch (OperationCanceledException)
+
+                    if (lastErr is not null)
                     {
-                        inFlight.TryRemove(partNum, out _);
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        inFlight.TryRemove(partNum, out _);
-                        lastErr = ex;
-                        if (attempt < PartMaxRetries)
-                        {
-                            await Task.Delay(attempt * 1000, linkedCts.Token).ConfigureAwait(false);
-                        }
+                        Interlocked.CompareExchange(ref firstWorkerFailure, lastErr, null);
+                        linkedCts.Cancel();
+                        throw lastErr;
                     }
                 }
+            }, linkedCts.Token)).ToArray();
 
-                if (lastErr is not null)
+            try
+            {
+                try
                 {
-                    linkedCts.Cancel();
-                    throw lastErr;
+                    await Task.WhenAll(workers).ConfigureAwait(false);
                 }
+                catch when (Volatile.Read(ref staleEx) is not null)
+                {
+                    throw Volatile.Read(ref staleEx)!;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && Volatile.Read(ref firstWorkerFailure) is not null)
+                {
+                    throw Volatile.Read(ref firstWorkerFailure)!;
+                }
+
+                await CompleteMultipartAsync(config, checkpoint, ct).ConfigureAwait(false);
+                RemoveCheckpoint(fingerprint);
+                progress?.Report(new UploadProgressInfo(fileName, fileSize, fileSize, 100, resumed));
+
+                return new FileBody(
+                    Kind: kind,
+                    Url: MakePublicUrl(checkpoint.ObjectKey),
+                    FileName: fileName,
+                    Mime: mime,
+                    Size: fileSize,
+                    W: metadata?.Width,
+                    H: metadata?.Height,
+                    Dur: metadata?.DurationMs);
             }
-        }, linkedCts.Token)).ToArray();
-
-        try
-        {
-            await Task.WhenAll(workers).ConfigureAwait(false);
-            await CompleteMultipartAsync(config, checkpoint, ct).ConfigureAwait(false);
-            RemoveCheckpoint(fingerprint);
-            progress?.Report(new UploadProgressInfo(fileName, fileSize, fileSize, 100, resumed));
-
-            return new FileBody(
-                Kind: kind,
-                Url: MakePublicUrl(checkpoint.ObjectKey),
-                FileName: fileName,
-                Mime: mime,
-                Size: fileSize,
-                W: metadata?.Width,
-                H: metadata?.Height,
-                Dur: metadata?.DurationMs);
+            catch (StaleMultipartUploadException ex) when (multipartAttempt == 0)
+            {
+                RemoveCheckpoint(fingerprint);
+                _ = ex;
+                continue;
+            }
+            catch (StaleMultipartUploadException ex)
+            {
+                RemoveCheckpoint(fingerprint);
+                throw new InvalidOperationException(ex.Message, ex);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                RemoveCheckpoint(fingerprint);
+                _ = AbortMultipartAsync(config, checkpoint.ObjectKey, checkpoint.UploadId);
+                throw;
+            }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            RemoveCheckpoint(fingerprint);
-            _ = AbortMultipartAsync(config, checkpoint.ObjectKey, checkpoint.UploadId);
-            throw;
-        }
+
+        throw new InvalidOperationException("上传失败，请重试");
     }
 
     private async Task<string> InitiateMultipartAsync(CloudConfig config, string objectKey, string mime, CancellationToken ct)
@@ -442,7 +491,7 @@ public sealed partial class OssUploader
         {
             Content = new ByteArrayContent([]),
         };
-        req.Content.Headers.ContentType = new MediaTypeHeaderValue(mime);
+        req.Content.Headers.ContentType = ParseContentTypeOrFallback(mime);
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
         {
@@ -468,6 +517,10 @@ public sealed partial class OssUploader
         using var content = new ByteArrayContent(Encoding.UTF8.GetBytes(xml));
         content.Headers.ContentType = new MediaTypeHeaderValue("application/xml");
         using var resp = await _http.PostAsync(signedUrl, content, ct).ConfigureAwait(false);
+        if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            throw new StaleMultipartUploadException("合并分片会话已失效 (404)");
+        }
         if (!resp.IsSuccessStatusCode)
         {
             throw new InvalidOperationException($"合并分片失败 ({(int)resp.StatusCode})");
@@ -518,8 +571,20 @@ public sealed partial class OssUploader
             var raw = File.ReadAllText(_checkpointFilePath);
             var all = JsonSerializer.Deserialize<Dictionary<string, UploadCheckpoint>>(raw) ?? [];
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            return all.Where(kv => kv.Value is not null && now - kv.Value.UpdatedAt <= CheckpointTtlMs)
-                .ToDictionary(kv => kv.Key, kv => kv.Value);
+            var valid = new Dictionary<string, UploadCheckpoint>(StringComparer.Ordinal);
+            foreach (var kv in all)
+            {
+                if (kv.Value is null ||
+                    kv.Value.ChunkSize <= 0 ||
+                    string.IsNullOrWhiteSpace(kv.Value.ObjectKey) ||
+                    now - kv.Value.UpdatedAt > CheckpointTtlMs)
+                {
+                    continue;
+                }
+                kv.Value.CompletedParts ??= [];
+                valid[kv.Key] = kv.Value;
+            }
+            return valid;
         }
         catch
         {
@@ -535,6 +600,23 @@ public sealed partial class OssUploader
         }
     }
 
+    private void WriteCheckpointsAtomicLocked(Dictionary<string, UploadCheckpoint> all)
+    {
+        var dir = Path.GetDirectoryName(_checkpointFilePath);
+        if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+        var tmpPath = $"{_checkpointFilePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(tmpPath, JsonSerializer.Serialize(all));
+            File.Move(tmpPath, _checkpointFilePath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { /* ignore */ }
+            throw;
+        }
+    }
+
     private void SaveCheckpoint(string fingerprint, UploadCheckpoint cp)
     {
         lock (_checkpointGate)
@@ -544,9 +626,7 @@ public sealed partial class OssUploader
                 var all = LoadAllCheckpointsLocked();
                 cp.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 all[fingerprint] = cp;
-                var dir = Path.GetDirectoryName(_checkpointFilePath);
-                if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(_checkpointFilePath, JsonSerializer.Serialize(all));
+                WriteCheckpointsAtomicLocked(all);
             }
             catch
             {
@@ -564,7 +644,7 @@ public sealed partial class OssUploader
                 var all = LoadAllCheckpointsLocked();
                 if (all.Remove(fingerprint))
                 {
-                    File.WriteAllText(_checkpointFilePath, JsonSerializer.Serialize(all));
+                    WriteCheckpointsAtomicLocked(all);
                 }
             }
             catch
@@ -573,6 +653,11 @@ public sealed partial class OssUploader
             }
         }
     }
+
+    private static MediaTypeHeaderValue ParseContentTypeOrFallback(string contentType) =>
+        MediaTypeHeaderValue.TryParse(contentType, out var parsed)
+            ? parsed
+            : new MediaTypeHeaderValue("application/octet-stream");
 
     private static string StripHttpScheme(string endpoint)
     {
@@ -604,7 +689,7 @@ public sealed partial class OssUploader
             _length = length;
             _onProgress = onProgress;
             // 必须在构造期就写入 Content-Type，确保 HttpClient 发送请求头前即可携带且与 V1 签名完全一致
-            Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
+            Headers.ContentType = ParseContentTypeOrFallback(contentType);
         }
 
         protected override bool TryComputeLength(out long computedLength)

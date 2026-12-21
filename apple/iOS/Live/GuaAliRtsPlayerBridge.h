@@ -12,6 +12,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// - 独立软件音量控制，互不干扰队友语音音量
 @interface GuaAliRtsPlayerBridge : NSObject
 
+@property (nonatomic, copy, nullable) void (^onPlaybackError)(NSString *message);
+
 - (void)attachView:(nullable UIView *)view;
 - (void)startWithUrl:(NSString *)url volume:(float)volume muted:(BOOL)muted;
 - (void)stop;

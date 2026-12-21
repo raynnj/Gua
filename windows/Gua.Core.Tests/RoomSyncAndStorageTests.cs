@@ -272,4 +272,245 @@ public sealed class RoomSyncAndStorageTests
         Assert.Equal(ProtocolConstants.MaxAvatarId + 1, catalog.Avatars.Count);
         Assert.All(catalog.Avatars, a => Assert.False(string.IsNullOrWhiteSpace(a.Name)));
     }
+
+    [Fact]
+    public void DataChannelSender_Enforces20KBpsByteCap_LowInterval_SizeLimit_QueueCap_AndStopSafety()
+    {
+        var now = 10_000L;
+        var sentSizes = new List<int>();
+        var codec = new JsonPacketCodec();
+        using var sender = new DataChannelSender(codec, bytes =>
+        {
+            sentSizes.Add(bytes.Length);
+            return true;
+        }, () => now);
+
+        // 1) > 900B 拒绝入队
+        Assert.False(sender.EnqueueEncoded(PacketKinds.Chat, new byte[MessageValidator.MaxPacketUtf8Bytes + 1], SendPriority.High));
+        Assert.Equal(0, sender.PendingCount);
+
+        // 2) 20 KB/s (20480 B) 字节限速：每包 900B，单秒最多发 22 包（22 * 900 = 19800 <= 20480；23 * 900 = 20700 > 20480）
+        var payload900 = new byte[MessageValidator.MaxPacketUtf8Bytes];
+        for (var i = 0; i < 25; i++)
+        {
+            Assert.True(sender.EnqueueEncoded(PacketKinds.Chat, payload900, SendPriority.High));
+        }
+
+        Assert.Equal(22, sender.DrainOnce());
+        Assert.Equal(22 * 900, sentSizes.Sum());
+        Assert.Equal(3, sender.PendingCount);
+
+        now += 1001;
+        Assert.Equal(3, sender.DrainOnce());
+        Assert.Equal(0, sender.PendingCount);
+
+        // 3) Low 优先级 50ms 最小间隔节流
+        now += 1001;
+        sentSizes.Clear();
+        Assert.True(sender.EnqueueEncoded(PacketKinds.SyncRes, new byte[100], SendPriority.Low, minIntervalMs: 50));
+        Assert.True(sender.EnqueueEncoded(PacketKinds.SyncRes, new byte[100], SendPriority.Low, minIntervalMs: 50));
+        Assert.Equal(1, sender.DrainOnce());
+        Assert.Equal(1, sender.PendingCount);
+
+        now += 49;
+        Assert.Equal(0, sender.DrainOnce());
+        now += 1;
+        Assert.Equal(1, sender.DrainOnce());
+        Assert.Equal(0, sender.PendingCount);
+
+        // 4) 单优先级队列深度上限（256）
+        for (var i = 0; i < DataChannelSender.MaxQueueDepthPerPriority; i++)
+        {
+            Assert.True(sender.EnqueueEncoded(PacketKinds.Chat, new byte[10], SendPriority.High));
+        }
+        Assert.False(sender.EnqueueEncoded(PacketKinds.Chat, new byte[10], SendPriority.High));
+        sender.Stop();
+        Assert.Equal(0, sender.PendingCount);
+
+        // 5) Stop() 在发送失败回调期间被调用时，不得将失败包重新插回队列
+        DataChannelSender? stopSender = null;
+        stopSender = new DataChannelSender(codec, _ =>
+        {
+            stopSender!.Stop();
+            return false;
+        }, () => now);
+        using (stopSender)
+        {
+            Assert.True(stopSender.EnqueueEncoded(PacketKinds.Chat, new byte[16], SendPriority.High));
+            Assert.Equal(0, stopSender.DrainOnce());
+            Assert.Equal(0, stopSender.PendingCount);
+        }
+    }
+
+    [Fact]
+    public async Task RoomSyncEngine_UsesInitialBaselineSnapshotUnaffectedByLiveChat()
+    {
+        var now = 1_765_800_600_000L;
+        var initialBaseline = now - 5 * 60 * 1000L; // 5 分钟前
+        var codec = new JsonPacketCodec();
+        var sentPackets = new List<DcPacket>();
+        using var sender = new DataChannelSender(codec, bytes =>
+        {
+            var pkt = codec.Decode(bytes);
+            if (pkt is not null) sentPackets.Add(pkt);
+            return true;
+        }, () => now);
+
+        var cb = new FakeCallbacks { LatestTs = initialBaseline };
+        using var engine = new RoomSyncEngine("u_self", sender, codec, cb, () => now);
+        engine.Start(initialBaselineTs: initialBaseline);
+        sender.DrainOnce();
+        sentPackets.Clear();
+
+        // 在 3.5s 等待期间：收到好友心跳 + 收到实时新聊天消息（模拟 DB 最新时间戳被推到 now）
+        await engine.OnRawPacketAsync(codec.Encode(1, PacketKinds.Presence, "u_host", now, new PresenceData("房主", 1, 1000L, null)));
+        var liveChat = new ChatData("m_live", "房主", 1, ChatTypes.Text, codec.SerializeToElement(new TextBody("刚发的实时消息")));
+        await engine.OnRawPacketAsync(codec.Encode(1, PacketKinds.Chat, "u_host", now, liveChat));
+        cb.LatestTs = now;
+
+        Assert.True(await engine.TriggerHistorySyncAsync());
+        sender.DrainOnce();
+
+        var reqPkt = Assert.Single(sentPackets, p => p.K == PacketKinds.SyncReq);
+        var req = codec.DecodePayload<SyncReqData>(reqPkt.D);
+        Assert.NotNull(req);
+        Assert.Equal(initialBaseline, req.SinceTs);
+    }
+
+    [Fact]
+    public async Task RoomSyncEngine_RetriesUpToTwoTimesAcrossNextEarliestPeers()
+    {
+        var now = 1_765_800_600_000L;
+        var codec = new JsonPacketCodec();
+        var targets = new List<string>();
+        var gate = new object();
+        using var sender = new DataChannelSender(codec, bytes =>
+        {
+            var pkt = codec.Decode(bytes);
+            if (pkt?.K == PacketKinds.SyncReq)
+            {
+                var req = codec.DecodePayload<SyncReqData>(pkt.D);
+                if (req is not null)
+                {
+                    lock (gate) targets.Add(req.TargetUid);
+                }
+            }
+            return true;
+        }, () => now);
+
+        sender.Start();
+        var cb = new FakeCallbacks();
+        using var engine = new RoomSyncEngine("u_self", sender, codec, cb, () => now, syncTimeoutMs: 40);
+        engine.Start();
+
+        await engine.OnRawPacketAsync(codec.Encode(1, PacketKinds.Presence, "u_a", now, new PresenceData("A", 0, 1_000L, null)));
+        await engine.OnRawPacketAsync(codec.Encode(1, PacketKinds.Presence, "u_b", now, new PresenceData("B", 1, 2_000L, null)));
+        await engine.OnRawPacketAsync(codec.Encode(1, PacketKinds.Presence, "u_c", now, new PresenceData("C", 2, 3_000L, null)));
+        await engine.OnRawPacketAsync(codec.Encode(1, PacketKinds.Presence, "u_d", now, new PresenceData("D", 3, 4_000L, null)));
+
+        Assert.True(await engine.TriggerHistorySyncAsync());
+
+        // 等待初始请求 + 最多 2 次超时顺延重试（共 3 次：u_a -> u_b -> u_c，不会触发第 4 位 u_d）
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline)
+        {
+            lock (gate)
+            {
+                if (targets.Count >= 3) break;
+            }
+            await Task.Delay(20);
+        }
+        await Task.Delay(120);
+
+        List<string> snapshot;
+        lock (gate) snapshot = [.. targets];
+        Assert.Equal(["u_a", "u_b", "u_c"], snapshot);
+    }
+
+    [Fact]
+    public async Task RoomSyncEngine_SanitizesSyncResItemsAndRejectsBlankReqId()
+    {
+        var now = 1_765_800_600_000L;
+        var codec = new JsonPacketCodec();
+        var sentPackets = new List<DcPacket>();
+        using var sender = new DataChannelSender(codec, bytes =>
+        {
+            var pkt = codec.Decode(bytes);
+            if (pkt is not null) sentPackets.Add(pkt);
+            return true;
+        }, () => now);
+        var cb = new FakeCallbacks();
+        cb.LocalHistory.Add(new ChatItem("m1", "u_self", now - 1000, "我", 0, ChatTypes.Text, codec.SerializeToElement(new TextBody("hi"))));
+
+        using var engine = new RoomSyncEngine("u_self", sender, codec, cb, () => now);
+        engine.Start();
+        sender.DrainOnce();
+        sentPackets.Clear();
+
+        // 1) sync_req reqId 为空白时忽略
+        await engine.OnRawPacketAsync(codec.Encode(1, PacketKinds.SyncReq, "u_peer", now, new SyncReqData("   ", "u_self", now - 10_000, 50)));
+        sender.DrainOnce();
+        Assert.DoesNotContain(sentPackets, p => p.K == PacketKinds.SyncRes);
+
+        // 2) sync_res 过滤异常条目并清洗空白昵称与越界头像
+        var rawSyncRes = """
+            {
+              "v": 1,
+              "k": "sync_res",
+              "uid": "u_peer",
+              "ts": 1765800600000,
+              "d": {
+                "reqId": "s_1",
+                "toUid": "u_self",
+                "idx": 1,
+                "tot": 1,
+                "items": [
+                  {"id": "", "uid": "u_peer", "ts": 1000, "name": "A", "avatar": 1, "type": "text", "body": {"text": "bad id"}},
+                  {"id": "m_bad_uid", "uid": " ", "ts": 1001, "name": "A", "avatar": 1, "type": "text", "body": {"text": "bad uid"}},
+                  {"id": "m_bad_type", "uid": "u_peer", "ts": 1002, "name": "A", "avatar": 1, "type": "", "body": {"text": "bad type"}},
+                  {"id": "m_bad_body", "uid": "u_peer", "ts": 1003, "name": "A", "avatar": 1, "type": "text", "body": "not_an_object"},
+                  {"id": "m_good", "uid": "u_peer", "ts": 1004, "name": "   ", "avatar": 999, "type": "text", "body": {"text": "ok"}}
+                ]
+              }
+            }
+            """;
+        await engine.OnRawPacketAsync(System.Text.Encoding.UTF8.GetBytes(rawSyncRes));
+
+        var good = Assert.Single(cb.SyncedChats);
+        Assert.Equal("m_good", good.Id);
+        Assert.Equal("好友", good.Name);
+        Assert.Equal(ProtocolConstants.MaxAvatarId, good.Avatar);
+    }
+
+    [Fact]
+    public void LocalMessageStore_SkipsCorruptJsonRowsWithoutCrashing()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"gua_corrupt_{Guid.NewGuid():N}.db");
+        try
+        {
+            var codec = new JsonPacketCodec();
+            using var store = new LocalMessageStore(dbPath);
+            var validMsg = new ChatItem("msg_ok", "u_1", 2000L, "老王", 1, ChatTypes.Text, codec.SerializeToElement(new TextBody("ok")));
+            Assert.True(store.InsertMessage("roomX", validMsg));
+
+            using (var rawConn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}"))
+            {
+                rawConn.Open();
+                using var cmd = rawConn.CreateCommand();
+                cmd.CommandText = """
+                    INSERT INTO chat_messages (id, room_id, uid, ts, name, avatar, type, body_json)
+                    VALUES ('msg_corrupt', 'roomX', 'u_2', 1500, '坏行', 0, 'text', '{not valid json');
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+
+            var loaded = store.LoadRoomMessages("roomX");
+            var only = Assert.Single(loaded);
+            Assert.Equal("msg_ok", only.Id);
+        }
+        finally
+        {
+            if (File.Exists(dbPath)) File.Delete(dbPath);
+        }
+    }
 }

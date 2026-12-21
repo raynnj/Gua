@@ -26,21 +26,81 @@ public enum MessageValidator {
         return !trimmed.isEmpty && utf8ByteLength(trimmed) <= maxTextUtf8Bytes
     }
 
-    /// 安全按 UTF-8 字节上限截断，绝不劈裂多字节 Unicode 码点或表情符号。
+    /// 安全按 UTF-8 字节上限截断，绝不劈裂多字节 Unicode 码点或 ZWJ 组合表情。
     public static func trimToUtf8Limit(_ text: String, maxBytes: Int = maxTextUtf8Bytes) -> String {
+        guard maxBytes > 0 else { return "" }
         guard utf8ByteLength(text) > maxBytes else { return text }
         var result = ""
-        result.reserveCapacity(min(text.count, maxBytes))
+        result.reserveCapacity(min(text.utf8.count, maxBytes))
         var used = 0
-        for scalar in text.unicodeScalars {
-            let scalarBytes = scalar.utf8.count
-            if used + scalarBytes > maxBytes {
+        for ch in text {
+            let charBytes = ch.utf8.count
+            if used + charBytes > maxBytes {
                 break
             }
-            result.unicodeScalars.append(scalar)
-            used += scalarBytes
+            result.append(ch)
+            used += charBytes
         }
         return result
+    }
+
+    /// 针对 file 类型消息，按实际序列化 JSON 字节数 <= 900B 安全截断文件名（自动覆盖 JSON 转义膨胀与 avail == 0 场景）。
+    public static func fitFileBodyToPacketLimit(
+        _ body: FileBody,
+        maxPacketBytes: Int = maxPacketBytes,
+        measurePacketBytes: (FileBody) -> Int
+    ) -> FileBody {
+        if measurePacketBytes(body) <= maxPacketBytes {
+            return body
+        }
+
+        let name = body.fileName
+        let ext: String
+        let stem: String
+        if let dotIdx = name.lastIndex(of: "."), dotIdx > name.startIndex {
+            let suffix = String(name[dotIdx...])
+            if utf8ByteLength(suffix) <= 16 {
+                ext = suffix
+                stem = String(name[..<dotIdx])
+            } else {
+                ext = ""
+                stem = name
+            }
+        } else {
+            ext = ""
+            stem = name
+        }
+
+        let stemChars = Array(stem)
+        if !stemChars.isEmpty {
+            var low = 1
+            var high = stemChars.count
+            var bestLen = 0
+            while low <= high {
+                let mid = (low + high) / 2
+                let candidateName = String(stemChars[0..<mid]) + ext
+                if measurePacketBytes(body.withFileName(candidateName)) <= maxPacketBytes {
+                    bestLen = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            if bestLen > 0 {
+                let candidateName = String(stemChars[0..<bestLen]) + ext
+                if !candidateName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return body.withFileName(candidateName)
+                }
+            }
+        }
+
+        if !ext.isEmpty {
+            let fallbackWithExt = "file" + ext
+            if measurePacketBytes(body.withFileName(fallbackWithExt)) <= maxPacketBytes {
+                return body.withFileName(fallbackWithExt)
+            }
+        }
+        return body.withFileName("file")
     }
 
     public static func extractSingleEmojiCode(

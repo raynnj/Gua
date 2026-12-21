@@ -120,6 +120,32 @@ public sealed partial class LobbyView : UserControl
         ErrorText.Visibility = Visibility.Collapsed;
     }
 
+    private void OnRoomIdTextChanged(object sender, TextChangedEventArgs e)
+    {
+        var raw = RoomIdBox.Text;
+        if (string.IsNullOrEmpty(raw)) return;
+
+        var filtered = new System.Text.StringBuilder(raw.Length);
+        foreach (var ch in raw)
+        {
+            if ((ch >= 'a' && ch <= 'z') ||
+                (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') ||
+                ch is '_' or '-')
+            {
+                filtered.Append(ch);
+                if (filtered.Length >= 32) break;
+            }
+        }
+
+        var next = filtered.ToString();
+        if (!string.Equals(raw, next, StringComparison.Ordinal))
+        {
+            RoomIdBox.Text = next;
+            RoomIdBox.SelectionStart = next.Length;
+        }
+    }
+
     private void OnRoomInputKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.Key == VirtualKey.Enter)
@@ -141,6 +167,13 @@ public sealed partial class LobbyView : UserControl
             return;
         }
 
+        if (roomId.Length > 32 || !IsValidAsciiRoomId(roomId))
+        {
+            ErrorText.Text = "房间号仅支持字母、数字、下划线和短横线（最多 32 位）";
+            ErrorText.Visibility = Visibility.Visible;
+            return;
+        }
+
         var nick = NicknameBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(nick))
         {
@@ -149,5 +182,20 @@ public sealed partial class LobbyView : UserControl
 
         ErrorText.Visibility = Visibility.Collapsed;
         _onEnterRoom(roomId, nick, _selectedAvatarId, DefaultMicSwitch.IsOn);
+    }
+
+    private static bool IsValidAsciiRoomId(string roomId)
+    {
+        foreach (var ch in roomId)
+        {
+            if (!((ch >= 'a' && ch <= 'z') ||
+                  (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') ||
+                  ch is '_' or '-'))
+            {
+                return false;
+            }
+        }
+        return roomId.Length is >= 1 and <= 32;
     }
 }

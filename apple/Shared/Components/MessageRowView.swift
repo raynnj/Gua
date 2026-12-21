@@ -48,6 +48,47 @@ public struct HeaderVoiceButton: View {
     }
 }
 
+/// 顶栏下方紧凑断线提示条（仅在语音连接彻底断开后显示，提供手动重连入口）。
+public struct VoiceDisconnectedBannerView: View {
+    public let onReconnect: () -> Void
+
+    public init(onReconnect: @escaping () -> Void) {
+        self.onReconnect = onReconnect
+    }
+
+    public var body: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(GuaColors.liveRed)
+                .frame(width: 7, height: 7)
+
+            Text("语音连接已断开")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(GuaColors.textPrimary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            Button(action: onReconnect) {
+                Text("重新连接")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(GuaColors.accent)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(GuaColors.liveRed.opacity(0.14))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(GuaColors.liveRed.opacity(0.28)).frame(height: 0.5)
+        }
+    }
+}
+
 /// 附件上传进度条（支持续传徽标与取消按钮）。
 public struct UploadProgressBannerView: View {
     public let progress: UploadProgress

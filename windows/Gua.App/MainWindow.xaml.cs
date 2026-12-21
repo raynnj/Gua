@@ -83,22 +83,50 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private bool _transitionInFlight;
+
     private async void OnEnterRoomRequested(string roomId, string nickname, int avatarId, bool defaultMicOn)
     {
-        RootHost.Children.Clear();
-        RootHost.Children.Add(_roomView);
-        await _controller.EnterRoomAsync(roomId, nickname, avatarId, defaultMicOn);
-        _roomView.OnRoomEntered();
+        if (_transitionInFlight) return;
+        _transitionInFlight = true;
+        try
+        {
+            RootHost.Children.Clear();
+            RootHost.Children.Add(_roomView);
+            _roomView.OnRoomEntered();
+            await _controller.EnterRoomAsync(roomId, nickname, avatarId, defaultMicOn);
+        }
+        catch
+        {
+            // ignore room entry errors (state reflected via RoomSessionController)
+        }
+        finally
+        {
+            _transitionInFlight = false;
+        }
     }
 
     private async void OnLeaveRoomRequested()
     {
-        SetFullscreen(false);
-        _roomView.OnRoomLeaving();
-        await _controller.LeaveRoomAsync();
-        RootHost.Children.Clear();
-        _lobbyView.RefreshFromProfile();
-        RootHost.Children.Add(_lobbyView);
+        if (_transitionInFlight) return;
+        _transitionInFlight = true;
+        try
+        {
+            SetFullscreen(false);
+            _roomView.OnRoomLeaving();
+            await _controller.LeaveRoomAsync();
+            RootHost.Children.Clear();
+            _lobbyView.RefreshFromProfile();
+            RootHost.Children.Add(_lobbyView);
+        }
+        catch
+        {
+            // ignore room leave errors
+        }
+        finally
+        {
+            _transitionInFlight = false;
+        }
     }
 
     private void ToggleFullscreenMode(bool fullscreen) => SetFullscreen(fullscreen);

@@ -269,8 +269,10 @@ fun JoinScreen(
                         BasicTextField(
                             value = roomCode,
                             onValueChange = { input ->
-                                val filtered = input.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
-                                if (filtered.length <= 32) roomCode = filtered
+                                val filtered = input.filter { ch ->
+                                    ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '-' || ch == '_'
+                                }.take(32)
+                                roomCode = filtered
                             },
                             singleLine = true,
                             cursorBrush = SolidColor(GuaColors.Accent),

@@ -1,11 +1,14 @@
 package com.gua.app.core.protocol
 
+import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.ArrayDeque
 import kotlin.math.max
 
@@ -13,6 +16,21 @@ enum class SendPriority {
     HIGH,   // 实时 chat
     NORMAL, // presence 心跳 & sync_req
     LOW     // sync_res 历史补发批次
+}
+
+private object MonotonicClock {
+    private val useAndroidClock: Boolean = try {
+        SystemClock.elapsedRealtime()
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun nowMs(): Long = if (useAndroidClock) {
+        SystemClock.elapsedRealtime()
+    } else {
+        System.nanoTime() / 1_000_000L
+    }
 }
 
 /**
@@ -24,7 +42,7 @@ class DataChannelSender(
     private val maxBytesPerSec: Int = 20 * 1024,
     private val maxPacketsPerSec: Int = 30,
     private val lowPrioritySpacingMs: Long = 50L,
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { MonotonicClock.nowMs() },
     private val transmit: (ByteArray) -> Unit
 ) {
     private data class QueuedPacket(
@@ -33,6 +51,13 @@ class DataChannelSender(
         val priority: SendPriority
     )
 
+    private sealed interface DispatchAction {
+        data object Empty : DispatchAction
+        data class Send(val packet: QueuedPacket) : DispatchAction
+        data class WaitLowSpacing(val delayMs: Long) : DispatchAction
+        data class WaitWindow(val delayMs: Long) : DispatchAction
+    }
+
     private val lock = Any()
     private val highQueue = ArrayDeque<QueuedPacket>()
     private val normalQueue = ArrayDeque<QueuedPacket>()
@@ -40,6 +65,7 @@ class DataChannelSender(
     private val wakeup = Channel<Unit>(Channel.CONFLATED)
 
     private val recentWindow = ArrayDeque<Pair<Long, Int>>()
+    private var hasSentLow = false
     private var lastLowSendMs = 0L
     private var workerJob: Job? = null
 
@@ -47,17 +73,35 @@ class DataChannelSender(
         if (workerJob?.isActive == true) return
         workerJob = scope.launch {
             while (isActive) {
-                val next = pollNext()
-                if (next == null) {
-                    wakeup.receive()
-                    continue
-                }
-                waitForRateBudget(next)
-                transmit(next.bytes)
-                val now = clockMs()
-                recentWindow.addLast(now to next.bytes.size)
-                if (next.priority == SendPriority.LOW) {
-                    lastLowSendMs = now
+                when (val action = selectNextAction()) {
+                    DispatchAction.Empty -> {
+                        wakeup.receive()
+                    }
+                    is DispatchAction.WaitLowSpacing -> {
+                        // LOW 间隔等待期间允许新入队的 HIGH / NORMAL 包立刻唤醒并抢占发送
+                        withTimeoutOrNull(action.delayMs) {
+                            wakeup.receive()
+                        }
+                    }
+                    is DispatchAction.WaitWindow -> {
+                        delay(action.delayMs)
+                    }
+                    is DispatchAction.Send -> {
+                        val packet = action.packet
+                        try {
+                            transmit(packet.bytes)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            // 底层发包异常不得终止发包协程
+                        }
+                        val now = clockMs()
+                        recentWindow.addLast(now to packet.bytes.size)
+                        if (packet.priority == SendPriority.LOW) {
+                            hasSentLow = true
+                            lastLowSendMs = now
+                        }
+                    }
                 }
             }
         }
@@ -71,6 +115,9 @@ class DataChannelSender(
             normalQueue.clear()
             lowQueue.clear()
         }
+        recentWindow.clear()
+        hasSentLow = false
+        lastLowSendMs = 0L
     }
 
     /**
@@ -102,33 +149,44 @@ class DataChannelSender(
         return true
     }
 
-    private fun pollNext(): QueuedPacket? = synchronized(lock) {
-        highQueue.pollFirst() ?: normalQueue.pollFirst() ?: lowQueue.pollFirst()
-    }
+    private fun selectNextAction(): DispatchAction {
+        val now = clockMs()
+        while (recentWindow.isNotEmpty() && now - recentWindow.first.first >= 1000L) {
+            recentWindow.removeFirst()
+        }
+        val usedBytes = recentWindow.sumOf { it.second }
+        val usedPackets = recentWindow.size
 
-    private suspend fun waitForRateBudget(item: QueuedPacket) {
-        while (true) {
-            val now = clockMs()
-            while (recentWindow.isNotEmpty() && now - recentWindow.first.first >= 1000L) {
-                recentWindow.removeFirst()
+        return synchronized(lock) {
+            val candidateQueue = when {
+                highQueue.isNotEmpty() -> highQueue
+                normalQueue.isNotEmpty() -> normalQueue
+                lowQueue.isNotEmpty() -> lowQueue
+                else -> return@synchronized DispatchAction.Empty
             }
-            val usedBytes = recentWindow.sumOf { it.second }
-            val usedPackets = recentWindow.size
-            val lowDelay = if (item.priority == SendPriority.LOW) {
-                max(0L, lowPrioritySpacingMs - (now - lastLowSendMs))
-            } else {
-                0L
-            }
-            val overBytes = usedBytes + item.bytes.size > maxBytesPerSec
+            val candidate = candidateQueue.peekFirst() ?: return@synchronized DispatchAction.Empty
+
+            val overBytes = usedBytes + candidate.bytes.size > maxBytesPerSec
             val overCount = usedPackets + 1 > maxPacketsPerSec
-            if (!overBytes && !overCount && lowDelay == 0L) return
-
             val windowWait = if ((overBytes || overCount) && recentWindow.isNotEmpty()) {
                 max(10L, 1000L - (now - recentWindow.first.first))
             } else {
                 0L
             }
-            delay(max(windowWait, lowDelay).coerceAtLeast(10L))
+
+            val lowDelay = if (candidate.priority == SendPriority.LOW && hasSentLow) {
+                max(0L, lowPrioritySpacingMs - (now - lastLowSendMs))
+            } else {
+                0L
+            }
+
+            if (!overBytes && !overCount && lowDelay == 0L) {
+                DispatchAction.Send(candidateQueue.pollFirst()!!)
+            } else if (!overBytes && !overCount && lowDelay > 0L) {
+                DispatchAction.WaitLowSpacing(lowDelay)
+            } else {
+                DispatchAction.WaitWindow(max(windowWait, lowDelay).coerceAtLeast(10L))
+            }
         }
     }
 }

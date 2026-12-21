@@ -48,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -68,6 +69,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.gua.app.core.protocol.FileBody
 import com.gua.app.ui.theme.GuaColors
 import kotlinx.coroutines.Dispatchers
@@ -518,6 +522,28 @@ private fun EmbeddedMediaPlayerBox(
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, videoUrl) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                val mp = holder.player
+                if (mp != null) {
+                    runCatching {
+                        if (mp.isPlaying) {
+                            mp.pause()
+                            isPlaying = false
+                            showControls = true
+                        }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     DisposableEffect(videoUrl) {
         onDispose {
             holder.released = true
@@ -593,97 +619,99 @@ private fun EmbeddedMediaPlayerBox(
                 showControls = !showControls
             }
     ) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                TextureView(ctx).apply {
-                    isOpaque = false
-                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                            if (holder.released) return
-                            val surface = Surface(st)
-                            holder.surface = surface
-                            val existing = holder.player
-                            if (existing != null) {
-                                runCatching { existing.setSurface(surface) }
-                                return
-                            }
-                            val mp = MediaPlayer()
-                            holder.player = mp
-                            mediaPlayer = mp
-                            try {
-                                mp.setAudioAttributes(
-                                    AudioAttributes.Builder()
-                                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                                        .build()
-                                )
-                                mp.setSurface(surface)
-                                mp.setDataSource(context, Uri.parse(videoUrl))
-                                mp.setOnVideoSizeChangedListener { _, w, h ->
-                                    if (!holder.released && w > 0 && h > 0) {
-                                        onVideoAspectRatio(w.toFloat() / h.toFloat())
-                                    }
+        key(videoUrl) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        isOpaque = false
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                if (holder.released) return
+                                val surface = Surface(st)
+                                holder.surface = surface
+                                val existing = holder.player
+                                if (existing != null) {
+                                    runCatching { existing.setSurface(surface) }
+                                    return
                                 }
-                                mp.setOnInfoListener { _, what, _ ->
-                                    if (!holder.released) {
-                                        when (what) {
-                                            MediaPlayer.MEDIA_INFO_BUFFERING_START -> isBuffering = true
-                                            MediaPlayer.MEDIA_INFO_BUFFERING_END,
-                                            MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> isBuffering = false
+                                val mp = MediaPlayer()
+                                holder.player = mp
+                                mediaPlayer = mp
+                                try {
+                                    mp.setAudioAttributes(
+                                        AudioAttributes.Builder()
+                                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                            .build()
+                                    )
+                                    mp.setSurface(surface)
+                                    mp.setDataSource(context, Uri.parse(videoUrl))
+                                    mp.setOnVideoSizeChangedListener { _, w, h ->
+                                        if (!holder.released && w > 0 && h > 0) {
+                                            onVideoAspectRatio(w.toFloat() / h.toFloat())
                                         }
                                     }
-                                    false
-                                }
-                                mp.setOnPreparedListener { prepared ->
-                                    if (holder.released) return@setOnPreparedListener
-                                    isPrepared = true
-                                    isBuffering = false
-                                    durationMs = prepared.duration.coerceAtLeast(0)
-                                    val vol = if (isMuted) 0f else 1f
-                                    prepared.setVolume(vol, vol)
-                                    prepared.start()
-                                    isPlaying = true
-                                    isCompleted = false
-                                }
-                                mp.setOnCompletionListener {
-                                    if (holder.released) return@setOnCompletionListener
-                                    isPlaying = false
-                                    isCompleted = true
-                                    showControls = true
-                                    if (durationMs > 0) positionMs = durationMs
-                                }
-                                mp.setOnErrorListener { _, _, _ ->
+                                    mp.setOnInfoListener { _, what, _ ->
+                                        if (!holder.released) {
+                                            when (what) {
+                                                MediaPlayer.MEDIA_INFO_BUFFERING_START -> isBuffering = true
+                                                MediaPlayer.MEDIA_INFO_BUFFERING_END,
+                                                MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> isBuffering = false
+                                            }
+                                        }
+                                        false
+                                    }
+                                    mp.setOnPreparedListener { prepared ->
+                                        if (holder.released) return@setOnPreparedListener
+                                        isPrepared = true
+                                        isBuffering = false
+                                        durationMs = prepared.duration.coerceAtLeast(0)
+                                        val vol = if (isMuted) 0f else 1f
+                                        prepared.setVolume(vol, vol)
+                                        prepared.start()
+                                        isPlaying = true
+                                        isCompleted = false
+                                    }
+                                    mp.setOnCompletionListener {
+                                        if (holder.released) return@setOnCompletionListener
+                                        isPlaying = false
+                                        isCompleted = true
+                                        showControls = true
+                                        if (durationMs > 0) positionMs = durationMs
+                                    }
+                                    mp.setOnErrorListener { _, _, _ ->
+                                        if (!holder.released) {
+                                            isBuffering = false
+                                            isPlaying = false
+                                            onPlaybackError()
+                                        }
+                                        true
+                                    }
+                                    mp.prepareAsync()
+                                } catch (_: Throwable) {
                                     if (!holder.released) {
                                         isBuffering = false
-                                        isPlaying = false
                                         onPlaybackError()
                                     }
-                                    true
-                                }
-                                mp.prepareAsync()
-                            } catch (_: Throwable) {
-                                if (!holder.released) {
-                                    isBuffering = false
-                                    onPlaybackError()
                                 }
                             }
+
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
+
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                runCatching { holder.player?.setSurface(null) }
+                                runCatching { holder.surface?.release() }
+                                holder.surface = null
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                         }
-
-                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
-
-                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                            runCatching { holder.player?.setSurface(null) }
-                            runCatching { holder.surface?.release() }
-                            holder.surface = null
-                            return true
-                        }
-
-                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                     }
                 }
-            }
-        )
+            )
+        }
 
         if (isBuffering) {
             CircularProgressIndicator(

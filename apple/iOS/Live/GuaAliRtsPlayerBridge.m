@@ -56,6 +56,7 @@
 
 @interface GuaAliRtsPlayerBridge ()
 #if GUA_HAS_ALI_PLAYER
+<AVPDelegate>
 @property (nonatomic, strong, nullable) AliPlayer *player;
 #endif
 @property (nonatomic, weak, nullable) UIView *targetView;
@@ -71,6 +72,7 @@
             [AliPlayer setAudioSessionDelegate:[GuaAliPlayerAudioSessionGuard sharedGuard]];
         }
         AliPlayer *p = [[AliPlayer alloc] init];
+        p.delegate = self;
         p.autoPlay = YES;
         p.scalingMode = AVP_SCALINGMODE_SCALEASPECTFIT;
         AVPConfig *cfg = [p getConfig];
@@ -96,7 +98,7 @@
     if (!self.player) return;
     [self.player stop];
 
-    float clamped = MAX(0.0f, MIN(1.5f, volume));
+    float clamped = MAX(0.0f, MIN(1.0f, volume));
     self.player.volume = clamped;
     self.player.muted = muted;
     if (self.targetView) {
@@ -126,7 +128,7 @@
 
 - (void)setVolume:(float)volume {
 #if GUA_HAS_ALI_PLAYER
-    float clamped = MAX(0.0f, MIN(1.5f, volume));
+    float clamped = MAX(0.0f, MIN(1.0f, volume));
     self.player.volume = clamped;
 #endif
 }
@@ -140,6 +142,7 @@
 - (void)releasePlayer {
 #if GUA_HAS_ALI_PLAYER
     if (self.player) {
+        self.player.delegate = nil;
         self.player.playerView = nil;
         [self.player stop];
         [self.player destroy];
@@ -147,10 +150,31 @@
     }
 #endif
     self.targetView = nil;
+    self.onPlaybackError = nil;
 }
 
+#if GUA_HAS_ALI_PLAYER
+- (void)onError:(AliPlayer *)player errorModel:(AVPErrorModel *)errorModel {
+    void (^handler)(NSString *) = self.onPlaybackError;
+    if (!handler) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        handler(@"直播画面加载失败，请稍后重试");
+    });
+}
+#endif
+
 - (void)dealloc {
-    [self releasePlayer];
+#if GUA_HAS_ALI_PLAYER
+    if (_player) {
+        _player.delegate = nil;
+        _player.playerView = nil;
+        [_player stop];
+        [_player destroy];
+        _player = nil;
+    }
+#endif
+    _targetView = nil;
+    _onPlaybackError = nil;
 }
 
 @end

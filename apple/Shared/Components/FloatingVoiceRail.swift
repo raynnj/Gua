@@ -58,17 +58,13 @@ public struct FloatingVoiceRailView: View {
     }
 
     public var body: some View {
-        Group {
-            if collapsed || members.count <= 6 {
+        ViewThatFits(in: .vertical) {
+            railContent
+            ScrollView(.vertical, showsIndicators: false) {
                 railContent
-            } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    railContent
-                }
-                .frame(height: 260)
             }
         }
-        .fixedSize(horizontal: true, vertical: collapsed || members.count <= 6)
+        .fixedSize(horizontal: true, vertical: false)
         .glassEffect(
             .regular.interactive(),
             in: RoundedRectangle(cornerRadius: 24, style: .continuous)

@@ -4,13 +4,12 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
-import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface LocalMessageDao {
 
     @Query("SELECT * FROM local_messages WHERE roomId = :roomId ORDER BY timestamp ASC, id ASC")
-    fun observeMessages(roomId: String): Flow<List<LocalMessageEntity>>
+    suspend fun loadRoomMessages(roomId: String): List<LocalMessageEntity>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(entity: LocalMessageEntity)

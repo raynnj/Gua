@@ -2,16 +2,23 @@ import UIKit
 
 @MainActor
 public final class AliRtsLivePlayer: LiveStreamPlayer {
+    public var onPlaybackError: (@MainActor (String) -> Void)?
     private let bridge = GuaAliRtsPlayerBridge()
 
-    public init() {}
+    public init() {
+        bridge.onPlaybackError = { [weak self] message in
+            Task { @MainActor in
+                self?.onPlaybackError?(message)
+            }
+        }
+    }
 
     public func attachView(_ view: PlatformView?) {
         bridge.attach(view)
     }
 
     public func start(url: String, volume: Float, muted: Bool) {
-        bridge.start(withUrl: url, volume: volume, muted: muted)
+        bridge.start(withUrl: url, volume: min(max(volume, 0), 1), muted: muted)
     }
 
     public func stop() {
@@ -19,7 +26,7 @@ public final class AliRtsLivePlayer: LiveStreamPlayer {
     }
 
     public func setVolume(_ volume: Float) {
-        bridge.setVolume(volume)
+        bridge.setVolume(min(max(volume, 0), 1))
     }
 
     public func setMuted(_ muted: Bool) {
@@ -27,6 +34,7 @@ public final class AliRtsLivePlayer: LiveStreamPlayer {
     }
 
     public func releasePlayer() {
+        onPlaybackError = nil
         bridge.releasePlayer()
     }
 }
