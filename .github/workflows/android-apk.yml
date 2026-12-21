@@ -7,6 +7,7 @@ on:
       - 'android/**'
       - 'shared/**'
       - '.github/workflows/android-apk.yml'
+      - '.github/scripts/publish-release.mjs'
       - '.github/scripts/upload-to-oss.mjs'
   pull_request:
     branches: [ main ]
@@ -16,8 +17,30 @@ on:
   workflow_dispatch:
     inputs:
       publish_prerelease:
-        description: '是否自动发布 GitHub Pre-release'
+        description: '是否自动发布到 nightly Pre-release'
         required: true
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      release_tag:
+        description: '目标 Release Tag（nightly 或 v*）'
+        required: false
+        default: 'nightly'
+        type: string
+      is_prerelease:
+        description: '是否标记为 Pre-release'
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: '是否发布到 GitHub Release'
+        required: false
+        default: true
+        type: boolean
+      upload_oss:
+        description: '是否上传到阿里云 OSS'
+        required: false
         default: true
         type: boolean
 
@@ -104,67 +127,85 @@ jobs:
           fi
           cp app/build/outputs/apk/release/app-release.apk "$RELEASE_APK"
 
-          (cd "$OUT_DIR" && sha256sum *.apk > SHA256SUMS.txt)
+          (cd "$OUT_DIR" && sha256sum *.apk > android-SHA256SUMS.txt)
 
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
           echo "out_dir=$OUT_DIR" >> "$GITHUB_OUTPUT"
           echo "debug_apk=$DEBUG_APK" >> "$GITHUB_OUTPUT"
           echo "release_apk=$RELEASE_APK" >> "$GITHUB_OUTPUT"
 
-      - name: Check secret safety before publishing APK
+      - name: Check secret safety & resolve release target
         id: safety
         env:
           K_ARTC: ${{ secrets.GUA_ARTC_APP_KEY }}
           K_LIVE: ${{ secrets.GUA_LIVE_AUTH_KEY }}
           K_OSS: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
           IS_PRIVATE: ${{ github.event.repository.private }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_PUBLISH: ${{ inputs.publish_prerelease }}
+          CALL_PUBLISH: ${{ inputs.publish_release }}
+          CALL_UPLOAD_OSS: ${{ inputs.upload_oss }}
+          CALL_TAG: ${{ inputs.release_tag }}
+          CALL_PRERELEASE: ${{ inputs.is_prerelease }}
         run: |
           if [ "$IS_PRIVATE" != "true" ] && [ -n "${K_ARTC}${K_LIVE}${K_OSS}" ]; then
             echo "::warning::仓库当前为 Public，已自动阻止上传/发布含真实阿里云密钥的 APK。请先将仓库改为 Private 后再自动出包！"
-            echo "allow_publish=false" >> "$GITHUB_OUTPUT"
+            ALLOW_PUBLISH="false"
           else
-            echo "allow_publish=true" >> "$GITHUB_OUTPUT"
+            ALLOW_PUBLISH="true"
           fi
 
-      - name: Publish GitHub Pre-release
-        if: >-
-          steps.safety.outputs.allow_publish == 'true' &&
-          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease))
+          if [ "$EVENT_NAME" = "workflow_call" ]; then
+            RELEASE_TAG="${CALL_TAG:-nightly}"
+            IS_PRERELEASE="${CALL_PRERELEASE:-true}"
+          else
+            RELEASE_TAG="nightly"
+            IS_PRERELEASE="true"
+          fi
+
+          if [ "$ALLOW_PUBLISH" = "true" ] && { \
+            [ "$EVENT_NAME" = "push" ] || \
+            { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_PUBLISH" = "true" ]; } || \
+            { [ "$EVENT_NAME" = "workflow_call" ] && [ "$CALL_PUBLISH" = "true" ]; }; \
+          }; then
+            SHOULD_PUBLISH="true"
+          else
+            SHOULD_PUBLISH="false"
+          fi
+
+          if [ "$SHOULD_PUBLISH" = "true" ] && { [ "$EVENT_NAME" != "workflow_call" ] || [ "$CALL_UPLOAD_OSS" = "true" ]; }; then
+            SHOULD_UPLOAD_OSS="true"
+          else
+            SHOULD_UPLOAD_OSS="false"
+          fi
+
+          echo "allow_publish=$ALLOW_PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "should_upload_oss=$SHOULD_UPLOAD_OSS" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Android APKs to GitHub Release
+        if: steps.safety.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION_NAME: ${{ steps.build_apk.outputs.version_name }}
           OUT_DIR: ${{ steps.build_apk.outputs.out_dir }}
-          RELEASE_SIGNED: ${{ steps.keystore.outputs.signed }}
+          RELEASE_TAG: ${{ steps.safety.outputs.release_tag }}
+          IS_PRERELEASE: ${{ steps.safety.outputs.is_prerelease }}
         run: |
-          TAG="v${VERSION_NAME}-pre.${GITHUB_RUN_NUMBER}"
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          if [ "$RELEASE_SIGNED" = "true" ]; then
-            SIGN_NOTE="Release 包已使用正式签名证书签名。"
-          else
-            SIGN_NOTE="当前未配置 Release Keystore Secrets，Release 包暂使用 Debug 证书签名（可直接安装体验；配置 \`GUA_KEYSTORE_*\` 后将自动切换正式签名）。"
-          fi
-
-          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
-          printf '%s\n\n- %s\n- %s\n' \
-            "自动构建预发布版本（commit \`${SHORT_SHA}\`）。" \
-            "同时包含 Debug（包名 \`com.gua.app.debug\`，可与 Release 共存）与 Release（包名 \`com.gua.app\`）双版本 APK。" \
-            "${SIGN_NOTE}" > "$NOTES_FILE"
-
-          gh release create "$TAG" \
+          node .github/scripts/publish-release.mjs \
+            --tag "$RELEASE_TAG" \
+            --prerelease "$IS_PRERELEASE" \
+            --platform android \
+            --sha "$GITHUB_SHA" \
             "$OUT_DIR"/*.apk \
-            "$OUT_DIR/SHA256SUMS.txt" \
-            --repo "$GITHUB_REPOSITORY" \
-            --prerelease \
-            --target "$GITHUB_SHA" \
-            --title "Gua ${TAG}" \
-            --notes-file "$NOTES_FILE"
+            "$OUT_DIR/android-SHA256SUMS.txt"
 
       - name: Upload Android APKs to Aliyun OSS (downloads/ as .zip)
-        if: >-
-          steps.safety.outputs.allow_publish == 'true' &&
-          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease))
+        if: steps.safety.outputs.should_upload_oss == 'true'
         env:
           OUT_DIR: ${{ steps.build_apk.outputs.out_dir }}
+          RELEASE_TAG: ${{ steps.safety.outputs.release_tag }}
           GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
           GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
           GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
@@ -176,5 +217,11 @@ jobs:
             base=$(basename "$apk" .apk)
             cp "$apk" "$OSS_STAGE/${base}.zip"
           done
-          cp "$OUT_DIR/SHA256SUMS.txt" "$OSS_STAGE/SHA256SUMS.txt"
-          node .github/scripts/upload-to-oss.mjs downloads "$OSS_STAGE"/*.zip "$OSS_STAGE/SHA256SUMS.txt"
+          cp "$OUT_DIR/android-SHA256SUMS.txt" "$OSS_STAGE/android-SHA256SUMS.txt"
+          if [ "$RELEASE_TAG" = "nightly" ]; then
+            node .github/scripts/upload-to-oss.mjs --prune-platform android downloads \
+              "$OSS_STAGE"/*.zip "$OSS_STAGE/android-SHA256SUMS.txt"
+          else
+            node .github/scripts/upload-to-oss.mjs "downloads/${RELEASE_TAG}" \
+              "$OSS_STAGE"/*.zip "$OSS_STAGE/android-SHA256SUMS.txt"
+          fi

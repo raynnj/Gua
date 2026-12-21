@@ -7,6 +7,7 @@ on:
       - 'windows/**'
       - 'shared/**'
       - '.github/workflows/windows-app.yml'
+      - '.github/scripts/publish-release.mjs'
       - '.github/scripts/upload-to-oss.mjs'
   pull_request:
     branches: [ main ]
@@ -16,8 +17,30 @@ on:
   workflow_dispatch:
     inputs:
       publish_prerelease:
-        description: '是否自动发布 GitHub Pre-release'
+        description: '是否自动发布到 nightly Pre-release'
         required: true
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      release_tag:
+        description: '目标 Release Tag（nightly 或 v*）'
+        required: false
+        default: 'nightly'
+        type: string
+      is_prerelease:
+        description: '是否标记为 Pre-release'
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: '是否发布到 GitHub Release'
+        required: false
+        default: true
+        type: boolean
+      upload_oss:
+        description: '是否上传到阿里云 OSS'
+        required: false
         default: true
         type: boolean
 
@@ -30,7 +53,9 @@ jobs:
     outputs:
       allow_publish: ${{ steps.safety.outputs.allow_publish }}
       should_release: ${{ steps.release.outputs.should_release }}
+      should_upload_oss: ${{ steps.release.outputs.should_upload_oss }}
       release_tag: ${{ steps.release.outputs.release_tag }}
+      is_prerelease: ${{ steps.release.outputs.is_prerelease }}
       app_version: ${{ steps.release.outputs.app_version }}
     steps:
       - name: Checkout repository
@@ -73,23 +98,46 @@ jobs:
             echo "allow_publish=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Compute Pre-release Metadata
+      - name: Compute Release Metadata
         id: release
         env:
           ALLOW_PUBLISH: ${{ steps.safety.outputs.allow_publish }}
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_PUBLISH: ${{ inputs.publish_prerelease }}
+          CALL_PUBLISH: ${{ inputs.publish_release }}
+          CALL_UPLOAD_OSS: ${{ inputs.upload_oss }}
+          CALL_TAG: ${{ inputs.release_tag }}
+          CALL_PRERELEASE: ${{ inputs.is_prerelease }}
         run: |
           VERSION=$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' windows/Gua.App/Gua.App.csproj | head -n 1)
           VERSION="${VERSION:-0.1.0}"
-          TAG="windows-v${VERSION}-pre.${GITHUB_RUN_NUMBER}"
+
+          if [ "$EVENT_NAME" = "workflow_call" ]; then
+            TAG="${CALL_TAG:-nightly}"
+            IS_PRERELEASE="${CALL_PRERELEASE:-true}"
+          else
+            TAG="nightly"
+            IS_PRERELEASE="true"
+          fi
+
           echo "app_version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
 
-          if [ "$ALLOW_PUBLISH" = "true" ] && { [ "$EVENT_NAME" = "push" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_PUBLISH" = "true" ]; }; }; then
+          if [ "$ALLOW_PUBLISH" = "true" ] && { \
+            [ "$EVENT_NAME" = "push" ] || \
+            { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_PUBLISH" = "true" ]; } || \
+            { [ "$EVENT_NAME" = "workflow_call" ] && [ "$CALL_PUBLISH" = "true" ]; }; \
+          }; then
             echo "should_release=true" >> "$GITHUB_OUTPUT"
+            if [ "$EVENT_NAME" != "workflow_call" ] || [ "$CALL_UPLOAD_OSS" = "true" ]; then
+              echo "should_upload_oss=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_upload_oss=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "should_upload_oss=false" >> "$GITHUB_OUTPUT"
           fi
 
   build-windows:
@@ -228,21 +276,31 @@ jobs:
 
           Get-Item windows\dist\*-setup.exe
 
+          $sumLines = Get-ChildItem -Path $outDir -Filter "*-setup.exe" | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $sumFile = Join-Path $outDir "windows-SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumFile, (($sumLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+
       - name: Upload Windows Installer Artifact
         if: ${{ needs.prepare-release.outputs.allow_publish == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: Gua-win11-x64-setup
-          path: windows/dist/*-setup.exe
+          path: |
+            windows/dist/*-setup.exe
+            windows/dist/windows-SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Publish & Upload Windows Installer to GitHub Pre-release
+      - name: Publish & Upload Windows Installer to GitHub Release
         if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
         shell: bash
         working-directory: windows
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.release_tag }}
+          IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
         run: |
           shopt -s nullglob
           FILES=(dist/*-setup.exe)
@@ -251,29 +309,20 @@ jobs:
             exit 1
           fi
 
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            SHORT_SHA="${GITHUB_SHA:0:7}"
-            NOTES_FILE="$RUNNER_TEMP/windows-release-notes.md"
-            printf '%s\n\n- %s\n- %s\n' \
-              "Gua Windows 11 原生端自动构建预发布版本（.NET 10 + WinUI 3 x64 · commit \`${SHORT_SHA}\`）。" \
-              "双击安装包（\`*-win11-x64-setup.exe\`）即可安装使用，已内置 .NET 10、WinUI 3、VC++ 运行库与硬解动态库，无需预先安装任何环境。" \
-              "支持 OBS eRTMP（H.265 / H.264）与 WHIP 推流，观看端采用超低延时 RTS 原生硬解。" > "$NOTES_FILE"
-
-            gh release create "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --prerelease \
-              --target "$GITHUB_SHA" \
-              --title "Gua Windows Native ${TAG}" \
-              --notes-file "$NOTES_FILE" || gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1
-          fi
-
-          gh release upload "$TAG" "${FILES[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          node ../.github/scripts/publish-release.mjs \
+            --tag "$TAG" \
+            --prerelease "$IS_PRERELEASE" \
+            --platform windows \
+            --sha "$GITHUB_SHA" \
+            "${FILES[@]}" \
+            dist/windows-SHA256SUMS.txt
 
       - name: Upload Windows Installer to Aliyun OSS (downloads/)
-        if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
+        if: ${{ needs.prepare-release.outputs.should_upload_oss == 'true' }}
         shell: bash
         working-directory: windows
         env:
+          TAG: ${{ needs.prepare-release.outputs.release_tag }}
           GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
           GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
           GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
@@ -285,4 +334,10 @@ jobs:
             echo "No installer files found in windows/dist/" >&2
             exit 1
           fi
-          node ../.github/scripts/upload-to-oss.mjs downloads "${FILES[@]}"
+          if [ "$TAG" = "nightly" ]; then
+            node ../.github/scripts/upload-to-oss.mjs --prune-platform windows downloads \
+              "${FILES[@]}" dist/windows-SHA256SUMS.txt
+          else
+            node ../.github/scripts/upload-to-oss.mjs "downloads/${TAG}" \
+              "${FILES[@]}" dist/windows-SHA256SUMS.txt
+          fi

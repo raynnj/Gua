@@ -7,6 +7,7 @@ on:
       - 'apple/**'
       - 'shared/**'
       - '.github/workflows/ios-ipa.yml'
+      - '.github/scripts/publish-release.mjs'
       - '.github/scripts/upload-to-oss.mjs'
   pull_request:
     branches: [ main ]
@@ -16,8 +17,30 @@ on:
   workflow_dispatch:
     inputs:
       publish_prerelease:
-        description: '是否自动发布 GitHub Pre-release'
+        description: '是否自动发布到 nightly Pre-release'
         required: true
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      release_tag:
+        description: '目标 Release Tag（nightly 或 v*）'
+        required: false
+        default: 'nightly'
+        type: string
+      is_prerelease:
+        description: '是否标记为 Pre-release'
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: '是否发布到 GitHub Release'
+        required: false
+        default: true
+        type: boolean
+      upload_oss:
+        description: '是否上传到阿里云 OSS'
+        required: false
         default: true
         type: boolean
 
@@ -263,64 +286,88 @@ jobs:
           echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
           echo "dmg_path=$DMG_PATH" >> "$GITHUB_OUTPUT"
 
-      - name: Check secret safety before publishing Apple artifacts
+      - name: Check secret safety & resolve release target
         id: safety
         env:
           K_ARTC: ${{ secrets.GUA_ARTC_APP_KEY }}
           K_LIVE: ${{ secrets.GUA_LIVE_AUTH_KEY }}
           K_OSS: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
           IS_PRIVATE: ${{ github.event.repository.private }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_PUBLISH: ${{ inputs.publish_prerelease }}
+          CALL_PUBLISH: ${{ inputs.publish_release }}
+          CALL_UPLOAD_OSS: ${{ inputs.upload_oss }}
+          CALL_TAG: ${{ inputs.release_tag }}
+          CALL_PRERELEASE: ${{ inputs.is_prerelease }}
         run: |
           if [ "$IS_PRIVATE" != "true" ] && [ -n "${K_ARTC}${K_LIVE}${K_OSS}" ]; then
             echo "::warning::仓库当前为 Public，已自动阻止上传/发布含真实阿里云密钥的 Apple 安装包。请先将仓库改为 Private 后再自动出包！"
-            echo "allow_publish=false" >> "$GITHUB_OUTPUT"
+            ALLOW_PUBLISH="false"
           else
-            echo "allow_publish=true" >> "$GITHUB_OUTPUT"
+            ALLOW_PUBLISH="true"
           fi
 
-      - name: Publish GitHub Pre-release
-        if: >-
-          steps.safety.outputs.allow_publish == 'true' &&
-          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease))
+          if [ "$EVENT_NAME" = "workflow_call" ]; then
+            RELEASE_TAG="${CALL_TAG:-nightly}"
+            IS_PRERELEASE="${CALL_PRERELEASE:-true}"
+          else
+            RELEASE_TAG="nightly"
+            IS_PRERELEASE="true"
+          fi
+
+          if [ "$ALLOW_PUBLISH" = "true" ] && { \
+            [ "$EVENT_NAME" = "push" ] || \
+            { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_PUBLISH" = "true" ]; } || \
+            { [ "$EVENT_NAME" = "workflow_call" ] && [ "$CALL_PUBLISH" = "true" ]; }; \
+          }; then
+            SHOULD_PUBLISH="true"
+          else
+            SHOULD_PUBLISH="false"
+          fi
+
+          if [ "$SHOULD_PUBLISH" = "true" ] && { [ "$EVENT_NAME" != "workflow_call" ] || [ "$CALL_UPLOAD_OSS" = "true" ]; }; then
+            SHOULD_UPLOAD_OSS="true"
+          else
+            SHOULD_UPLOAD_OSS="false"
+          fi
+
+          echo "allow_publish=$ALLOW_PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "should_upload_oss=$SHOULD_UPLOAD_OSS" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Apple Artifacts to GitHub Release
+        if: steps.safety.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION_NAME: ${{ steps.build_apple.outputs.version_name }}
           OUT_DIR: ${{ steps.build_apple.outputs.out_dir }}
-          SIGNED: ${{ steps.signing.outputs.signed }}
+          RELEASE_TAG: ${{ steps.safety.outputs.release_tag }}
+          IS_PRERELEASE: ${{ steps.safety.outputs.is_prerelease }}
         run: |
-          TAG="apple-v${VERSION_NAME}-pre.${GITHUB_RUN_NUMBER}"
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          if [ "$SIGNED" = "true" ]; then
-            IOS_SIGN_NOTE="iOS 包已使用 Apple 开发者证书与描述文件正式签名，可直接安装到已登记的 iOS 26+ 设备。"
-          else
-            IOS_SIGN_NOTE="iOS 包为未签名 IPA（iOS 26.0+），请使用 AltStore / SideStore / Sideloadly / TrollStore 自签安装；配置 \`GUA_IOS_CERT_*\` 与 \`GUA_IOS_PROVISION_PROFILE_BASE64\` Secrets 后将自动切换正式签名。"
-          fi
-
-          NOTES_FILE="$RUNNER_TEMP/apple-release-notes.md"
-          printf '%s\n\n- %s\n- %s\n' \
-            "Gua Apple 原生 SwiftUI 自动构建预发布版本（iOS 26.0+ & macOS 26.0+ · commit \`${SHORT_SHA}\`）。" \
-            "${IOS_SIGN_NOTE}" \
-            "macOS 包为原生 SwiftUI Apple Silicon 镜像（\`*-macos-swiftui-arm64.dmg\`）；首次打开如遇未公证提示，右键选「打开」或终端运行 \`xattr -cr /Applications/Gua.app\` 即可。" > "$NOTES_FILE"
-
-          gh release create "$TAG" \
+          node .github/scripts/publish-release.mjs \
+            --tag "$RELEASE_TAG" \
+            --prerelease "$IS_PRERELEASE" \
+            --platform apple \
+            --sha "$GITHUB_SHA" \
             "$OUT_DIR"/*.ipa \
             "$OUT_DIR"/*.dmg \
-            "$OUT_DIR/apple-SHA256SUMS.txt" \
-            --repo "$GITHUB_REPOSITORY" \
-            --prerelease \
-            --target "$GITHUB_SHA" \
-            --title "Gua Apple ${TAG}" \
-            --notes-file "$NOTES_FILE"
+            "$OUT_DIR/apple-SHA256SUMS.txt"
 
       - name: Upload iOS IPA & macOS SwiftUI DMG to Aliyun OSS (downloads/)
-        if: >-
-          steps.safety.outputs.allow_publish == 'true' &&
-          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_prerelease))
+        if: steps.safety.outputs.should_upload_oss == 'true'
         env:
           OUT_DIR: ${{ steps.build_apple.outputs.out_dir }}
+          RELEASE_TAG: ${{ steps.safety.outputs.release_tag }}
           GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
           GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
           GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
           GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
         run: |
-          node .github/scripts/upload-to-oss.mjs downloads "$OUT_DIR"/*.ipa "$OUT_DIR"/*.dmg "$OUT_DIR/apple-SHA256SUMS.txt"
+          if [ "$RELEASE_TAG" = "nightly" ]; then
+            node .github/scripts/upload-to-oss.mjs --prune-platform apple downloads \
+              "$OUT_DIR"/*.ipa "$OUT_DIR"/*.dmg "$OUT_DIR/apple-SHA256SUMS.txt"
+          else
+            node .github/scripts/upload-to-oss.mjs "downloads/${RELEASE_TAG}" \
+              "$OUT_DIR"/*.ipa "$OUT_DIR"/*.dmg "$OUT_DIR/apple-SHA256SUMS.txt"
+          fi
