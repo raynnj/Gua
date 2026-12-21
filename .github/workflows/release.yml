@@ -11,16 +11,6 @@ on:
         required: true
         default: 'nightly'
         type: string
-      clean_oss_downloads:
-        description: '构建前清空 OSS downloads/ 旧构建包'
-        required: true
-        default: false
-        type: boolean
-      clean_oss_only:
-        description: '仅清空 OSS downloads/ 旧构建包（不触发三端构建）'
-        required: true
-        default: false
-        type: boolean
       upload_oss:
         description: '是否同步上传安装包到阿里云 OSS'
         required: true
@@ -36,45 +26,21 @@ jobs:
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
-      should_build: ${{ steps.meta.outputs.should_build }}
       upload_oss: ${{ steps.meta.outputs.upload_oss }}
     steps:
-      - name: Checkout repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${#GITHUB_SHA}" -eq 64 ]; then
-            OBJ_FMT="sha256"
-          else
-            OBJ_FMT="sha1"
-          fi
-          git init --object-format="$OBJ_FMT" .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
-            fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
-          git checkout --detach FETCH_HEAD
-
       - name: Resolve unified release target
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.release_tag }}
-          CLEAN_OSS_ONLY: ${{ inputs.clean_oss_only }}
           UPLOAD_OSS: ${{ inputs.upload_oss }}
         run: |
           if [ "$EVENT_NAME" = "push" ]; then
             TAG="$REF_NAME"
-            SHOULD_BUILD="true"
             DO_UPLOAD_OSS="true"
           else
             TAG="${INPUT_TAG:-nightly}"
-            if [ "$CLEAN_OSS_ONLY" = "true" ]; then
-              SHOULD_BUILD="false"
-            else
-              SHOULD_BUILD="true"
-            fi
             DO_UPLOAD_OSS="${UPLOAD_OSS:-true}"
           fi
 
@@ -82,31 +48,17 @@ jobs:
             IS_PRERELEASE="true"
           elif [[ "$TAG" =~ ^v[0-9] ]]; then
             IS_PRERELEASE="false"
-          elif [ "$SHOULD_BUILD" = "true" ]; then
+          else
             echo "::error::非法 release_tag '${TAG}'：Pre-release 仅允许使用 'nightly'，正式版请使用 'vX.Y.Z' 格式。"
             exit 1
-          else
-            IS_PRERELEASE="true"
           fi
 
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
           echo "upload_oss=$DO_UPLOAD_OSS" >> "$GITHUB_OUTPUT"
-
-      - name: Clean Aliyun OSS downloads/ artifacts (optional)
-        if: github.event_name == 'workflow_dispatch' && (inputs.clean_oss_downloads || inputs.clean_oss_only)
-        env:
-          GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
-          GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
-          GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
-          GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
-        run: |
-          node .github/scripts/upload-to-oss.mjs --clean-prefix downloads
 
   android:
     needs: prepare
-    if: needs.prepare.outputs.should_build == 'true'
     uses: ./.github/workflows/android-apk.yml
     with:
       release_tag: ${{ needs.prepare.outputs.release_tag }}
@@ -117,7 +69,6 @@ jobs:
 
   apple:
     needs: prepare
-    if: needs.prepare.outputs.should_build == 'true'
     uses: ./.github/workflows/ios-ipa.yml
     with:
       release_tag: ${{ needs.prepare.outputs.release_tag }}
@@ -128,7 +79,6 @@ jobs:
 
   windows:
     needs: prepare
-    if: needs.prepare.outputs.should_build == 'true'
     uses: ./.github/workflows/windows-app.yml
     with:
       release_tag: ${{ needs.prepare.outputs.release_tag }}
