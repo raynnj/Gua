@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,6 +57,7 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.SentimentSatisfiedAlt
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -135,7 +137,9 @@ fun RoomScreen(
     getFreshCredentials: () -> BroadcastCredentials? = { null },
     resolveMediaUrl: (String) -> String = { it }
 ) {
-    if (state.isLandscapeFullscreen && state.watchingStream != null) {
+    val isLeaving = state.lifecycleState == RoomLifecycleState.LEAVING
+
+    if (!isLeaving && state.isLandscapeFullscreen && state.watchingStream != null) {
         BackHandler { onSetFullscreen(false) }
         LandscapeLiveOverlay(
             state = state,
@@ -160,7 +164,16 @@ fun RoomScreen(
     var showObsSheet by remember { mutableStateOf(false) }
     var fullscreenVideo by remember { mutableStateOf<FileBody?>(null) }
 
+    LaunchedEffect(isLeaving) {
+        if (isLeaving) {
+            bottomPanel = BottomPanel.NONE
+            showObsSheet = false
+            fullscreenVideo = null
+        }
+    }
+
     BackHandler {
+        if (isLeaving) return@BackHandler
         when {
             fullscreenVideo != null -> fullscreenVideo = null
             showObsSheet -> showObsSheet = false
@@ -201,14 +214,15 @@ fun RoomScreen(
         lastMessageId = currentLast.id
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(GuaColors.Background)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
-    ) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(GuaColors.Background)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+        ) {
         // 顶栏：左上返回退房 + 房间号/人数（无 # 头像）+ 右侧麦克风与闭耳
         Row(
             modifier = Modifier
@@ -550,6 +564,7 @@ fun RoomScreen(
                     BasicTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
+                        enabled = !isLeaving,
                         cursorBrush = SolidColor(GuaColors.Accent),
                         textStyle = TextStyle(
                             color = GuaColors.TextPrimary,
@@ -687,9 +702,46 @@ fun RoomScreen(
                 }
             }
         }
+        }
+
+        if (isLeaving) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x990D0F16))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(GuaColors.Elevated)
+                        .border(1.dp, GuaColors.Border, RoundedCornerShape(16.dp))
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = GuaColors.Accent,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "正在退出…",
+                        color = GuaColors.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        }
     }
 
-    if (showObsSheet) {
+    if (!isLeaving && showObsSheet) {
         ObsStreamSheet(
             getFreshCredentials = getFreshCredentials,
             isBroadcasting = state.isBroadcastingLive,
@@ -699,7 +751,7 @@ fun RoomScreen(
     }
 
     val activeFullscreenVideo = fullscreenVideo
-    if (activeFullscreenVideo != null) {
+    if (!isLeaving && activeFullscreenVideo != null) {
         val context = LocalContext.current
         VideoFullscreenDialog(
             file = activeFullscreenVideo,

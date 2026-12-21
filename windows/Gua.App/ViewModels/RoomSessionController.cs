@@ -10,6 +10,14 @@ using Microsoft.UI.Dispatching;
 
 namespace Gua.App.ViewModels;
 
+public enum RoomLifecycleState
+{
+    Idle = 0,
+    Entering = 1,
+    InRoom = 2,
+    Leaving = 3,
+}
+
 public sealed record RoomMemberItem(
     string Uid,
     string Name,
@@ -24,6 +32,7 @@ public sealed record BroadcastCredentials(
 
 /// <summary>
 /// 房内状态与音视频/消息协调器（供 LobbyView 与 RoomView 共享，所有 UI 回调统一调度至 WinUI DispatcherQueue）。
+/// 遵守方案 A 架构：聊天消息纯内存实时收发、退房清空；仅持久化轻量用户配置（UserProfileStore）。
 /// </summary>
 public sealed class RoomSessionController : IDisposable
 {
@@ -31,61 +40,70 @@ public sealed class RoomSessionController : IDisposable
     private static readonly int[] VoiceRetryDelaysMs = [1000, 2000, 4000];
     private const float DefaultUnmuteLiveVolume = 0.05f;
     private const int ProfileSaveDebounceMs = 300;
+    private static readonly TimeSpan LeaveVoiceCleanupTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan LeaveLiveCleanupTimeout = TimeSpan.FromSeconds(3);
 
     private readonly DispatcherQueue _dispatcher;
     private readonly CloudConfig _config;
-    private readonly LocalMessageStore _store;
+    private readonly UserProfileStore _store;
     private readonly IVoiceEngine _voice;
     private readonly ILiveStreamPlayer _livePlayer;
     private readonly OssUploader _oss;
     private readonly JsonPacketCodec _codec = new();
 
-    private readonly object _dbQueueGate = new();
-    private Task _dbWriteTail = Task.CompletedTask;
+    private readonly object _profileWriteGate = new();
+    private Task _profileWriteTail = Task.CompletedTask;
     private readonly object _profileSaveTimerGate = new();
     private Timer? _profileSaveDebounceTimer;
+    private bool _hasPendingDebouncedProfileSave;
 
     private readonly object _liveQueueGate = new();
     private Task _liveOpTail = Task.CompletedTask;
     private int _liveSessionSeq;
     private int _runningLiveSeq;
 
+    private volatile UserProfile _profile;
     private DataChannelSender? _sender;
     private RoomSyncEngine? _syncEngine;
     private CancellationTokenSource? _uploadCts;
-    private bool _uploadCancelRequested;
+    private int _uploadSeq;
+    private bool _uploadInProgress;
+    private volatile bool _uploadCancelRequested;
     private CancellationTokenSource? _voiceRetryCts;
 
     private string _roomId = string.Empty;
     private long _joinedAt;
-    private long? _initialBaselineTs;
     private int _roomSessionSeq;
     private int _voiceSessionSeq;
     private int _voiceRetryAttempt;
     private bool _voiceTeardownInProgress;
-    private bool _syncStarted;
+    private bool _voiceFailureHandlingInProgress;
+    private long _lastAppliedPeersRevision;
+    private long _liveReconcileGraceUntilMs;
     private bool _micMuted;
     private bool _deafened;
-    private bool _isBroadcastingLive;
+    private volatile bool _isBroadcastingLive;
     private string? _watchingStream;
     private bool _liveMuted;
     private IReadOnlyList<PeerPresence> _peers = [];
     private IReadOnlyDictionary<string, bool> _speaking = new Dictionary<string, bool>();
     private readonly HashSet<string> _messageIds = new(StringComparer.Ordinal);
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public SharedAssetsCatalog Assets { get; }
-    public UserProfile Profile { get; private set; }
+    public UserProfile Profile => _profile;
     public string RoomId => _roomId;
-    public bool IsInRoom => !string.IsNullOrEmpty(_roomId);
-    public int CurrentSessionSeq => _roomSessionSeq;
+    public RoomLifecycleState LifecycleState { get; private set; } = RoomLifecycleState.Idle;
+    public bool IsInRoom => LifecycleState == RoomLifecycleState.InRoom;
+    public int CurrentSessionSeq => Volatile.Read(ref _roomSessionSeq);
     public bool IsUploadCancelRequested => _uploadCancelRequested;
+    public bool IsUploading => _uploadInProgress;
     public bool MicMuted => _micMuted;
     public bool Deafened => _deafened;
     public bool IsBroadcastingLive => _isBroadcastingLive;
     public string? WatchingStream => _watchingStream;
-    public float VoiceVolume => Profile.VoiceVolume;
-    public float LiveVolume => Profile.LiveVolume;
+    public float VoiceVolume => _profile.VoiceVolume;
+    public float LiveVolume => _profile.LiveVolume;
     public bool LiveMuted => _liveMuted;
     public bool IsLiveConfigured => _config.IsLiveConfigured;
     public bool IsOssConfigured => _config.IsOssConfigured;
@@ -97,76 +115,36 @@ public sealed class RoomSessionController : IDisposable
     public ObservableCollection<ChatItem> Messages { get; } = [];
     public ObservableCollection<RoomMemberItem> Members { get; } = [];
 
+    public event Action<RoomLifecycleState>? LifecycleStateChanged;
     public event Action? StateChanged;
     public event Action<string, string>? DanmakuArrived; // senderName, plainText (strictly type == "text")
     public event Action<UploadProgressInfo?>? UploadProgressChanged;
     public event Action<int, int>? LiveVideoSizeChanged;
 
-    private sealed class SessionSyncCallbacks(RoomSessionController owner, int sessionSeq, string roomId) : IRoomSyncCallbacks
+    private sealed class SessionSyncCallbacks(
+        RoomSessionController owner,
+        int sessionSeq,
+        int voiceSeq,
+        string roomId) : IRoomSyncCallbacks
     {
         public PresenceData GetSelfPresence() => owner.GetSelfPresence();
 
-        public Task<IReadOnlyList<ChatItem>> QueryLocalHistoryAsync(long sinceTs, int limit)
-        {
-            if (Volatile.Read(ref owner._roomSessionSeq) != sessionSeq || string.IsNullOrEmpty(roomId))
-            {
-                return Task.FromResult<IReadOnlyList<ChatItem>>(Array.Empty<ChatItem>());
-            }
-            return Task.Run(() =>
-            {
-                try
-                {
-                    return owner._store.QueryMessagesSince(roomId, sinceTs, limit);
-                }
-                catch
-                {
-                    return (IReadOnlyList<ChatItem>)Array.Empty<ChatItem>();
-                }
-            });
-        }
-
-        public Task<long?> GetLatestLocalTsAsync()
-        {
-            if (Volatile.Read(ref owner._roomSessionSeq) != sessionSeq || string.IsNullOrEmpty(roomId))
-            {
-                return Task.FromResult<long?>(null);
-            }
-            return Task.Run(() =>
-            {
-                try
-                {
-                    return owner._store.GetLatestMessageTimestamp(roomId);
-                }
-                catch
-                {
-                    return (long?)null;
-                }
-            });
-        }
-
         public Task OnIncomingChatAsync(ChatItem item)
         {
-            owner.RunOnUi(() => owner.PersistAndAppendMessages(sessionSeq, roomId, new[] { item }, emitDanmaku: true));
+            owner.PostToUi(() => owner.AppendMessages(sessionSeq, roomId, [item], emitDanmaku: true));
             return Task.CompletedTask;
         }
 
-        public Task OnSyncedMessagesAsync(IReadOnlyList<ChatItem> items)
+        public void OnPeersChanged(IReadOnlyList<PeerPresence> peers, long peersRevision)
         {
-            // 历史同步补齐的消息不触发实时弹幕轰炸
-            owner.RunOnUi(() => owner.PersistAndAppendMessages(sessionSeq, roomId, items, emitDanmaku: false));
-            return Task.CompletedTask;
-        }
-
-        public void OnPeersChanged(IReadOnlyList<PeerPresence> peers)
-        {
-            owner.RunOnUi(() => owner.ApplyPeersChanged(sessionSeq, peers));
+            owner.PostToUi(() => owner.ApplyPeersChanged(sessionSeq, voiceSeq, peers, peersRevision));
         }
     }
 
     public RoomSessionController(
         DispatcherQueue dispatcher,
         CloudConfig config,
-        LocalMessageStore store,
+        UserProfileStore store,
         SharedAssetsCatalog assets,
         IVoiceEngine voice,
         ILiveStreamPlayer livePlayer,
@@ -179,8 +157,8 @@ public sealed class RoomSessionController : IDisposable
         _voice = voice;
         _livePlayer = livePlayer;
         _oss = oss;
-        Profile = _store.LoadOrCreateProfile();
-        _liveMuted = Profile.LiveVolume <= 0f;
+        _profile = _store.LoadOrCreateProfile();
+        _liveMuted = _profile.LiveMuted || _profile.LiveVolume <= 0f;
 
         _voice.ConnectionStateChanged += OnVoiceConnectionStateChanged;
         _voice.RemoteUserOffline += OnRemoteUserOffline;
@@ -190,9 +168,12 @@ public sealed class RoomSessionController : IDisposable
         _livePlayer.StateChanged += (state, msg) =>
         {
             var runningSeq = Volatile.Read(ref _runningLiveSeq);
-            RunOnUi(() =>
+            if (runningSeq == 0) return;
+            PostToUi(() =>
             {
-                if (runningSeq != Volatile.Read(ref _liveSessionSeq) || string.IsNullOrWhiteSpace(_watchingStream))
+                if (runningSeq != Volatile.Read(ref _liveSessionSeq) ||
+                    LifecycleState != RoomLifecycleState.InRoom ||
+                    string.IsNullOrWhiteSpace(_watchingStream))
                 {
                     return;
                 }
@@ -204,17 +185,17 @@ public sealed class RoomSessionController : IDisposable
         _livePlayer.VideoSizeChanged += (w, h) =>
         {
             var runningSeq = Volatile.Read(ref _runningLiveSeq);
-            if (w > 0 && h > 0)
+            if (runningSeq == 0 || w <= 0 || h <= 0) return;
+            PostToUi(() =>
             {
-                RunOnUi(() =>
+                if (runningSeq != Volatile.Read(ref _liveSessionSeq) ||
+                    LifecycleState != RoomLifecycleState.InRoom ||
+                    string.IsNullOrWhiteSpace(_watchingStream))
                 {
-                    if (runningSeq != Volatile.Read(ref _liveSessionSeq) || string.IsNullOrWhiteSpace(_watchingStream))
-                    {
-                        return;
-                    }
-                    LiveVideoSizeChanged?.Invoke(w, h);
-                });
-            }
+                    return;
+                }
+                LiveVideoSizeChanged?.Invoke(w, h);
+            });
         };
     }
 
@@ -222,164 +203,247 @@ public sealed class RoomSessionController : IDisposable
     {
         var trimmedNick = nickname.Trim();
         if (trimmedNick.Length > 16) trimmedNick = trimmedNick[..16];
-        Profile = Profile with
+
+        // 立即保存前取消挂起的防抖定时器，防止旧音量快照回写覆盖最新昵称/头像
+        CancelDebouncedProfileSave();
+
+        var updated = _profile with
         {
             Nickname = trimmedNick,
             AvatarId = Math.Clamp(avatarId, 0, ProtocolConstants.MaxAvatarId),
             DefaultMicOn = defaultMicOn,
         };
-        var snapshot = Profile;
-        EnqueueDbWrite(() => _store.SaveProfile(snapshot));
+        _profile = updated;
+        EnqueueProfileSave(updated);
         RebuildMembers();
         StateChanged?.Invoke();
     }
 
-    public async Task EnterRoomAsync(string roomId, string nickname, int avatarId, bool defaultMicOn)
+    public async Task<bool> EnterRoomAsync(string roomId, string nickname, int avatarId, bool defaultMicOn)
     {
-        var cleanRoom = roomId.Trim();
-        var cleanNick = string.IsNullOrWhiteSpace(nickname) ? "神秘好友" : nickname.Trim();
-        UpdateProfile(cleanNick, avatarId, defaultMicOn);
-
-        await LeaveRoomAsync();
-
-        var sessionSeq = Interlocked.Increment(ref _roomSessionSeq);
-        var voiceSeq = Interlocked.Increment(ref _voiceSessionSeq);
-        _voiceRetryAttempt = 0;
-        _syncStarted = false;
-        _roomId = cleanRoom;
-        _joinedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        _initialBaselineTs = null;
-        _micMuted = !defaultMicOn;
-        _deafened = false;
-        _isBroadcastingLive = false;
-        _watchingStream = null;
-        _peers = [];
-        _speaking = new Dictionary<string, bool>();
-        StatusHint = null;
-        ConnectionState = VoiceConnectionState.Connecting;
-
-        _messageIds.Clear();
-        Messages.Clear();
-        RebuildMembers();
-        StateChanged?.Invoke();
-
-        // 在后台一次性加载历史记录并快照 initialBaselineTs（早于任何实时 chat 到达）
-        var (loadedMessages, baselineTs) = await Task.Run(() =>
+        if (_disposed || LifecycleState != RoomLifecycleState.Idle)
         {
-            try
-            {
-                var msgs = _store.LoadRoomMessages(cleanRoom);
-                var latest = _store.GetLatestMessageTimestamp(cleanRoom);
-                return (msgs, latest);
-            }
-            catch
-            {
-                return ((IReadOnlyList<ChatItem>)Array.Empty<ChatItem>(), (long?)null);
-            }
-        });
-
-        if (Volatile.Read(ref _roomSessionSeq) != sessionSeq) return;
-
-        _initialBaselineTs = baselineTs;
-        foreach (var item in loadedMessages)
-        {
-            if (_messageIds.Add(item.Id))
-            {
-                Messages.Add(item);
-            }
+            return false;
         }
 
-        CreateVoiceSyncComponents(sessionSeq, cleanRoom);
-        StateChanged?.Invoke();
+        var cleanRoom = roomId.Trim();
+        if (string.IsNullOrWhiteSpace(cleanRoom))
+        {
+            return false;
+        }
+        var cleanNick = string.IsNullOrWhiteSpace(nickname) ? "神秘好友" : nickname.Trim();
 
-        await StartVoiceJoinAttemptAsync(sessionSeq, voiceSeq, isRetry: false);
+        SetLifecycleState(RoomLifecycleState.Entering);
+        try
+        {
+            UpdateProfile(cleanNick, avatarId, defaultMicOn);
+
+            // 后台串行确保用户配置已落盘且原生语音/直播引擎完成初始化，准备完毕再进入房间页
+            await WithTimeoutAsync(GetProfileWriteTail(), TimeSpan.FromSeconds(2));
+            await WithTimeoutAsync(
+                Task.WhenAll(_voice.EnsureInitializedAsync(), _livePlayer.EnsureInitializedAsync()),
+                TimeSpan.FromSeconds(5));
+
+            if (_disposed || LifecycleState != RoomLifecycleState.Entering)
+            {
+                return false;
+            }
+
+            var sessionSeq = Interlocked.Increment(ref _roomSessionSeq);
+            var voiceSeq = Interlocked.Increment(ref _voiceSessionSeq);
+            _voiceRetryAttempt = 0;
+            _voiceFailureHandlingInProgress = false;
+            _lastAppliedPeersRevision = 0;
+            _liveReconcileGraceUntilMs = 0;
+            _roomId = cleanRoom;
+            Volatile.Write(ref _joinedAt, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            _micMuted = !defaultMicOn;
+            _deafened = false;
+            _isBroadcastingLive = false;
+            _watchingStream = null;
+            LiveState = LivePlayerState.Idle;
+            LiveErrorMessage = null;
+            _peers = [];
+            _speaking = new Dictionary<string, bool>();
+            StatusHint = "正在连接语音房间...";
+            ConnectionState = VoiceConnectionState.Connecting;
+
+            _messageIds.Clear();
+            Messages.Clear();
+            RebuildMembers();
+
+            // 进房前立即创建并启动 _sender 与 _syncEngine，防止入房瞬间早到的 DataChannel 报文被静默丢弃
+            CreateVoiceSyncComponents(sessionSeq, voiceSeq, cleanRoom);
+
+            SetLifecycleState(RoomLifecycleState.InRoom);
+            _ = StartVoiceJoinAttemptSafeAsync(sessionSeq, voiceSeq, isRetry: false);
+            return true;
+        }
+        catch
+        {
+            if (!_disposed && LifecycleState == RoomLifecycleState.Entering)
+            {
+                SetLifecycleState(RoomLifecycleState.Idle);
+            }
+            return false;
+        }
     }
 
     public async Task ReconnectVoiceAsync()
     {
-        if (!IsInRoom) return;
+        if (_disposed || LifecycleState != RoomLifecycleState.InRoom) return;
         var sessionSeq = Volatile.Read(ref _roomSessionSeq);
         var targetRoom = _roomId;
 
         CancelVoiceRetryTimer();
         var voiceSeq = Interlocked.Increment(ref _voiceSessionSeq);
         _voiceRetryAttempt = 0;
-        _syncStarted = false;
-
-        // 刷新本地基线时间，重连后可补齐断线期间遗漏的 10 分钟内消息
-        var latestTs = await Task.Run(() =>
-        {
-            try { return _store.GetLatestMessageTimestamp(targetRoom); }
-            catch { return (long?)null; }
-        });
-        if (Volatile.Read(ref _roomSessionSeq) != sessionSeq || Volatile.Read(ref _voiceSessionSeq) != voiceSeq)
-        {
-            return;
-        }
-        _initialBaselineTs = latestTs;
-
-        DisposeVoiceSyncComponents();
-        CreateVoiceSyncComponents(sessionSeq, targetRoom);
-
-        await StartVoiceJoinAttemptAsync(sessionSeq, voiceSeq, isRetry: false);
-    }
-
-    public async Task LeaveRoomAsync()
-    {
-        Interlocked.Increment(ref _roomSessionSeq);
-        Interlocked.Increment(ref _voiceSessionSeq);
-        CancelVoiceRetryTimer();
-        _voiceRetryAttempt = 0;
-        _syncStarted = false;
-        CancelUpload();
-        StopWatchingLive();
+        _voiceFailureHandlingInProgress = false;
+        _lastAppliedPeersRevision = 0;
+        // 重连期间给予在线心跳恢复宽限期，不因初始空 peers 误关正在观看的直播
+        _liveReconcileGraceUntilMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + RoomSyncEngine.PeerTimeoutMs;
 
         DisposeVoiceSyncComponents();
 
         _voiceTeardownInProgress = true;
         try
         {
-            await _voice.LeaveRoomAsync();
+            await WithTimeoutAsync(_voice.LeaveRoomAsync(), LeaveVoiceCleanupTimeout);
+        }
+        catch
+        {
+            // ignore leave error before reconnect
         }
         finally
         {
             _voiceTeardownInProgress = false;
         }
 
+        if (_disposed ||
+            Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+            Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
+            LifecycleState != RoomLifecycleState.InRoom)
+        {
+            return;
+        }
+
+        CreateVoiceSyncComponents(sessionSeq, voiceSeq, targetRoom);
+        await StartVoiceJoinAttemptAsync(sessionSeq, voiceSeq, isRetry: false);
+    }
+
+    public async Task LeaveRoomAsync()
+    {
+        if (LifecycleState is RoomLifecycleState.Idle or RoomLifecycleState.Leaving)
+        {
+            return;
+        }
+
+        SetLifecycleState(RoomLifecycleState.Leaving);
+
+        Interlocked.Increment(ref _roomSessionSeq);
+        Interlocked.Increment(ref _voiceSessionSeq);
+        Interlocked.Increment(ref _liveSessionSeq);
+        Interlocked.Increment(ref _uploadSeq);
+
+        CancelVoiceRetryTimer();
+        _voiceRetryAttempt = 0;
+        _voiceFailureHandlingInProgress = false;
+        CancelUpload();
+
+        // 退房瞬间立刻静音直播并投递停播，避免退房期间继续出声
+        _livePlayer.SetMuted(true);
+        Volatile.Write(ref _runningLiveSeq, 0);
+        _watchingStream = null;
+        LiveErrorMessage = null;
+        LiveState = LivePlayerState.Idle;
+        var liveStopTask = EnqueueLiveOpAsync(() => _livePlayer.Stop());
+
+        // 严格按序清理：sync.Stop() -> sender.Stop() -> voice.LeaveRoomAsync() -> livePlayer.Stop()
+        DisposeVoiceSyncComponents();
+
+        _voiceTeardownInProgress = true;
+        try
+        {
+            await WithTimeoutAsync(_voice.LeaveRoomAsync(), LeaveVoiceCleanupTimeout);
+        }
+        catch
+        {
+            // ignore teardown error
+        }
+        finally
+        {
+            _voiceTeardownInProgress = false;
+        }
+
+        await WithTimeoutAsync(liveStopTask, LeaveLiveCleanupTimeout);
+
         _roomId = string.Empty;
-        _initialBaselineTs = null;
         _isBroadcastingLive = false;
         _peers = [];
+        _lastAppliedPeersRevision = 0;
+        _liveReconcileGraceUntilMs = 0;
         _speaking = new Dictionary<string, bool>();
         _messageIds.Clear();
         Messages.Clear();
         Members.Clear();
         ConnectionState = VoiceConnectionState.Disconnected;
         StatusHint = null;
-        StateChanged?.Invoke();
+
+        if (!_disposed)
+        {
+            SetLifecycleState(RoomLifecycleState.Idle);
+        }
     }
 
-    private void CreateVoiceSyncComponents(int sessionSeq, string roomId)
+    private void CreateVoiceSyncComponents(int sessionSeq, int voiceSeq, string roomId)
     {
         DisposeVoiceSyncComponents();
-        _sender = new DataChannelSender(_codec, bytes => _voice.SendDataChannelMessage(bytes));
-        _sender.Start();
-        // 遵守 specs/protocol.md：等待入房成功回调后再启动心跳与历史同步
-        _syncEngine = new RoomSyncEngine(Profile.Uid, _sender, _codec, new SessionSyncCallbacks(this, sessionSeq, roomId));
+        var sender = new DataChannelSender(_codec, bytes => _voice.SendDataChannelMessage(bytes));
+        sender.Start();
+        var sync = new RoomSyncEngine(
+            _profile.Uid,
+            sender,
+            _codec,
+            new SessionSyncCallbacks(this, sessionSeq, voiceSeq, roomId));
+        sync.Start();
+        Volatile.Write(ref _sender, sender);
+        Volatile.Write(ref _syncEngine, sync);
     }
 
     private void DisposeVoiceSyncComponents()
     {
-        _syncStarted = false;
-        _syncEngine?.Dispose();
-        _syncEngine = null;
-        _sender?.Dispose();
-        _sender = null;
+        var sync = Interlocked.Exchange(ref _syncEngine, null);
+        if (sync is not null)
+        {
+            sync.Stop();
+            sync.Dispose();
+        }
+        var sender = Interlocked.Exchange(ref _sender, null);
+        if (sender is not null)
+        {
+            sender.Stop();
+            sender.Dispose();
+        }
+    }
+
+    private async Task StartVoiceJoinAttemptSafeAsync(int sessionSeq, int voiceSeq, bool isRetry)
+    {
+        try
+        {
+            await StartVoiceJoinAttemptAsync(sessionSeq, voiceSeq, isRetry);
+        }
+        catch
+        {
+            // ignore unexpected voice join errors
+        }
     }
 
     private async Task StartVoiceJoinAttemptAsync(int sessionSeq, int voiceSeq, bool isRetry)
     {
-        if (Volatile.Read(ref _roomSessionSeq) != sessionSeq || Volatile.Read(ref _voiceSessionSeq) != voiceSeq || !IsInRoom)
+        if (_disposed ||
+            Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+            Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
+            LifecycleState != RoomLifecycleState.InRoom)
         {
             return;
         }
@@ -400,92 +464,117 @@ public sealed class RoomSessionController : IDisposable
         StatusHint = isRetry ? "正在重连…" : "正在连接语音房间...";
         StateChanged?.Invoke();
 
-        _voice.SetPlayoutVolume(Profile.VoiceVolume);
+        var profile = _profile;
+        _voice.SetPlayoutVolume(profile.VoiceVolume);
         await _voice.JoinRoomAsync(
             _config.ArtcAppId,
             _config.ArtcAppKey,
             _roomId,
-            Profile.Uid,
-            Profile.Nickname,
+            profile.Uid,
+            profile.Nickname,
             !_micMuted);
     }
 
     private async Task HandleVoiceFailureAsync(int sessionSeq, int voiceSeq, string? hint)
     {
-        if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+        if (_disposed ||
+            Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
             Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
-            !IsInRoom ||
-            _voiceTeardownInProgress)
+            LifecycleState != RoomLifecycleState.InRoom ||
+            _voiceTeardownInProgress ||
+            _voiceFailureHandlingInProgress)
         {
             return;
         }
 
-        // 若底层语音引擎不可用，无需无意义退避重试，直接彻底释放并进入 Failed 状态
-        if (!_voice.IsNativeAvailable || !_config.IsArtcConfigured)
+        _voiceFailureHandlingInProgress = true;
+        // 立刻递增 _voiceSessionSeq，确保同一次断链触发的双回调（如 OnJoinResult + OnConnectionStatus）不会重入重复扣减重试次数
+        var teardownVoiceSeq = Interlocked.Increment(ref _voiceSessionSeq);
+        try
         {
-            await TeardownVoiceSessionOnlyAsync(sessionSeq, voiceSeq, hint);
-            return;
-        }
-
-        if (_voiceRetryAttempt < MaxVoiceJoinRetries)
-        {
-            var delayMs = VoiceRetryDelaysMs[_voiceRetryAttempt];
-            _voiceRetryAttempt++;
-
-            // 清理本次失败的底层会话（不清空房间与消息）
-            DisposeVoiceSyncComponents();
-            _voiceTeardownInProgress = true;
-            try
-            {
-                await _voice.LeaveRoomAsync();
-            }
-            catch
-            {
-                // ignore leave failure during retry
-            }
-            finally
-            {
-                _voiceTeardownInProgress = false;
-            }
-
-            if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
-                Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
-                !IsInRoom)
-            {
-                return;
-            }
-
-            ConnectionState = VoiceConnectionState.Reconnecting;
-            StatusHint = "正在重连…";
-            StateChanged?.Invoke();
-
             CancelVoiceRetryTimer();
-            var retryCts = new CancellationTokenSource();
-            _voiceRetryCts = retryCts;
 
-            try
+            // 若底层语音引擎不可用，无需无意义退避重试，直接彻底释放并进入 Failed 状态
+            if (!_voice.IsNativeAvailable || !_config.IsArtcConfigured)
             {
-                await Task.Delay(delayMs, retryCts.Token);
-            }
-            catch (OperationCanceledException)
-            {
+                await TeardownVoiceSessionOnlyAsync(sessionSeq, teardownVoiceSeq, hint);
                 return;
             }
 
-            if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
-                Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
-                !IsInRoom)
+            if (_voiceRetryAttempt < MaxVoiceJoinRetries)
             {
+                var delayMs = VoiceRetryDelaysMs[_voiceRetryAttempt];
+                _voiceRetryAttempt++;
+                _lastAppliedPeersRevision = 0;
+                _liveReconcileGraceUntilMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + delayMs + RoomSyncEngine.PeerTimeoutMs;
+
+                // 清理本次失败的底层会话（不清空房间与消息，也不误关正在观看的直播）
+                DisposeVoiceSyncComponents();
+                _voiceTeardownInProgress = true;
+                try
+                {
+                    await WithTimeoutAsync(_voice.LeaveRoomAsync(), LeaveVoiceCleanupTimeout);
+                }
+                catch
+                {
+                    // ignore leave failure during retry
+                }
+                finally
+                {
+                    _voiceTeardownInProgress = false;
+                }
+
+                if (_disposed ||
+                    Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+                    Volatile.Read(ref _voiceSessionSeq) != teardownVoiceSeq ||
+                    LifecycleState != RoomLifecycleState.InRoom)
+                {
+                    return;
+                }
+
+                ConnectionState = VoiceConnectionState.Reconnecting;
+                StatusHint = "正在重连…";
+                StateChanged?.Invoke();
+
+                CancelVoiceRetryTimer();
+                var retryCts = new CancellationTokenSource();
+                _voiceRetryCts = retryCts;
+
+                try
+                {
+                    await Task.Delay(delayMs, retryCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                if (_disposed ||
+                    Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+                    Volatile.Read(ref _voiceSessionSeq) != teardownVoiceSeq ||
+                    LifecycleState != RoomLifecycleState.InRoom)
+                {
+                    return;
+                }
+
+                var retryVoiceSeq = Interlocked.Increment(ref _voiceSessionSeq);
+                _lastAppliedPeersRevision = 0;
+                _liveReconcileGraceUntilMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + RoomSyncEngine.PeerTimeoutMs;
+                CreateVoiceSyncComponents(sessionSeq, retryVoiceSeq, _roomId);
+
+                // 在发起新一轮重连前解除重入锁，允许新会话（新 retryVoiceSeq）若失败能进入下一轮重试
+                _voiceFailureHandlingInProgress = false;
+                await StartVoiceJoinAttemptAsync(sessionSeq, retryVoiceSeq, isRetry: true);
                 return;
             }
 
-            CreateVoiceSyncComponents(sessionSeq, _roomId);
-            await StartVoiceJoinAttemptAsync(sessionSeq, voiceSeq, isRetry: true);
-            return;
+            // 3 次重试均失败：彻底释放语音底层资源杜绝空跑计费，保留用户停留在房间页面
+            await TeardownVoiceSessionOnlyAsync(sessionSeq, teardownVoiceSeq, null);
         }
-
-        // 3 次重试均失败：彻底释放语音底层资源杜绝空跑计费，保留用户停留在房间页面
-        await TeardownVoiceSessionOnlyAsync(sessionSeq, voiceSeq, null);
+        finally
+        {
+            _voiceFailureHandlingInProgress = false;
+        }
     }
 
     private async Task TeardownVoiceSessionOnlyAsync(int sessionSeq, int voiceSeq, string? statusHint)
@@ -496,7 +585,7 @@ public sealed class RoomSessionController : IDisposable
         _voiceTeardownInProgress = true;
         try
         {
-            await _voice.LeaveRoomAsync();
+            await WithTimeoutAsync(_voice.LeaveRoomAsync(), LeaveVoiceCleanupTimeout);
         }
         catch
         {
@@ -507,14 +596,16 @@ public sealed class RoomSessionController : IDisposable
             _voiceTeardownInProgress = false;
         }
 
-        if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+        if (_disposed ||
+            Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
             Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
-            !IsInRoom)
+            LifecycleState != RoomLifecycleState.InRoom)
         {
             return;
         }
 
         _peers = [];
+        _lastAppliedPeersRevision = 0;
         _speaking = new Dictionary<string, bool>();
         ConnectionState = VoiceConnectionState.Failed;
         StatusHint = statusHint;
@@ -524,13 +615,18 @@ public sealed class RoomSessionController : IDisposable
 
     private void CancelVoiceRetryTimer()
     {
-        try { _voiceRetryCts?.Cancel(); } catch { /* ignore */ }
-        _voiceRetryCts?.Dispose();
+        var cts = _voiceRetryCts;
         _voiceRetryCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+            cts.Dispose();
+        }
     }
 
     public void ToggleMic()
     {
+        if (LifecycleState != RoomLifecycleState.InRoom) return;
         _micMuted = !_micMuted;
         _voice.SetMicMuted(_micMuted);
         RebuildMembers();
@@ -539,6 +635,7 @@ public sealed class RoomSessionController : IDisposable
 
     public void ToggleDeafen()
     {
+        if (LifecycleState != RoomLifecycleState.InRoom) return;
         _deafened = !_deafened;
         _voice.SetDeafened(_deafened);
         StateChanged?.Invoke();
@@ -547,7 +644,7 @@ public sealed class RoomSessionController : IDisposable
     public void SetVoiceVolume(float volume)
     {
         var clamped = Math.Clamp(volume, 0f, 2.0f);
-        Profile = Profile with { VoiceVolume = clamped };
+        _profile = _profile with { VoiceVolume = clamped };
         ScheduleDebouncedSaveProfile();
         _voice.SetPlayoutVolume(clamped);
         StateChanged?.Invoke();
@@ -556,11 +653,12 @@ public sealed class RoomSessionController : IDisposable
     public void SetLiveVolume(float volume)
     {
         var clamped = Math.Clamp(volume, 0f, 1.0f);
-        Profile = Profile with { LiveVolume = clamped };
-        _liveMuted = clamped <= 0f;
+        var muted = clamped <= 0f;
+        _profile = _profile with { LiveVolume = clamped, LiveMuted = muted };
+        _liveMuted = muted;
         ScheduleDebouncedSaveProfile();
         _livePlayer.SetVolume(clamped);
-        _livePlayer.SetMuted(_liveMuted);
+        _livePlayer.SetMuted(muted);
         StateChanged?.Invoke();
     }
 
@@ -568,8 +666,8 @@ public sealed class RoomSessionController : IDisposable
     {
         if (_liveMuted)
         {
-            var restored = Profile.LiveVolume > 0f ? Profile.LiveVolume : DefaultUnmuteLiveVolume;
-            Profile = Profile with { LiveVolume = restored };
+            var restored = _profile.LiveVolume > 0f ? _profile.LiveVolume : DefaultUnmuteLiveVolume;
+            _profile = _profile with { LiveVolume = restored, LiveMuted = false };
             _liveMuted = false;
             ScheduleDebouncedSaveProfile();
             _livePlayer.SetVolume(restored);
@@ -577,7 +675,9 @@ public sealed class RoomSessionController : IDisposable
         }
         else
         {
+            _profile = _profile with { LiveMuted = true };
             _liveMuted = true;
+            ScheduleDebouncedSaveProfile();
             _livePlayer.SetMuted(true);
         }
         StateChanged?.Invoke();
@@ -591,18 +691,19 @@ public sealed class RoomSessionController : IDisposable
 
     public BroadcastCredentials? BuildFreshBroadcastCredentials()
     {
-        if (!_config.IsLiveConfigured || string.IsNullOrWhiteSpace(Profile.Uid)) return null;
+        var profile = _profile;
+        if (!_config.IsLiveConfigured || string.IsNullOrWhiteSpace(profile.Uid)) return null;
         var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 3600;
         var ertmp = AliyunSigner.BuildErtmpPushTarget(
             _config.LivePushDomain,
             _config.LiveAppName,
-            Profile.Uid,
+            profile.Uid,
             _config.LiveAuthKey,
             ts);
         var whip = AliyunSigner.BuildWhipPushUrl(
             _config.LivePushDomain,
             _config.LiveAppName,
-            Profile.Uid,
+            profile.Uid,
             _config.LiveAuthKey,
             ts);
         return new BroadcastCredentials(ertmp, whip);
@@ -612,8 +713,9 @@ public sealed class RoomSessionController : IDisposable
 
     public void ToggleBroadcastLive()
     {
+        if (LifecycleState != RoomLifecycleState.InRoom) return;
         _isBroadcastingLive = !_isBroadcastingLive;
-        if (!_isBroadcastingLive && string.Equals(_watchingStream, Profile.Uid, StringComparison.Ordinal))
+        if (!_isBroadcastingLive && string.Equals(_watchingStream, _profile.Uid, StringComparison.Ordinal))
         {
             StopWatchingLive();
         }
@@ -624,6 +726,7 @@ public sealed class RoomSessionController : IDisposable
 
     public void WatchMemberLive(RoomMemberItem member)
     {
+        if (LifecycleState != RoomLifecycleState.InRoom) return;
         if (string.IsNullOrWhiteSpace(member.LiveStream)) return;
         if (string.Equals(_watchingStream, member.LiveStream, StringComparison.Ordinal) &&
             LiveState is LivePlayerState.Playing or LivePlayerState.Connecting or LivePlayerState.Reconnecting)
@@ -646,12 +749,15 @@ public sealed class RoomSessionController : IDisposable
             _config.LiveAppName,
             member.LiveStream,
             _config.LiveAuthKey);
-        var volume = Profile.LiveVolume;
+        var volume = _profile.LiveVolume;
         var muted = _liveMuted;
 
-        // 放到串行后台队列执行（gua_rts_start 内部会 join 上一个解码线程），绝不阻塞 UI 线程
+        // 放到串行后台队列执行：先清空 _runningLiveSeq 并停旧流，再更新 _runningLiveSeq 启动新流，杜绝旧流尾回调冲掉新流状态
         EnqueueLiveOp(() =>
         {
+            if (Volatile.Read(ref _liveSessionSeq) != liveSeq) return;
+            Volatile.Write(ref _runningLiveSeq, 0);
+            _livePlayer.Stop();
             if (Volatile.Read(ref _liveSessionSeq) != liveSeq) return;
             Volatile.Write(ref _runningLiveSeq, liveSeq);
             _livePlayer.Start(playUrl, volume, muted);
@@ -665,10 +771,12 @@ public sealed class RoomSessionController : IDisposable
         if (!wasActive) return;
 
         Interlocked.Increment(ref _liveSessionSeq);
+        Volatile.Write(ref _runningLiveSeq, 0);
         _watchingStream = null;
         LiveErrorMessage = null;
         LiveState = LivePlayerState.Idle;
 
+        _livePlayer.SetMuted(true);
         // 卸载到后台线程执行 gua_rts_stop（内部 worker_.join()），防止停播/切主播/退房冻结 WinUI 窗口
         EnqueueLiveOp(() => _livePlayer.Stop());
         StateChanged?.Invoke();
@@ -684,9 +792,18 @@ public sealed class RoomSessionController : IDisposable
     public bool TrySendTextMessage(string text, out string? error)
     {
         error = null;
-        if (!IsInRoom)
+        if (LifecycleState != RoomLifecycleState.InRoom)
         {
             error = "尚未进入房间";
+            return false;
+        }
+
+        var sender = _sender;
+        if (ConnectionState != VoiceConnectionState.Connected || sender is null)
+        {
+            error = ConnectionState == VoiceConnectionState.Reconnecting
+                ? "正在重连，请稍后再发"
+                : "当前未连接到房间，暂时无法发送消息";
             return false;
         }
 
@@ -701,98 +818,134 @@ public sealed class RoomSessionController : IDisposable
             return false;
         }
 
+        var profile = _profile;
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var id = UlidGenerator.NewUlid(now);
         var bodyElem = _codec.SerializeToElement(new TextBody(trimmed));
-        var chatData = new ChatData(id, Profile.Nickname, Profile.AvatarId, ChatTypes.Text, bodyElem);
-        var item = new ChatItem(id, Profile.Uid, now, Profile.Nickname, Profile.AvatarId, ChatTypes.Text, bodyElem);
+        var chatData = new ChatData(id, profile.Nickname, profile.AvatarId, ChatTypes.Text, bodyElem);
+        var item = new ChatItem(id, profile.Uid, now, profile.Nickname, profile.AvatarId, ChatTypes.Text, bodyElem);
 
-        if (_sender is not null && !_sender.Enqueue(ProtocolConstants.Version, PacketKinds.Chat, Profile.Uid, now, chatData, SendPriority.High))
+        if (!sender.Enqueue(ProtocolConstants.Version, PacketKinds.Chat, profile.Uid, now, chatData, SendPriority.High))
         {
-            error = "消息体积超限，请缩短后重发";
+            error = "消息体积超限或发送队列繁忙，请稍后重试";
             return false;
         }
 
-        PersistAndAppendMessages(Volatile.Read(ref _roomSessionSeq), _roomId, new[] { item }, emitDanmaku: true);
+        AppendMessages(Volatile.Read(ref _roomSessionSeq), _roomId, [item], emitDanmaku: true);
         return true;
     }
 
     public async Task SendFileAsync(string localFilePath, MediaMetadata? metadata = null)
     {
-        if (!IsInRoom) return;
+        if (LifecycleState != RoomLifecycleState.InRoom) return;
+        if (ConnectionState != VoiceConnectionState.Connected || _sender is null)
+        {
+            throw new InvalidOperationException("当前未连接到房间，暂时无法发送文件");
+        }
+        if (_uploadInProgress)
+        {
+            throw new InvalidOperationException("已有文件正在上传，请稍候");
+        }
+
         var sessionSeq = Volatile.Read(ref _roomSessionSeq);
+        var uploadSeq = Interlocked.Increment(ref _uploadSeq);
         var targetRoomId = _roomId;
 
-        CancelUpload();
         var currentCts = new CancellationTokenSource();
+        _uploadInProgress = true;
         _uploadCts = currentCts;
         _uploadCancelRequested = false;
 
-        var progress = new Progress<UploadProgressInfo>(p => RunOnUi(() =>
+        var progress = new Progress<UploadProgressInfo>(p => PostToUi(() =>
         {
-            if (Volatile.Read(ref _roomSessionSeq) == sessionSeq && ReferenceEquals(_uploadCts, currentCts))
+            if (Volatile.Read(ref _roomSessionSeq) == sessionSeq &&
+                Volatile.Read(ref _uploadSeq) == uploadSeq &&
+                ReferenceEquals(_uploadCts, currentCts) &&
+                !_uploadCancelRequested)
             {
                 UploadProgressChanged?.Invoke(p);
             }
         }));
+
         try
         {
             var fileBody = await _oss.UploadFileAsync(_config, localFilePath, null, metadata, progress, currentCts.Token);
-            if (Volatile.Read(ref _roomSessionSeq) != sessionSeq || !string.Equals(_roomId, targetRoomId, StringComparison.Ordinal))
+            if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+                Volatile.Read(ref _uploadSeq) != uploadSeq ||
+                LifecycleState != RoomLifecycleState.InRoom ||
+                !string.Equals(_roomId, targetRoomId, StringComparison.Ordinal))
             {
                 return;
             }
+
+            var sender = _sender;
+            if (ConnectionState != VoiceConnectionState.Connected || sender is null)
+            {
+                throw new InvalidOperationException("当前未连接到房间，文件未能发送");
+            }
+
+            var profile = _profile;
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var id = UlidGenerator.NewUlid(now);
             var fittedBody = MessageValidator.FitFileBodyToPacketLimit(fileBody, body =>
             {
                 var probeElem = _codec.SerializeToElement(body);
-                var probeData = new ChatData(id, Profile.Nickname, Profile.AvatarId, ChatTypes.File, probeElem);
-                return _codec.Encode(ProtocolConstants.Version, PacketKinds.Chat, Profile.Uid, now, probeData).Length;
+                var probeData = new ChatData(id, profile.Nickname, profile.AvatarId, ChatTypes.File, probeElem);
+                return _codec.Encode(ProtocolConstants.Version, PacketKinds.Chat, profile.Uid, now, probeData).Length;
             });
             var bodyElem = _codec.SerializeToElement(fittedBody);
-            var chatData = new ChatData(id, Profile.Nickname, Profile.AvatarId, ChatTypes.File, bodyElem);
-            var item = new ChatItem(id, Profile.Uid, now, Profile.Nickname, Profile.AvatarId, ChatTypes.File, bodyElem);
+            var chatData = new ChatData(id, profile.Nickname, profile.AvatarId, ChatTypes.File, bodyElem);
+            var item = new ChatItem(id, profile.Uid, now, profile.Nickname, profile.AvatarId, ChatTypes.File, bodyElem);
 
-            if (_sender is not null && !_sender.Enqueue(ProtocolConstants.Version, PacketKinds.Chat, Profile.Uid, now, chatData, SendPriority.High))
+            if (!sender.Enqueue(ProtocolConstants.Version, PacketKinds.Chat, profile.Uid, now, chatData, SendPriority.High))
             {
                 throw new InvalidOperationException("文件信息过长，未能发送到房间");
             }
+
             RunOnUi(() =>
             {
-                if (Volatile.Read(ref _roomSessionSeq) == sessionSeq && string.Equals(_roomId, targetRoomId, StringComparison.Ordinal))
+                if (Volatile.Read(ref _roomSessionSeq) == sessionSeq &&
+                    LifecycleState == RoomLifecycleState.InRoom &&
+                    string.Equals(_roomId, targetRoomId, StringComparison.Ordinal))
                 {
-                    PersistAndAppendMessages(sessionSeq, targetRoomId, new[] { item }, emitDanmaku: false);
+                    AppendMessages(sessionSeq, targetRoomId, [item], emitDanmaku: false);
                 }
             });
         }
         finally
         {
-            RunOnUi(() =>
+            // 统一由 finally 释放 currentCts，避免 CancelUpload 提前 Dispose 导致 ObjectDisposedException
+            var isCurrent = ReferenceEquals(_uploadCts, currentCts);
+            if (isCurrent)
             {
-                if (ReferenceEquals(_uploadCts, currentCts))
+                _uploadCts = null;
+                _uploadInProgress = false;
+            }
+            currentCts.Dispose();
+
+            if (isCurrent)
+            {
+                PostToUi(() =>
                 {
-                    _uploadCts.Dispose();
-                    _uploadCts = null;
-                    if (Volatile.Read(ref _roomSessionSeq) == sessionSeq)
+                    if (Volatile.Read(ref _roomSessionSeq) == sessionSeq || LifecycleState != RoomLifecycleState.InRoom)
                     {
                         UploadProgressChanged?.Invoke(null);
                     }
-                }
-            });
+                });
+            }
         }
     }
 
     public void CancelUpload()
     {
-        if (_uploadCts is not null)
+        Interlocked.Increment(ref _uploadSeq);
+        var cts = _uploadCts;
+        if (cts is not null)
         {
             _uploadCancelRequested = true;
-            try { _uploadCts.Cancel(); } catch { /* ignore */ }
-            _uploadCts.Dispose();
-            _uploadCts = null;
+            try { cts.Cancel(); } catch { /* ignore */ }
         }
-        UploadProgressChanged?.Invoke(null);
+        RunOnUi(() => UploadProgressChanged?.Invoke(null));
     }
 
     public string ResolveMediaUrl(string rawUrl) => _oss.ResolveSignedGetUrl(_config, rawUrl);
@@ -804,20 +957,53 @@ public sealed class RoomSessionController : IDisposable
     public bool SetRecordingDevice(string deviceId) => _voice.SetRecordingDevice(deviceId);
     public bool SetPlayoutDevice(string deviceId) => _voice.SetPlayoutDevice(deviceId);
 
-    private PresenceData GetSelfPresence() =>
-        new(Profile.Nickname, Profile.AvatarId, _joinedAt, _isBroadcastingLive ? Profile.Uid : null);
-
-    private void ApplyPeersChanged(int sessionSeq, IReadOnlyList<PeerPresence> peers)
+    private PresenceData GetSelfPresence()
     {
-        if (Volatile.Read(ref _roomSessionSeq) != sessionSeq || !IsInRoom) return;
-        _peers = peers;
-        // 若当前正在观看的主播已停播或掉线，自动收起看播画面
-        if (!string.IsNullOrWhiteSpace(_watchingStream) &&
-            !string.Equals(_watchingStream, _isBroadcastingLive ? Profile.Uid : null, StringComparison.Ordinal) &&
-            !peers.Any(p => string.Equals(p.LiveStream, _watchingStream, StringComparison.Ordinal)))
+        var profile = _profile;
+        var joinedAt = Volatile.Read(ref _joinedAt);
+        var liveStream = _isBroadcastingLive ? profile.Uid : null;
+        return new PresenceData(profile.Nickname, profile.AvatarId, joinedAt, liveStream);
+    }
+
+    private void ApplyPeersChanged(int sessionSeq, int voiceSeq, IReadOnlyList<PeerPresence> peers, long peersRevision)
+    {
+        if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+            Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
+            LifecycleState != RoomLifecycleState.InRoom)
         {
-            StopWatchingLive();
+            return;
         }
+        if (peersRevision <= _lastAppliedPeersRevision)
+        {
+            return;
+        }
+        _lastAppliedPeersRevision = peersRevision;
+        _peers = peers;
+
+        // 若当前正在观看的主播已停播或掉线，自动收起看播画面；
+        // 但语音重连或重连宽限期内不因初始空 peers 误杀正在观看的直播（除非该主播显式上报停止直播）
+        var selfLive = _isBroadcastingLive ? _profile.Uid : null;
+        if (!string.IsNullOrWhiteSpace(_watchingStream) &&
+            !string.Equals(_watchingStream, selfLive, StringComparison.Ordinal))
+        {
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var inReconnectGrace = ConnectionState != VoiceConnectionState.Connected || nowMs < _liveReconcileGraceUntilMs;
+            if (inReconnectGrace)
+            {
+                var explicitlyStopped = peers.Any(p =>
+                    string.Equals(p.Uid, _watchingStream, StringComparison.Ordinal) &&
+                    string.IsNullOrWhiteSpace(p.LiveStream));
+                if (explicitlyStopped)
+                {
+                    StopWatchingLive();
+                }
+            }
+            else if (!peers.Any(p => string.Equals(p.LiveStream, _watchingStream, StringComparison.Ordinal)))
+            {
+                StopWatchingLive();
+            }
+        }
+
         RebuildMembers();
         StateChanged?.Invoke();
     }
@@ -826,11 +1012,11 @@ public sealed class RoomSessionController : IDisposable
     {
         var sessionSeq = Volatile.Read(ref _roomSessionSeq);
         var voiceSeq = Volatile.Read(ref _voiceSessionSeq);
-        RunOnUi(() =>
+        PostToUi(() =>
         {
             if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
                 Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
-                !IsInRoom ||
+                LifecycleState != RoomLifecycleState.InRoom ||
                 _voiceTeardownInProgress)
             {
                 return;
@@ -843,18 +1029,18 @@ public sealed class RoomSessionController : IDisposable
                     _voiceRetryAttempt = 0;
                     ConnectionState = VoiceConnectionState.Connected;
                     StatusHint = null;
-                    if (!_syncStarted && _syncEngine is not null)
-                    {
-                        _syncStarted = true;
-                        _syncEngine.Start(_initialBaselineTs);
-                    }
+                    _syncEngine?.SendPresenceHeartbeat();
                     StateChanged?.Invoke();
                     break;
 
                 case VoiceConnectionState.Connecting:
-                    ConnectionState = VoiceConnectionState.Connecting;
-                    StatusHint = hint;
-                    StateChanged?.Invoke();
+                    // 重试期间保持 Reconnecting，不被回退覆盖为 Connecting
+                    if (ConnectionState != VoiceConnectionState.Reconnecting)
+                    {
+                        ConnectionState = VoiceConnectionState.Connecting;
+                        StatusHint = hint;
+                        StateChanged?.Invoke();
+                    }
                     break;
 
                 case VoiceConnectionState.Reconnecting:
@@ -886,11 +1072,11 @@ public sealed class RoomSessionController : IDisposable
         }
     }
 
-    private void OnRemoteUserOffline(string uid) => _syncEngine?.OnRemoteUserOffline(uid);
+    private void OnRemoteUserOffline(string uid) => Volatile.Read(ref _syncEngine)?.OnRemoteUserOffline(uid);
 
     private void OnDataChannelReceived(string uid, byte[] data)
     {
-        var engine = _syncEngine;
+        var engine = Volatile.Read(ref _syncEngine);
         if (engine is not null)
         {
             _ = ProcessRawPacketSafeAsync(engine, data);
@@ -912,14 +1098,15 @@ public sealed class RoomSessionController : IDisposable
     private void OnSpeakingStatesChanged(IReadOnlyDictionary<string, bool> states)
     {
         var sessionSeq = Volatile.Read(ref _roomSessionSeq);
-        RunOnUi(() =>
+        PostToUi(() =>
         {
-            if (Volatile.Read(ref _roomSessionSeq) != sessionSeq || !IsInRoom) return;
+            if (Volatile.Read(ref _roomSessionSeq) != sessionSeq || LifecycleState != RoomLifecycleState.InRoom) return;
+            var profile = _profile;
             var changed = false;
             foreach (var member in Members)
             {
                 var nextSpeaking = member.IsSelf
-                    ? !_micMuted && states.TryGetValue(Profile.Uid, out var selfSpeak) && selfSpeak
+                    ? !_micMuted && states.TryGetValue(profile.Uid, out var selfSpeak) && selfSpeak
                     : states.TryGetValue(member.Uid, out var peerSpeak) && peerSpeak;
                 if (member.IsSpeaking != nextSpeaking)
                 {
@@ -936,9 +1123,10 @@ public sealed class RoomSessionController : IDisposable
         });
     }
 
-    private void PersistAndAppendMessages(int sessionSeq, string targetRoomId, IReadOnlyList<ChatItem> incoming, bool emitDanmaku)
+    private void AppendMessages(int sessionSeq, string targetRoomId, IReadOnlyList<ChatItem> incoming, bool emitDanmaku)
     {
         if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+            LifecycleState != RoomLifecycleState.InRoom ||
             string.IsNullOrEmpty(targetRoomId) ||
             !string.Equals(_roomId, targetRoomId, StringComparison.Ordinal) ||
             incoming.Count == 0)
@@ -957,7 +1145,7 @@ public sealed class RoomSessionController : IDisposable
 
         if (newlyAdded.Count == 0) return;
 
-        // 按 (ts ASC, id ASC) 增量插入内存列表并立刻刷新 UI
+        // 按 (ts ASC, id ASC) 增量插入纯内存列表并立刻刷新 UI
         var sorted = newlyAdded
             .OrderBy(m => m.Ts)
             .ThenBy(m => m.Id, StringComparer.Ordinal)
@@ -988,10 +1176,6 @@ public sealed class RoomSessionController : IDisposable
             }
         }
 
-        // 后台单事务批量异步落盘，彻底解耦 UI 与 SQLite IO
-        var roomForDb = targetRoomId;
-        EnqueueDbWrite(() => _store.InsertMessages(roomForDb, sorted));
-
         StateChanged?.Invoke();
     }
 
@@ -1000,13 +1184,14 @@ public sealed class RoomSessionController : IDisposable
         Members.Clear();
         if (string.IsNullOrEmpty(_roomId)) return;
 
+        var profile = _profile;
         Members.Add(new RoomMemberItem(
-            Uid: Profile.Uid,
-            Name: Profile.Nickname,
-            AvatarId: Profile.AvatarId,
-            LiveStream: _isBroadcastingLive ? Profile.Uid : null,
+            Uid: profile.Uid,
+            Name: profile.Nickname,
+            AvatarId: profile.AvatarId,
+            LiveStream: _isBroadcastingLive ? profile.Uid : null,
             IsSelf: true,
-            IsSpeaking: !_micMuted && _speaking.TryGetValue(Profile.Uid, out var selfSpeak) && selfSpeak));
+            IsSpeaking: !_micMuted && _speaking.TryGetValue(profile.Uid, out var selfSpeak) && selfSpeak));
 
         foreach (var peer in _peers)
         {
@@ -1020,41 +1205,98 @@ public sealed class RoomSessionController : IDisposable
         }
     }
 
+    private void SetLifecycleState(RoomLifecycleState next)
+    {
+        if (LifecycleState == next) return;
+        LifecycleState = next;
+        LifecycleStateChanged?.Invoke(next);
+        StateChanged?.Invoke();
+    }
+
+    private void CancelDebouncedProfileSave()
+    {
+        lock (_profileSaveTimerGate)
+        {
+            _profileSaveDebounceTimer?.Dispose();
+            _profileSaveDebounceTimer = null;
+            _hasPendingDebouncedProfileSave = false;
+        }
+    }
+
     private void ScheduleDebouncedSaveProfile()
     {
-        var snapshot = Profile;
         lock (_profileSaveTimerGate)
         {
             if (_disposed) return;
+            _hasPendingDebouncedProfileSave = true;
             _profileSaveDebounceTimer?.Dispose();
             _profileSaveDebounceTimer = new Timer(_ =>
             {
-                EnqueueDbWrite(() => _store.SaveProfile(snapshot));
+                UserProfile? toSave = null;
+                lock (_profileSaveTimerGate)
+                {
+                    if (_disposed || !_hasPendingDebouncedProfileSave) return;
+                    _hasPendingDebouncedProfileSave = false;
+                    toSave = _profile;
+                }
+                if (toSave is not null)
+                {
+                    EnqueueProfileSave(toSave);
+                }
             }, null, ProfileSaveDebounceMs, Timeout.Infinite);
         }
     }
 
-    private void EnqueueDbWrite(Action work)
+    private void EnqueueProfileSave(UserProfile snapshot)
     {
-        lock (_dbQueueGate)
+        lock (_profileWriteGate)
         {
             if (_disposed) return;
-            _dbWriteTail = _dbWriteTail.ContinueWith(_ =>
+            _profileWriteTail = _profileWriteTail.ContinueWith(_ =>
             {
-                try { work(); } catch { /* ignore background db errors */ }
+                try { _store.SaveProfile(snapshot); } catch { /* ignore background profile save errors */ }
             }, TaskScheduler.Default);
         }
     }
 
-    private void EnqueueLiveOp(Action work)
+    private Task GetProfileWriteTail()
+    {
+        lock (_profileWriteGate)
+        {
+            return _profileWriteTail;
+        }
+    }
+
+    private void EnqueueLiveOp(Action work) => _ = EnqueueLiveOpAsync(work);
+
+    private Task EnqueueLiveOpAsync(Action work)
     {
         lock (_liveQueueGate)
         {
-            if (_disposed) return;
+            if (_disposed) return Task.CompletedTask;
             _liveOpTail = _liveOpTail.ContinueWith(_ =>
             {
                 try { work(); } catch { /* ignore background live op errors */ }
             }, TaskScheduler.Default);
+            return _liveOpTail;
+        }
+    }
+
+    private static async Task WithTimeoutAsync(Task task, TimeSpan timeout)
+    {
+        if (task.IsCompleted)
+        {
+            try { await task; } catch { /* ignore */ }
+            return;
+        }
+
+        using var cts = new CancellationTokenSource();
+        var delayTask = Task.Delay(timeout, cts.Token);
+        var completed = await Task.WhenAny(task, delayTask);
+        if (completed == task)
+        {
+            cts.Cancel();
+            try { await task; } catch { /* ignore */ }
         }
     }
 
@@ -1062,7 +1304,13 @@ public sealed class RoomSessionController : IDisposable
     {
         if (_disposed) return;
         if (_dispatcher.HasThreadAccess) action();
-        else _dispatcher.TryEnqueue(() =>
+        else PostToUi(action);
+    }
+
+    private void PostToUi(Action action)
+    {
+        if (_disposed) return;
+        _dispatcher.TryEnqueue(() =>
         {
             if (!_disposed) action();
         });
@@ -1076,29 +1324,40 @@ public sealed class RoomSessionController : IDisposable
         Interlocked.Increment(ref _roomSessionSeq);
         Interlocked.Increment(ref _voiceSessionSeq);
         Interlocked.Increment(ref _liveSessionSeq);
+        Interlocked.Increment(ref _uploadSeq);
 
+        var flushProfile = false;
         lock (_profileSaveTimerGate)
         {
             _profileSaveDebounceTimer?.Dispose();
             _profileSaveDebounceTimer = null;
+            flushProfile = _hasPendingDebouncedProfileSave;
+            _hasPendingDebouncedProfileSave = false;
         }
 
         CancelVoiceRetryTimer();
-        CancelUpload();
-        _syncEngine?.Dispose();
-        _sender?.Dispose();
+        var uploadCts = _uploadCts;
+        if (uploadCts is not null)
+        {
+            _uploadCancelRequested = true;
+            try { uploadCts.Cancel(); } catch { /* ignore */ }
+        }
 
-        // 等待已排队的后台直播停止和数据库写任务短暂收尾
-        Task liveTail;
-        lock (_liveQueueGate) { liveTail = _liveOpTail; }
-        try { liveTail.Wait(500); } catch { /* ignore */ }
+        DisposeVoiceSyncComponents();
 
+        // NativeLiveStreamPlayer / NativeVoiceEngine 的 Dispose 已采用有界写锁与后台兜底，不会无限挂起关窗 UI 线程
+        _livePlayer.SetMuted(true);
         _livePlayer.Dispose();
         _voice.Dispose();
 
-        Task dbTail;
-        lock (_dbQueueGate) { dbTail = _dbWriteTail; }
-        try { dbTail.Wait(500); } catch { /* ignore */ }
+        // 等待已排队的配置写入并刷出挂起的防抖音量配置
+        Task profileTail;
+        lock (_profileWriteGate) { profileTail = _profileWriteTail; }
+        try { profileTail.Wait(300); } catch { /* ignore */ }
+        if (flushProfile)
+        {
+            try { _store.SaveProfile(_profile); } catch { /* ignore */ }
+        }
 
         _store.Dispose();
     }

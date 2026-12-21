@@ -7,13 +7,15 @@ import com.gua.app.config.CloudConfig
 import com.gua.app.core.protocol.FileBody
 import com.gua.app.core.protocol.FileKinds
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -82,10 +84,13 @@ class InMemoryCheckpointStore : UploadCheckpointStore {
 }
 
 class SharedPrefsCheckpointStore(context: Context) : UploadCheckpointStore {
-    private val prefs = context.applicationContext.getSharedPreferences(
-        "gua_oss_upload_checkpoints",
-        Context.MODE_PRIVATE
-    )
+    private val appContext = context.applicationContext
+    private val prefs by lazy {
+        appContext.getSharedPreferences(
+            "gua_oss_upload_checkpoints",
+            Context.MODE_PRIVATE
+        )
+    }
     private val json = Json { ignoreUnknownKeys = true }
 
     override fun get(key: String): UploadCheckpoint? {
@@ -274,14 +279,10 @@ class OssUploader(
                 onProgress(UploadProgress(fileName, totalRead, totalRead, 100, resumed = false))
                 return objectKey to totalRead
             } catch (ce: CancellationException) {
-                withContext(NonCancellable) {
-                    runCatching { abortMultipart(objectKey, uploadId) }
-                }
+                abortMultipartInBackground(objectKey, uploadId)
                 throw ce
             } catch (t: Throwable) {
-                withContext(NonCancellable) {
-                    runCatching { abortMultipart(objectKey, uploadId) }
-                }
+                abortMultipartInBackground(objectKey, uploadId)
                 throw t
             }
         }
@@ -537,11 +538,9 @@ class OssUploader(
             onProgress(UploadProgress(fileName, fileSize, fileSize, 100, resumed = resumed))
             return objectKey
         } catch (ce: CancellationException) {
-            // 主动取消上传时清理本地断点并中止云端碎片
+            // 主动取消上传时清理本地断点并在后台短超时中止云端碎片，绝不阻塞新上传
             checkpointStore.remove(fingerprint)
-            withContext(NonCancellable) {
-                runCatching { abortMultipart(objectKey, uploadId) }
-            }
+            abortMultipartInBackground(objectKey, uploadId)
             throw ce
         }
     }
@@ -692,6 +691,21 @@ class OssUploader(
         }
     }
 
+    private val abortHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun abortMultipartInBackground(objectKey: String, uploadId: String) {
+        abortCleanupScope.launch {
+            runCatching { abortMultipart(objectKey, uploadId) }
+        }
+    }
+
     internal fun abortMultipart(objectKey: String, uploadId: String) {
         val subResource = "uploadId=$uploadId"
         val gmtDate = formatRfc1123Date(Date())
@@ -711,13 +725,14 @@ class OssUploader(
             .header("Date", gmtDate)
             .header("Authorization", auth)
             .build()
-        httpClient.newCall(req).execute().close()
+        abortHttpClient.newCall(req).execute().close()
     }
 
-    private suspend fun <T> executeCancellable(
+    internal suspend fun <T> executeCancellable(
         request: Request,
         handle: (okhttp3.Response) -> T
     ): T {
+        coroutineContext.ensureActive()
         val call = httpClient.newCall(request)
         val job = coroutineContext[kotlinx.coroutines.Job]
         val disposable = job?.invokeOnCompletion { cause ->
@@ -725,6 +740,9 @@ class OssUploader(
         }
         try {
             return call.execute().use(handle)
+        } catch (ioe: IOException) {
+            coroutineContext.ensureActive()
+            throw ioe
         } finally {
             disposable?.dispose()
         }
@@ -1000,5 +1018,6 @@ class OssUploader(
                 }
             }
         }
+        private val abortCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 }

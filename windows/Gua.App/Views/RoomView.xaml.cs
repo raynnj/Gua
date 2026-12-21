@@ -35,11 +35,14 @@ public sealed partial class RoomView : UserControl
     private bool _isFullscreen;
     private bool _danmakuEnabled = true;
     private bool _emojiGridBuilt;
+    private bool _emojiGridBuilding;
     private bool _updatingSliders;
     private bool _dialogOpen;
     private bool _reconnectingClickInFlight;
     private int _danmakuLane;
     private int _danmakuErrorSeq;
+    private int _sendErrorSeq;
+    private int _audioMenuRequestSeq;
     private int _renderedMessageCount;
     private int _videoWidth = 1280;
     private int _videoHeight = 720;
@@ -74,6 +77,7 @@ public sealed partial class RoomView : UserControl
         _onLeaveRoom = onLeaveRoom;
         _onFullscreenChanged = onFullscreenChanged;
 
+        _controller.LifecycleStateChanged += OnLifecycleStateChanged;
         _controller.StateChanged += RefreshUi;
         _controller.Messages.CollectionChanged += OnMessagesCollectionChanged;
         _controller.DanmakuArrived += OnDanmakuArrived;
@@ -163,7 +167,7 @@ public sealed partial class RoomView : UserControl
     {
         AttachSwapChainPanel();
         UpdateLivePanelLayout();
-        BuildEmojiGridIfNeeded();
+        UpdateLeavingState(_controller.LifecycleState);
         RefreshUi();
     }
 
@@ -172,6 +176,7 @@ public sealed partial class RoomView : UserControl
         _isFullscreen = false;
         _wasWatching = false;
         FullscreenDanmakuErrorBanner.Visibility = Visibility.Collapsed;
+        SendErrorBanner.Visibility = Visibility.Collapsed;
         ClearDanmaku();
         if (_renderedMessageCount != _controller.Messages.Count)
         {
@@ -179,7 +184,7 @@ public sealed partial class RoomView : UserControl
         }
         AttachSwapChainPanel();
         UpdateLivePanelLayout();
-        BuildEmojiGridIfNeeded();
+        UpdateLeavingState(_controller.LifecycleState);
         RefreshUi();
     }
 
@@ -191,8 +196,28 @@ public sealed partial class RoomView : UserControl
         }
         _wasWatching = false;
         FullscreenDanmakuErrorBanner.Visibility = Visibility.Collapsed;
+        SendErrorBanner.Visibility = Visibility.Collapsed;
         ReleaseChatVideoPlayers();
         ClearDanmaku();
+    }
+
+    private void OnLifecycleStateChanged(RoomLifecycleState state) => UpdateLeavingState(state);
+
+    private void UpdateLeavingState(RoomLifecycleState state)
+    {
+        var isLeaving = state == RoomLifecycleState.Leaving;
+        LeavingOverlay.Visibility = isLeaving ? Visibility.Visible : Visibility.Collapsed;
+        LeavingProgressRing.IsActive = isLeaving;
+
+        var interactive = !isLeaving;
+        LeaveButton.IsEnabled = interactive;
+        MicButton.IsEnabled = interactive;
+        DeafenButton.IsEnabled = interactive;
+        ReconnectVoiceButton.IsEnabled = interactive && !_reconnectingClickInFlight;
+        PlusButton.IsEnabled = interactive;
+        MessageInputBox.IsEnabled = interactive;
+        EmojiButton.IsEnabled = interactive;
+        SendButton.IsEnabled = interactive;
     }
 
     private void AttachSwapChainPanel()
@@ -212,48 +237,74 @@ public sealed partial class RoomView : UserControl
         }
     }
 
-    private void BuildEmojiGridIfNeeded()
+    private async void OnEmojiFlyoutOpening(object? sender, object e)
     {
-        if (_emojiGridBuilt) return;
-        _emojiGridBuilt = true;
-        EmojiGrid.Children.Clear();
-
-        // 遵守 AGENTS.md：纯动图表情网格，不在表情后添加文字说明
-        foreach (var emoji in _controller.Assets.Emojis)
+        if (_emojiGridBuilt || _emojiGridBuilding) return;
+        _emojiGridBuilding = true;
+        try
         {
-            var path = _controller.Assets.GetEmojiFilePath(emoji.Code);
-            if (string.IsNullOrEmpty(path) || !File.Exists(path)) continue;
-
-            var img = new Image
+            // 将 68 次本地文件存在性检查移出 UI 线程，首次展开表情面板时按需构建
+            var emojis = _controller.Assets.Emojis;
+            var available = await Task.Run(() =>
             {
-                Width = 34,
-                Height = 34,
-                Source = new BitmapImage(new Uri(path)),
-            };
-            var btn = new Button
-            {
-                Width = 44,
-                Height = 44,
-                Padding = new Thickness(4),
-                Margin = new Thickness(2),
-                CornerRadius = new CornerRadius(10),
-                Background = new SolidColorBrush(Colors.Transparent),
-                BorderThickness = new Thickness(0),
-                Content = img,
-            };
-            var code = emoji.Code;
-            btn.Click += (_, _) =>
-            {
-                var token = $"::{code}::";
-                var next = MessageInputBox.Text + token;
-                var normalizedTrimmed = next.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
-                if (MessageValidator.GetUtf8ByteLength(normalizedTrimmed) <= MessageValidator.MaxTextUtf8Bytes)
+                var list = new List<(string Code, string Path)>(emojis.Count);
+                foreach (var emoji in emojis)
                 {
-                    MessageInputBox.Text = next;
-                    MessageInputBox.SelectionStart = MessageInputBox.Text.Length;
+                    var path = _controller.Assets.GetEmojiFilePath(emoji.Code);
+                    if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                    {
+                        list.Add((emoji.Code, path));
+                    }
                 }
-            };
-            EmojiGrid.Children.Add(btn);
+                return list;
+            });
+
+            if (_emojiGridBuilt) return;
+            _emojiGridBuilt = true;
+            EmojiGrid.Children.Clear();
+
+            // 遵守 AGENTS.md：纯动图表情网格，不在表情后添加文字说明
+            foreach (var (code, path) in available)
+            {
+                var img = new Image
+                {
+                    Width = 34,
+                    Height = 34,
+                    Source = new BitmapImage(new Uri(path)),
+                };
+                var btn = new Button
+                {
+                    Width = 44,
+                    Height = 44,
+                    Padding = new Thickness(4),
+                    Margin = new Thickness(2),
+                    CornerRadius = new CornerRadius(10),
+                    Background = new SolidColorBrush(Colors.Transparent),
+                    BorderThickness = new Thickness(0),
+                    Content = img,
+                };
+                var capturedCode = code;
+                btn.Click += (_, _) =>
+                {
+                    var token = $"::{capturedCode}::";
+                    var next = MessageInputBox.Text + token;
+                    var normalizedTrimmed = next.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+                    if (MessageValidator.GetUtf8ByteLength(normalizedTrimmed) <= MessageValidator.MaxTextUtf8Bytes)
+                    {
+                        MessageInputBox.Text = next;
+                        MessageInputBox.SelectionStart = MessageInputBox.Text.Length;
+                    }
+                };
+                EmojiGrid.Children.Add(btn);
+            }
+        }
+        catch
+        {
+            // ignore emoji grid initialization errors
+        }
+        finally
+        {
+            _emojiGridBuilding = false;
         }
     }
 
@@ -1016,9 +1067,33 @@ public sealed partial class RoomView : UserControl
 
     private void SendCurrentMessage()
     {
-        if (_controller.TrySendTextMessage(MessageInputBox.Text, out _))
+        if (_controller.TrySendTextMessage(MessageInputBox.Text, out var err))
         {
             MessageInputBox.Text = string.Empty;
+            SendErrorBanner.Visibility = Visibility.Collapsed;
+        }
+        else if (!string.IsNullOrWhiteSpace(err))
+        {
+            _ = ShowSendErrorAsync(err);
+        }
+    }
+
+    private async Task ShowSendErrorAsync(string message)
+    {
+        var seq = ++_sendErrorSeq;
+        SendErrorText.Text = message;
+        SendErrorBanner.Visibility = Visibility.Visible;
+        try
+        {
+            await Task.Delay(2400);
+            if (_sendErrorSeq == seq)
+            {
+                SendErrorBanner.Visibility = Visibility.Collapsed;
+            }
+        }
+        catch
+        {
+            // ignore
         }
     }
 
@@ -1039,7 +1114,14 @@ public sealed partial class RoomView : UserControl
         }
     }
 
-    private void OnLeaveClick(object sender, RoutedEventArgs e) => _onLeaveRoom();
+    private void OnLeaveClick(object sender, RoutedEventArgs e)
+    {
+        if (_controller.LifecycleState == RoomLifecycleState.InRoom)
+        {
+            _onLeaveRoom();
+        }
+    }
+
     private void OnToggleMicClick(object sender, RoutedEventArgs e) => _controller.ToggleMic();
     private void OnToggleDeafenClick(object sender, RoutedEventArgs e) => _controller.ToggleDeafen();
     private void OnStopWatchingClick(object sender, RoutedEventArgs e) => _controller.StopWatchingLive();
@@ -1048,7 +1130,7 @@ public sealed partial class RoomView : UserControl
 
     private async void OnReconnectVoiceClick(object sender, RoutedEventArgs e)
     {
-        if (_reconnectingClickInFlight) return;
+        if (_reconnectingClickInFlight || _controller.LifecycleState != RoomLifecycleState.InRoom) return;
         _reconnectingClickInFlight = true;
         try
         {
@@ -1061,8 +1143,8 @@ public sealed partial class RoomView : UserControl
         }
         finally
         {
-            ReconnectVoiceButton.IsEnabled = true;
             _reconnectingClickInFlight = false;
+            ReconnectVoiceButton.IsEnabled = _controller.LifecycleState == RoomLifecycleState.InRoom;
         }
     }
 
@@ -1144,60 +1226,83 @@ public sealed partial class RoomView : UserControl
         _controller.SetVoiceVolume((float)(e.NewValue / 100.0));
     }
 
-    private void OnAudioDeviceMenuRequested(object sender, RightTappedRoutedEventArgs e)
+    private async void OnAudioDeviceMenuRequested(object sender, RightTappedRoutedEventArgs e)
     {
-        var flyout = new MenuFlyout();
-        var recSub = new MenuFlyoutSubItem { Text = "输入设备（麦克风）" };
-        var currentRec = _controller.GetCurrentRecordingDeviceId();
-        var recDevices = _controller.GetRecordingDevices();
-        if (recDevices.Count == 0)
-        {
-            recSub.Items.Add(new MenuFlyoutItem { Text = "系统默认", IsEnabled = false });
-        }
-        else
-        {
-            foreach (var d in recDevices)
-            {
-                var item = new ToggleMenuFlyoutItem
-                {
-                    Text = d.DeviceName,
-                    IsChecked = string.Equals(d.DeviceId, currentRec, StringComparison.Ordinal),
-                };
-                var id = d.DeviceId;
-                item.Click += (_, _) => _controller.SetRecordingDevice(id);
-                recSub.Items.Add(item);
-            }
-        }
+        if (sender is not FrameworkElement target || _controller.LifecycleState != RoomLifecycleState.InRoom) return;
+        var sessionSeq = _controller.CurrentSessionSeq;
+        var reqSeq = ++_audioMenuRequestSeq;
 
-        var playSub = new MenuFlyoutSubItem { Text = "输出设备（扬声器 / 耳机）" };
-        var currentPlay = _controller.GetCurrentPlayoutDeviceId();
-        var playDevices = _controller.GetPlayoutDevices();
-        if (playDevices.Count == 0)
+        try
         {
-            playSub.Items.Add(new MenuFlyoutItem { Text = "系统默认", IsEnabled = false });
-        }
-        else
-        {
-            foreach (var d in playDevices)
-            {
-                var item = new ToggleMenuFlyoutItem
-                {
-                    Text = d.DeviceName,
-                    IsChecked = string.Equals(d.DeviceId, currentPlay, StringComparison.Ordinal),
-                };
-                var id = d.DeviceId;
-                item.Click += (_, _) => _controller.SetPlayoutDevice(id);
-                playSub.Items.Add(item);
-            }
-        }
+            // 将 WASAPI 设备枚举移至后台线程，避免右键点击阻塞 UI 线程
+            var snapshot = await Task.Run(() => (
+                CurrentRec: _controller.GetCurrentRecordingDeviceId(),
+                RecDevices: _controller.GetRecordingDevices(),
+                CurrentPlay: _controller.GetCurrentPlayoutDeviceId(),
+                PlayDevices: _controller.GetPlayoutDevices()));
 
-        flyout.Items.Add(recSub);
-        flyout.Items.Add(playSub);
-        flyout.ShowAt((FrameworkElement)sender);
+            if (_audioMenuRequestSeq != reqSeq ||
+                !target.IsLoaded ||
+                _controller.CurrentSessionSeq != sessionSeq ||
+                _controller.LifecycleState != RoomLifecycleState.InRoom)
+            {
+                return;
+            }
+
+            var flyout = new MenuFlyout();
+            var recSub = new MenuFlyoutSubItem { Text = "输入设备（麦克风）" };
+            if (snapshot.RecDevices.Count == 0)
+            {
+                recSub.Items.Add(new MenuFlyoutItem { Text = "系统默认", IsEnabled = false });
+            }
+            else
+            {
+                foreach (var d in snapshot.RecDevices)
+                {
+                    var item = new ToggleMenuFlyoutItem
+                    {
+                        Text = d.DeviceName,
+                        IsChecked = string.Equals(d.DeviceId, snapshot.CurrentRec, StringComparison.Ordinal),
+                    };
+                    var id = d.DeviceId;
+                    item.Click += (_, _) => _ = Task.Run(() => _controller.SetRecordingDevice(id));
+                    recSub.Items.Add(item);
+                }
+            }
+
+            var playSub = new MenuFlyoutSubItem { Text = "输出设备（扬声器 / 耳机）" };
+            if (snapshot.PlayDevices.Count == 0)
+            {
+                playSub.Items.Add(new MenuFlyoutItem { Text = "系统默认", IsEnabled = false });
+            }
+            else
+            {
+                foreach (var d in snapshot.PlayDevices)
+                {
+                    var item = new ToggleMenuFlyoutItem
+                    {
+                        Text = d.DeviceName,
+                        IsChecked = string.Equals(d.DeviceId, snapshot.CurrentPlay, StringComparison.Ordinal),
+                    };
+                    var id = d.DeviceId;
+                    item.Click += (_, _) => _ = Task.Run(() => _controller.SetPlayoutDevice(id));
+                    playSub.Items.Add(item);
+                }
+            }
+
+            flyout.Items.Add(recSub);
+            flyout.Items.Add(playSub);
+            flyout.ShowAt(target);
+        }
+        catch
+        {
+            // ignore device menu enumeration errors
+        }
     }
 
     private async void OnPickMediaClick(object sender, RoutedEventArgs e)
     {
+        if (_controller.LifecycleState != RoomLifecycleState.InRoom) return;
         try
         {
             await PickAndSendFileAsync([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".mov", ".mkv", ".webm"]);
@@ -1210,6 +1315,7 @@ public sealed partial class RoomView : UserControl
 
     private async void OnPickFileClick(object sender, RoutedEventArgs e)
     {
+        if (_controller.LifecycleState != RoomLifecycleState.InRoom) return;
         try
         {
             await PickAndSendFileAsync(["*"]);
@@ -1222,6 +1328,7 @@ public sealed partial class RoomView : UserControl
 
     private async Task PickAndSendFileAsync(string[] extensions)
     {
+        if (_controller.LifecycleState != RoomLifecycleState.InRoom) return;
         var sessionSeq = _controller.CurrentSessionSeq;
         var picker = new FileOpenPicker();
         InitializeWithWindow.Initialize(picker, _hwnd);
@@ -1236,12 +1343,13 @@ public sealed partial class RoomView : UserControl
             if (_controller.CurrentSessionSeq != sessionSeq || !_controller.IsInRoom) return;
             await _controller.SendFileAsync(file.Path, metadata);
         }
-        catch (OperationCanceledException) when (_controller.IsUploadCancelRequested)
+        catch (OperationCanceledException) when (_controller.IsUploadCancelRequested || _controller.CurrentSessionSeq != sessionSeq || !_controller.IsInRoom)
         {
-            // 用户主动取消上传
+            // 用户主动取消上传或已离开当前房间
         }
         catch (OperationCanceledException)
         {
+            if (_controller.CurrentSessionSeq != sessionSeq || !_controller.IsInRoom) return;
             var timeoutDialog = new ContentDialog
             {
                 Title = "发送失败",
@@ -1252,9 +1360,13 @@ public sealed partial class RoomView : UserControl
         }
         catch (Exception ex)
         {
+            if (_controller.CurrentSessionSeq != sessionSeq || !_controller.IsInRoom) return;
             var safeMsg = ex is InvalidOperationException && ex.Message is
                 "暂未启用文件上传功能" or
-                "文件信息过长，未能发送到房间"
+                "文件信息过长，未能发送到房间" or
+                "当前未连接到房间，暂时无法发送文件" or
+                "当前未连接到房间，文件未能发送" or
+                "已有文件正在上传，请稍候"
                 ? ex.Message
                 : ex is FileNotFoundException
                     ? "无法读取所选文件"

@@ -9,7 +9,6 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.gua.app.core.protocol.AvatarSpec
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.util.UUID
 
@@ -50,11 +49,18 @@ class UserPrefsRepository(private val context: Context) {
     }
 
     suspend fun ensureUid(): String {
-        val current = context.guaPrefs.data.first()[Keys.UID]
-        if (!current.isNullOrBlank()) return current
-        val generated = "u_${UUID.randomUUID().toString().replace("-", "").take(8)}"
-        context.guaPrefs.edit { it[Keys.UID] = generated }
-        return generated
+        var resolved = ""
+        context.guaPrefs.edit { prefs ->
+            val existing = prefs[Keys.UID]
+            if (!existing.isNullOrBlank()) {
+                resolved = existing
+            } else {
+                val generated = "u_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+                prefs[Keys.UID] = generated
+                resolved = generated
+            }
+        }
+        return resolved
     }
 
     suspend fun updateNickname(nickname: String) {

@@ -8,8 +8,6 @@ public enum AvatarSpec {
 public enum PacketKinds {
     public static let presence = "presence"
     public static let chat = "chat"
-    public static let syncReq = "sync_req"
-    public static let syncRes = "sync_res"
 }
 
 public enum ChatTypes {
@@ -289,53 +287,56 @@ public struct ChatItem: Codable, Sendable, Equatable, Identifiable {
     }
 
     public func decodeTextBody() -> TextBody? {
-        try? ProtocolJSON.decode(TextBody.self, from: body)
+        if case .string(let text) = body["text"] {
+            return TextBody(text: text)
+        }
+        return nil
     }
 
     public func decodeFileBody() -> FileBody? {
-        try? ProtocolJSON.decode(FileBody.self, from: body)
-    }
-}
-
-public struct SyncReqData: Codable, Sendable, Equatable {
-    public let reqId: String
-    public let targetUid: String
-    public let sinceTs: Int64
-    public let limit: Int
-
-    public init(reqId: String, targetUid: String, sinceTs: Int64, limit: Int = 100) {
-        self.reqId = reqId
-        self.targetUid = targetUid
-        self.sinceTs = sinceTs
-        self.limit = limit
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case reqId, targetUid, sinceTs, limit
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.reqId = try container.decode(String.self, forKey: .reqId)
-        self.targetUid = try container.decode(String.self, forKey: .targetUid)
-        self.sinceTs = try container.decode(Int64.self, forKey: .sinceTs)
-        self.limit = try container.decodeIfPresent(Int.self, forKey: .limit) ?? 100
-    }
-}
-
-public struct SyncResData: Codable, Sendable, Equatable {
-    public let reqId: String
-    public let toUid: String
-    public let idx: Int
-    public let tot: Int
-    public let items: [ChatItem]
-
-    public init(reqId: String, toUid: String, idx: Int, tot: Int, items: [ChatItem]) {
-        self.reqId = reqId
-        self.toUid = toUid
-        self.idx = idx
-        self.tot = tot
-        self.items = items
+        guard case .string(let kind) = body["kind"],
+              case .string(let url) = body["url"],
+              case .string(let fileName) = body["fileName"] else {
+            return nil
+        }
+        let size: Int64
+        switch body["size"] {
+        case .int(let v):
+            size = v
+        case .double(let d) where d.isFinite:
+            size = Int64(d)
+        default:
+            return nil
+        }
+        let mime: String? = switch body["mime"] {
+        case .string(let m): m
+        default: nil
+        }
+        let w: Int? = switch body["w"] {
+        case .int(let v): Int(v)
+        case .double(let d) where d.isFinite: Int(d)
+        default: nil
+        }
+        let h: Int? = switch body["h"] {
+        case .int(let v): Int(v)
+        case .double(let d) where d.isFinite: Int(d)
+        default: nil
+        }
+        let dur: Int64? = switch body["dur"] {
+        case .int(let v): v
+        case .double(let d) where d.isFinite: Int64(d)
+        default: nil
+        }
+        return FileBody(
+            kind: kind,
+            url: url,
+            fileName: fileName,
+            mime: mime,
+            size: size,
+            w: w,
+            h: h,
+            dur: dur
+        )
     }
 }
 

@@ -45,18 +45,23 @@ public enum PlatformUtils {
         #endif
     }
 
-    public static func sweepStaleUploadTempFiles() {
+    public static func sweepStaleUploadTempFiles(olderThan ageSeconds: TimeInterval = 3600) {
         Task.detached(priority: .background) {
             let dir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("gua_uploads", isDirectory: true)
             guard let items = try? FileManager.default.contentsOfDirectory(
                 at: dir,
-                includingPropertiesForKeys: nil
+                includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey]
             ) else {
                 return
             }
+            let cutoff = Date().addingTimeInterval(-ageSeconds)
             for item in items {
-                try? FileManager.default.removeItem(at: item)
+                let values = try? item.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                let fileDate = values?.contentModificationDate ?? values?.creationDate
+                if let fileDate, fileDate < cutoff {
+                    try? FileManager.default.removeItem(at: item)
+                }
             }
         }
     }

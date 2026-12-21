@@ -4,31 +4,45 @@ import android.content.Context
 import com.alivc.rtc.AliRtcEngine
 import com.alivc.rtc.AliRtcEngineEventListener
 import com.alivc.rtc.AliRtcEngineNotify
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 阿里云 ARTC 原生封装：
+ * - App 生命周期内复用进程级 AliRtcEngine 单例，所有原生调用严格在单线程后台调度器上串行执行（绝不阻塞主线程）
+ * - 普通退房 / 重试仅调用 leaveRoom()（清 listener、注销音量监听、leaveChannel），仅终态销毁时才调用 release() -> destroy()
  * - 固定使用 AliRtcSceneMusicMode（STREAM_MUSIC 媒体通道 + 机身麦 + 软件 3A，蓝牙耳机保持 A2DP 高音质）
  * - 闭麦始终使用 muteLocalMic(true) 推静音帧，确保 DataChannel 不断链
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class AliRtcVoiceEngine(
-    private val context: Context
+    context: Context
 ) : RtcVoiceEngine {
 
-    @Volatile private var engine: AliRtcEngine? = null
+    private val appContext: Context = context.applicationContext
+    private val rtcDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val controlScope = CoroutineScope(SupervisorJob() + rtcDispatcher)
+
+    private var engine: AliRtcEngine? = null
     @Volatile private var listener: RtcVoiceListener? = null
     @Volatile private var savedVoiceVolume: Int = 100
     @Volatile private var isDeafened: Boolean = false
 
-    override fun joinRoom(
+    override suspend fun joinRoom(
         base64Token: String,
         displayName: String,
         initialMicEnabled: Boolean,
         initialVoiceVolume: Int,
         listener: RtcVoiceListener
-    ) {
-        this.listener = listener
-        this.savedVoiceVolume = initialVoiceVolume.coerceIn(0, 200)
-        this.isDeafened = false
+    ) = withContext(rtcDispatcher) {
+        this@AliRtcVoiceEngine.listener = listener
+        this@AliRtcVoiceEngine.savedVoiceVolume = initialVoiceVolume.coerceIn(0, 200)
+        this@AliRtcVoiceEngine.isDeafened = false
 
         val rtc = ensureEngine()
         // 必须在入会前设置音频模式与场景：固定媒体通道高音质
@@ -64,58 +78,77 @@ class AliRtcVoiceEngine(
         }
     }
 
-    override fun leaveRoom() {
+    override suspend fun leaveRoom() {
         listener = null
-        engine?.apply {
-            unRegisterAudioVolumeObserver()
-            leaveChannel()
+        withContext(NonCancellable + rtcDispatcher) {
+            listener = null
+            engine?.apply {
+                runCatching { unRegisterAudioVolumeObserver() }
+                runCatching { leaveChannel() }
+            }
         }
     }
 
     override fun setMicMuted(muted: Boolean) {
-        engine?.muteLocalMic(
-            muted,
-            AliRtcEngine.AliRtcMuteLocalAudioMode.AliRtcMuteAllAudioMode
-        )
+        controlScope.launch {
+            runCatching {
+                engine?.muteLocalMic(
+                    muted,
+                    AliRtcEngine.AliRtcMuteLocalAudioMode.AliRtcMuteAllAudioMode
+                )
+            }
+        }
     }
 
     override fun setDeafened(deafened: Boolean) {
         isDeafened = deafened
-        engine?.setPlayoutVolume(if (deafened) 0 else savedVoiceVolume)
+        controlScope.launch {
+            runCatching {
+                engine?.setPlayoutVolume(if (deafened) 0 else savedVoiceVolume)
+            }
+        }
     }
 
     override fun setPlayoutVolume(volume: Int) {
-        savedVoiceVolume = volume.coerceIn(0, 200)
-        if (!isDeafened) {
-            engine?.setPlayoutVolume(savedVoiceVolume)
+        val clamped = volume.coerceIn(0, 200)
+        savedVoiceVolume = clamped
+        controlScope.launch {
+            if (!isDeafened) {
+                runCatching { engine?.setPlayoutVolume(clamped) }
+            }
         }
     }
 
-    override fun sendDataChannelMessage(bytes: ByteArray): Boolean {
-        val rtc = engine ?: return false
-        val msg = AliRtcEngine.AliRtcDataChannelMsg().apply {
-            type = AliRtcEngine.AliRtcDataMsgType.AliEngineDataMsgCustom
-            data = bytes
+    override suspend fun sendDataChannelMessage(bytes: ByteArray): Boolean =
+        withContext(rtcDispatcher) {
+            val rtc = engine ?: return@withContext false
+            if (listener == null) return@withContext false
+            val msg = AliRtcEngine.AliRtcDataChannelMsg().apply {
+                type = AliRtcEngine.AliRtcDataMsgType.AliEngineDataMsgCustom
+                data = bytes
+            }
+            rtc.sendDataChannelMsg(msg) == 0
         }
-        return rtc.sendDataChannelMsg(msg) == 0
-    }
 
-    override fun release() {
+    override suspend fun release() {
         listener = null
-        val rtc = engine
-        engine = null
-        rtc?.apply {
-            setRtcEngineEventListener(null)
-            setRtcEngineNotify(null)
-            unRegisterAudioVolumeObserver()
-            leaveChannel()
-            destroy()
+        withContext(NonCancellable + rtcDispatcher) {
+            listener = null
+            val rtc = engine
+            engine = null
+            rtc?.apply {
+                runCatching { setRtcEngineEventListener(null) }
+                runCatching { setRtcEngineNotify(null) }
+                runCatching { unRegisterAudioVolumeObserver() }
+                runCatching { leaveChannel() }
+                runCatching { destroy() }
+            }
         }
     }
 
     private fun ensureEngine(): AliRtcEngine {
         engine?.let { return it }
-        val created = AliRtcEngine.getInstance(context.applicationContext)
+        val created = AliRtcEngine.getInstance(appContext)
         created.setRtcEngineEventListener(eventListener)
         created.setRtcEngineNotify(engineNotify)
         engine = created
@@ -124,22 +157,24 @@ class AliRtcVoiceEngine(
 
     private val eventListener = object : AliRtcEngineEventListener() {
         override fun onJoinChannelResult(result: Int, channel: String?, userId: String?, elapsed: Int) {
-            listener?.onJoinResult(result == 0, if (result == 0) null else "进入语音房间失败，请稍后重试")
+            val cb = listener ?: return
+            cb.onJoinResult(result == 0, if (result == 0) null else "进入语音房间失败，请稍后重试")
         }
 
         override fun onConnectionStatusChange(
             status: AliRtcEngine.AliRtcConnectionStatus?,
             reason: AliRtcEngine.AliRtcConnectionStatusChangeReason?
         ) {
+            val cb = listener ?: return
             when (status) {
                 AliRtcEngine.AliRtcConnectionStatus.AliRtcConnectionStatusReconnecting -> {
-                    listener?.onConnectionReconnecting()
+                    cb.onConnectionReconnecting()
                 }
                 AliRtcEngine.AliRtcConnectionStatus.AliRtcConnectionStatusConnected -> {
-                    listener?.onConnectionRecovered()
+                    cb.onConnectionRecovered()
                 }
                 AliRtcEngine.AliRtcConnectionStatus.AliRtcConnectionStatusFailed -> {
-                    listener?.onConnectionLost()
+                    cb.onConnectionLost()
                 }
                 else -> Unit
             }
@@ -171,8 +206,9 @@ class AliRtcVoiceEngine(
 
     private val volumeObserver = object : AliRtcEngine.AliRtcAudioVolumeObserver() {
         override fun onAudioVolume(speakers: MutableList<AliRtcEngine.AliRtcAudioVolume>?, totalVolume: Int) {
+            val cb = listener ?: return
             if (speakers.isNullOrEmpty()) {
-                listener?.onSpeakingUsersChanged(emptySet(), false)
+                cb.onSpeakingUsersChanged(emptySet(), false)
                 return
             }
             var localSpeaking = false
@@ -186,7 +222,7 @@ class AliRtcVoiceEngine(
                     else -> remoteSpeaking += item.mUserId
                 }
             }
-            listener?.onSpeakingUsersChanged(remoteSpeaking, localSpeaking)
+            cb.onSpeakingUsersChanged(remoteSpeaking, localSpeaking)
         }
     }
 }

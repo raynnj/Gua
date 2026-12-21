@@ -31,12 +31,12 @@ public sealed partial class MainWindow : Window
 
         var sharedDir = ResolveSharedAssetsDirectory();
         var catalog = SharedAssetsCatalog.LoadFromDirectory(sharedDir);
-        var dbPath = Path.Combine(
+        var profilePath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Gua",
-            "gua_local.db");
+            "user_profile.json");
 
-        var store = new LocalMessageStore(dbPath);
+        var store = new UserProfileStore(profilePath);
         var voice = new NativeVoiceEngine();
         var livePlayer = new NativeLiveStreamPlayer();
         var oss = new OssUploader();
@@ -87,14 +87,22 @@ public sealed partial class MainWindow : Window
 
     private async void OnEnterRoomRequested(string roomId, string nickname, int avatarId, bool defaultMicOn)
     {
-        if (_transitionInFlight) return;
+        if (_transitionInFlight || _controller.LifecycleState != RoomLifecycleState.Idle) return;
         _transitionInFlight = true;
         try
         {
-            RootHost.Children.Clear();
-            RootHost.Children.Add(_roomView);
-            _roomView.OnRoomEntered();
-            await _controller.EnterRoomAsync(roomId, nickname, avatarId, defaultMicOn);
+            // 先在 LobbyView 展示 Entering 转圈并完成配置落盘与引擎准备，完成后再挂载 RoomView
+            var entered = await _controller.EnterRoomAsync(roomId, nickname, avatarId, defaultMicOn);
+            if (entered && _controller.LifecycleState == RoomLifecycleState.InRoom)
+            {
+                RootHost.Children.Clear();
+                RootHost.Children.Add(_roomView);
+                _roomView.OnRoomEntered();
+            }
+            else if (_controller.LifecycleState == RoomLifecycleState.Idle)
+            {
+                _lobbyView.RefreshFromProfile();
+            }
         }
         catch
         {
@@ -108,12 +116,13 @@ public sealed partial class MainWindow : Window
 
     private async void OnLeaveRoomRequested()
     {
-        if (_transitionInFlight) return;
+        if (_transitionInFlight || _controller.LifecycleState != RoomLifecycleState.InRoom) return;
         _transitionInFlight = true;
         try
         {
             SetFullscreen(false);
             _roomView.OnRoomLeaving();
+            // LeaveRoomAsync 期间 RoomView 自动展示 Leaving 半透明转圈遮罩并锁定交互
             await _controller.LeaveRoomAsync();
             RootHost.Children.Clear();
             _lobbyView.RefreshFromProfile();

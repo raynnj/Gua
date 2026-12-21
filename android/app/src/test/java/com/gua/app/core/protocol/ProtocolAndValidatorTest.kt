@@ -1,6 +1,5 @@
 package com.gua.app.core.protocol
 
-import com.gua.app.core.storage.LocalMessageEntity
 import com.gua.app.ui.components.CustomEmojis
 import com.gua.app.ui.components.PresetAvatarCatalog
 import kotlinx.serialization.json.Json
@@ -114,15 +113,6 @@ class ProtocolAndValidatorTest {
             assertEquals(key, PresetAvatarCatalog.ITEMS[idx].key)
             assertTrue("Avatar SVG $fileName must exist", File(sharedRoot, "avatars/$fileName").exists())
         }
-
-        // Verify LocalMessageEntity preserves avatar IDs up to 35 and clamps out-of-range IDs
-        val highAvatarItem = ChatItem(
-            id = "m_high", uid = "u1", ts = 10L, name = "Tester", avatar = AvatarSpec.MAX_AVATAR_ID,
-            type = ChatTypes.TEXT, body = json.toJsonObject(TextBody("hi"))
-        )
-        assertEquals(AvatarSpec.MAX_AVATAR_ID, LocalMessageEntity.fromChatItem("r1", highAvatarItem).senderAvatar)
-        assertEquals(AvatarSpec.MAX_AVATAR_ID, LocalMessageEntity.fromChatItem("r1", highAvatarItem.copy(avatar = 999)).senderAvatar)
-        assertEquals(0, LocalMessageEntity.fromChatItem("r1", highAvatarItem.copy(avatar = -5)).senderAvatar)
 
         // 2. Validate 50+ animated WebP emojis match manifest and files exist
         val emojiManifestFile = File(sharedRoot, "emojis/manifest.json")

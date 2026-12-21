@@ -193,11 +193,19 @@ public struct InlineVideoAttachmentView: View {
             )
             .padding(.top, 4)
             .task(id: file.url) {
-                if thumbnail == nil {
-                    let signed = resolveMediaUrl(file.url)
-                    if let url = URL(string: signed) {
-                        thumbnail = await loadThumbnail(cacheKey: file.url, url: url)
-                    }
+                isInlineActive = false
+                playbackFailed = false
+                activeSignedUrl = nil
+                if let cached = VideoThumbnailCache.shared.get(file.url) {
+                    thumbnail = cached
+                    return
+                }
+                thumbnail = nil
+                let signed = resolveMediaUrl(file.url)
+                if let url = URL(string: signed) {
+                    let loaded = await loadThumbnail(cacheKey: file.url, url: url)
+                    guard !Task.isCancelled else { return }
+                    thumbnail = loaded
                 }
             }
         }
@@ -266,19 +274,26 @@ public struct InlineVideoAttachmentView: View {
         if let cached = VideoThumbnailCache.shared.get(cacheKey) {
             return cached
         }
-        return await Task.detached(priority: .utility) {
+        let work = Task.detached(priority: .utility) { () -> CGImage? in
+            guard !Task.isCancelled else { return nil }
             let asset = AVURLAsset(url: url)
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 640, height: 640)
             do {
                 let (cgImage, _) = try await generator.image(at: .zero)
+                guard !Task.isCancelled else { return nil }
                 VideoThumbnailCache.shared.set(cgImage, forKey: cacheKey)
                 return cgImage
             } catch {
                 return nil
             }
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
     }
 }
 
@@ -478,8 +493,10 @@ private struct EmbeddedAVPlayerBox: View {
                             onEditingChanged: { editing in
                                 if !editing {
                                     let target = CMTime(seconds: positionSec, preferredTimescale: 600)
-                                    player?.seek(to: target)
-                                    isSeeking = false
+                                    Task {
+                                        _ = await player?.seek(to: target)
+                                        isSeeking = false
+                                    }
                                 }
                             }
                         )
@@ -511,6 +528,7 @@ private struct EmbeddedAVPlayerBox: View {
         .onDisappear {
             player?.pause()
             player = nil
+            isPlaying = false
         }
     }
 
@@ -537,15 +555,30 @@ private struct EmbeddedAVPlayerBox: View {
 
     private func setupAndMonitorPlayer() async {
         self.player?.pause()
+        isPlaying = false
+        isBuffering = true
+        durationSec = 0
+        positionSec = 0
+        isSeeking = false
+
         let item = AVPlayerItem(url: videoURL)
         let avPlayer = AVPlayer(playerItem: item)
         avPlayer.isMuted = isMuted
         self.player = avPlayer
 
+        defer {
+            avPlayer.pause()
+            if self.player === avPlayer {
+                self.player = nil
+            }
+            isPlaying = false
+        }
+
         if let tracks = try? await item.asset.loadTracks(withMediaType: .video),
            let videoTrack = tracks.first,
            let naturalSize = try? await videoTrack.load(.naturalSize),
            let transform = try? await videoTrack.load(.preferredTransform) {
+            guard !Task.isCancelled else { return }
             let transformed = naturalSize.applying(transform)
             let w = abs(transformed.width)
             let h = abs(transformed.height)
@@ -555,13 +588,11 @@ private struct EmbeddedAVPlayerBox: View {
         }
 
         if let cmDuration = try? await item.asset.load(.duration), cmDuration.seconds.isFinite && cmDuration.seconds > 0 {
+            guard !Task.isCancelled else { return }
             durationSec = cmDuration.seconds
         }
 
-        guard !Task.isCancelled else {
-            avPlayer.pause()
-            return
-        }
+        guard !Task.isCancelled else { return }
 
         avPlayer.play()
         isPlaying = true

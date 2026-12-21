@@ -24,30 +24,32 @@ public protocol RtcVoiceEngine: AnyObject, Sendable {
         displayName: String,
         initialMicEnabled: Bool,
         initialVoiceVolume: Int,
+        initialDeafened: Bool,
         listener: any RtcVoiceListener
-    )
-    func leaveRoom()
+    ) async
+    func leaveRoom() async
     func setMicMuted(_ muted: Bool)
     func setDeafened(_ deafened: Bool)
     func setPlayoutVolume(_ volume: Int)
     @discardableResult
     func sendDataChannelMessage(_ data: Data) -> Bool
     func releaseEngine()
+    func releaseEngineSync()
 
     // 桌面端音频输入/输出设备枚举与切换（iOS 默认返回空）
-    func listAudioInputDevices() -> [AudioDeviceOption]
-    func listAudioOutputDevices() -> [AudioDeviceOption]
-    func currentAudioInputDeviceId() -> String?
-    func currentAudioOutputDeviceId() -> String?
+    func listAudioInputDevices() async -> [AudioDeviceOption]
+    func listAudioOutputDevices() async -> [AudioDeviceOption]
+    func currentAudioInputDeviceId() async -> String?
+    func currentAudioOutputDeviceId() async -> String?
     func selectAudioInputDevice(id: String)
     func selectAudioOutputDevice(id: String)
 }
 
 public extension RtcVoiceEngine {
-    func listAudioInputDevices() -> [AudioDeviceOption] { [] }
-    func listAudioOutputDevices() -> [AudioDeviceOption] { [] }
-    func currentAudioInputDeviceId() -> String? { nil }
-    func currentAudioOutputDeviceId() -> String? { nil }
+    func listAudioInputDevices() async -> [AudioDeviceOption] { [] }
+    func listAudioOutputDevices() async -> [AudioDeviceOption] { [] }
+    func currentAudioInputDeviceId() async -> String? { nil }
+    func currentAudioOutputDeviceId() async -> String? { nil }
     func selectAudioInputDevice(id: String) {}
     func selectAudioOutputDevice(id: String) {}
 }
@@ -61,15 +63,17 @@ public final class NoOpRtcVoiceEngine: RtcVoiceEngine, @unchecked Sendable {
         displayName: String,
         initialMicEnabled: Bool,
         initialVoiceVolume: Int,
+        initialDeafened: Bool,
         listener: any RtcVoiceListener
-    ) {
+    ) async {
         listener.onJoinResult(success: true, errorMessage: nil)
     }
 
-    public func leaveRoom() {}
+    public func leaveRoom() async {}
     public func setMicMuted(_ muted: Bool) {}
     public func setDeafened(_ deafened: Bool) {}
     public func setPlayoutVolume(_ volume: Int) {}
     public func sendDataChannelMessage(_ data: Data) -> Bool { true }
     public func releaseEngine() {}
+    public func releaseEngineSync() {}
 }

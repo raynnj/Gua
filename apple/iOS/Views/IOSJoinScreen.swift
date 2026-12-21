@@ -6,6 +6,7 @@ public struct IOSJoinScreen: View {
     public let nickname: String
     public let avatarId: Int
     public let joinMicEnabled: Bool
+    public let isEntering: Bool
     public let onNicknameChange: (String) -> Void
     public let onAvatarSelect: (Int) -> Void
     public let onJoinMicToggle: (Bool) -> Void
@@ -186,22 +187,32 @@ public struct IOSJoinScreen: View {
                     .padding(.vertical, 16)
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .disabled(isEntering)
 
                 Button {
+                    guard !isEntering else { return }
                     let trimmed = roomCode.trimmingCharacters(in: .whitespacesAndNewlines)
                     let target = trimmed.isEmpty ? String(Int.random(in: 1000...9999)) : trimmed
                     roomCode = target
                     onEnterRoom(target)
                 } label: {
-                    Text("进入房间")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .background(GuaColors.accentGradient)
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    HStack(spacing: 8) {
+                        if isEntering {
+                            ProgressView()
+                                .tint(.white)
+                        }
+                        Text(isEntering ? "正在进入…" : "进入房间")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .background(GuaColors.accentGradient)
+                    .opacity(isEntering ? 0.85 : 1.0)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .disabled(isEntering)
                 .padding(.horizontal, 24)
                 .padding(.top, 10)
                 .padding(.bottom, 20)

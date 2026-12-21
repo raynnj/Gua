@@ -1,6 +1,11 @@
 package com.gua.app.core.protocol
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -8,6 +13,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Collections
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DataChannelSenderTest {
@@ -31,111 +37,132 @@ class DataChannelSenderTest {
         )
     )
 
-    private fun makePresencePacket(name: String): DcPacket = DcPacket(
+    private fun makePresencePacket(name: String, liveStream: String? = null): DcPacket = DcPacket(
         v = 1,
         k = PacketKinds.PRESENCE,
         uid = "u_me",
         ts = 1_000L,
-        d = json.toJsonObject(PresenceData(name = name, avatar = 1, joinedAt = 1_000L))
-    )
-
-    private fun makeSyncResPacket(reqId: String, idx: Int, payloadText: String = "ok"): DcPacket = DcPacket(
-        v = 1,
-        k = PacketKinds.SYNC_RES,
-        uid = "u_me",
-        ts = 1_000L,
-        d = json.toJsonObject(
-            SyncResData(
-                reqId = reqId,
-                toUid = "u_peer",
-                idx = idx,
-                tot = 10,
-                items = listOf(
-                    ChatItem(
-                        id = "m_$idx",
-                        uid = "u_me",
-                        ts = 1_000L + idx,
-                        name = "A",
-                        avatar = 0,
-                        type = ChatTypes.TEXT,
-                        body = json.toJsonObject(TextBody(payloadText))
-                    )
-                )
-            )
-        )
+        d = json.toJsonObject(PresenceData(name = name, avatar = 1, joinedAt = 1_000L, liveStream = liveStream))
     )
 
     @Test
-    fun priorityOrdering_sendsHighBeforeNormalBeforeLow() = runTest {
+    fun priorityOrdering_sendsHighBeforeNormal() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
         val sentKinds = mutableListOf<String>()
         val sender = DataChannelSender(
             codec = codec,
-            clockMs = { testScheduler.currentTime }
+            clockMs = { testScheduler.currentTime },
+            dispatcher = dispatcher
         ) { raw ->
             sentKinds += codec.decode(raw).k
         }
 
-        // Enqueue before start so all 3 priorities sit in queues simultaneously
-        assertTrue(sender.enqueue(makeSyncResPacket("r1", 1), SendPriority.LOW))
+        sender.start(backgroundScope)
+        // Enqueue both before runCurrent() so HIGH and NORMAL sit in queues simultaneously
         assertTrue(sender.enqueue(makePresencePacket("P1"), SendPriority.NORMAL))
         assertTrue(sender.enqueue(makeChatPacket("c1"), SendPriority.HIGH))
 
-        sender.start(backgroundScope)
         runCurrent()
 
-        assertEquals(
-            listOf(PacketKinds.CHAT, PacketKinds.PRESENCE, PacketKinds.SYNC_RES),
-            sentKinds
-        )
-        sender.stop()
+        assertEquals(listOf(PacketKinds.CHAT, PacketKinds.PRESENCE), sentKinds)
+        sender.stopAndJoin()
     }
 
     @Test
-    fun lowSpacing_doesNotHeadOfLineBlockHighChatPacket() = runTest {
-        val sentOrder = mutableListOf<Pair<Long, String>>()
+    fun enqueue_rejectedBeforeStartAndAfterStop() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val sent = mutableListOf<ByteArray>()
         val sender = DataChannelSender(
             codec = codec,
-            lowPrioritySpacingMs = 50L,
-            clockMs = { testScheduler.currentTime }
+            clockMs = { testScheduler.currentTime },
+            dispatcher = dispatcher
+        ) { sent += it }
+
+        // Stopped initially -> rejected
+        assertFalse(sender.enqueue(makeChatPacket("before_start"), SendPriority.HIGH))
+
+        sender.start(backgroundScope)
+        assertTrue(sender.enqueue(makeChatPacket("while_running"), SendPriority.HIGH))
+        runCurrent()
+        assertEquals(1, sent.size)
+
+        sender.stopAndJoin()
+        // Stopped -> rejected
+        assertFalse(sender.enqueue(makeChatPacket("after_stop"), SendPriority.HIGH))
+        assertFalse(sender.enqueue(makePresencePacket("after_stop"), SendPriority.NORMAL))
+        runCurrent()
+        assertEquals(1, sent.size)
+    }
+
+    @Test
+    fun waitWindow_wakesUpImmediatelyForSmallHighPacketThatFitsBudget() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val sentOrder = mutableListOf<Pair<Long, String>>()
+        val initialChat = makeChatPacket("init", "x".repeat(150))
+        val smallChat = makeChatPacket("urgent", "ok")
+        val bigPresence = makePresencePacket("P".repeat(200), liveStream = "stream_12345")
+        val initSize = codec.encode(initialChat).size
+        val smallSize = codec.encode(smallChat).size
+        val bigPresenceSize = codec.encode(bigPresence).size
+        // Budget allows initialChat + smallChat and bigPresence alone, but NOT initialChat + bigPresence
+        val byteBudget = initSize + smallSize + 10
+        assertTrue(
+            "Test setup requires bigPresenceSize($bigPresenceSize) <= byteBudget($byteBudget)",
+            bigPresenceSize <= byteBudget
+        )
+        assertTrue(
+            "Test setup requires initSize($initSize) + bigPresenceSize($bigPresenceSize) > byteBudget($byteBudget)",
+            initSize + bigPresenceSize > byteBudget
+        )
+
+        val sender = DataChannelSender(
+            codec = codec,
+            maxBytesPerSec = byteBudget,
+            maxPacketsPerSec = 30,
+            clockMs = { testScheduler.currentTime },
+            dispatcher = dispatcher
         ) { raw ->
             val pkt = codec.decode(raw)
-            val label = when (pkt.k) {
-                PacketKinds.CHAT -> "chat:${json.fromJsonObject<ChatData>(pkt.d).id}"
-                PacketKinds.SYNC_RES -> "low:${json.fromJsonObject<SyncResData>(pkt.d).idx}"
-                else -> pkt.k
+            val label = if (pkt.k == PacketKinds.CHAT) {
+                "chat:${json.fromJsonObject<ChatData>(pkt.d).id}"
+            } else {
+                "presence"
             }
             sentOrder += testScheduler.currentTime to label
         }
 
         sender.start(backgroundScope)
-        assertTrue(sender.enqueue(makeSyncResPacket("r1", 1), SendPriority.LOW))
-        assertTrue(sender.enqueue(makeSyncResPacket("r1", 2), SendPriority.LOW))
+        assertTrue(sender.enqueue(initialChat, SendPriority.HIGH))
+        assertTrue(sender.enqueue(bigPresence, SendPriority.NORMAL))
         runCurrent()
 
-        // First LOW packet sent at t=0, second LOW packet must wait 50ms
-        assertEquals(listOf(0L to "low:1"), sentOrder)
+        // initialChat sent at t=0; bigPresence must wait for 1s window
+        assertEquals(listOf(0L to "chat:init"), sentOrder)
 
-        // At t=10ms, enqueue a HIGH chat packet — it must preempt low:2 immediately at t=10ms!
-        advanceTimeBy(10L)
+        // At t=50ms, enqueue small HIGH chat packet — WaitWindow must wake and dispatch immediately!
+        advanceTimeBy(50L)
         runCurrent()
-        assertTrue(sender.enqueue(makeChatPacket("urgent"), SendPriority.HIGH))
+        assertTrue(sender.enqueue(smallChat, SendPriority.HIGH))
         runCurrent()
 
-        assertEquals(listOf(0L to "low:1", 10L to "chat:urgent"), sentOrder)
+        assertEquals(listOf(0L to "chat:init", 50L to "chat:urgent"), sentOrder)
 
-        // At t=50ms, low:2 is finally eligible and sent
-        advanceTimeBy(40L)
+        // After 1s window slides past t=0, bigPresence is dispatched
+        advanceTimeBy(1_000L)
         runCurrent()
-        assertEquals(listOf(0L to "low:1", 10L to "chat:urgent", 50L to "low:2"), sentOrder)
-        sender.stop()
+        assertEquals(3, sentOrder.size)
+        assertEquals("presence", sentOrder.last().second)
+        sender.stopAndJoin()
     }
 
     @Test
     fun presenceCoalescing_replacesStalePresenceInNormalQueue() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
         val sentNames = mutableListOf<String>()
         val sender = DataChannelSender(
             codec = codec,
-            clockMs = { testScheduler.currentTime }
+            clockMs = { testScheduler.currentTime },
+            dispatcher = dispatcher
         ) { raw ->
             val pkt = codec.decode(raw)
             if (pkt.k == PacketKinds.PRESENCE) {
@@ -143,30 +170,33 @@ class DataChannelSenderTest {
             }
         }
 
+        sender.start(backgroundScope)
         assertTrue(sender.enqueue(makePresencePacket("Old1"), SendPriority.NORMAL))
         assertTrue(sender.enqueue(makePresencePacket("Old2"), SendPriority.NORMAL))
         assertTrue(sender.enqueue(makePresencePacket("Latest"), SendPriority.NORMAL))
 
-        sender.start(backgroundScope)
         runCurrent()
 
         assertEquals(listOf("Latest"), sentNames)
-        sender.stop()
+        sender.stopAndJoin()
     }
 
     @Test
-    fun rateLimits_enforce30PacketsPerSecAnd20KBPerSecAnd50msLowSpacing() = runTest {
+    fun rateLimits_enforce30PacketsPerSecAnd20KBPerSec() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+
         // 1) 30 packets/sec cap
         val pktTimes = mutableListOf<Long>()
         val senderCount = DataChannelSender(
             codec = codec,
-            clockMs = { testScheduler.currentTime }
+            clockMs = { testScheduler.currentTime },
+            dispatcher = dispatcher
         ) { pktTimes += testScheduler.currentTime }
 
+        senderCount.start(backgroundScope)
         repeat(35) { idx ->
             assertTrue(senderCount.enqueue(makeChatPacket("c_$idx", "a"), SendPriority.HIGH))
         }
-        senderCount.start(backgroundScope)
         runCurrent()
         assertEquals(30, pktTimes.size)
         assertTrue(pktTimes.all { it == 0L })
@@ -175,7 +205,7 @@ class DataChannelSenderTest {
         runCurrent()
         assertEquals(35, pktTimes.size)
         assertTrue(pktTimes.drop(30).all { it >= 1_000L })
-        senderCount.stop()
+        senderCount.stopAndJoin()
 
         // 2) 20 KB/sec byte cap (~800B per packet => at most 25 packets in first 1s window)
         val byteTimes = mutableListOf<Pair<Long, Int>>()
@@ -183,14 +213,15 @@ class DataChannelSenderTest {
             codec = codec,
             maxBytesPerSec = 20 * 1024,
             maxPacketsPerSec = 100,
-            clockMs = { testScheduler.currentTime }
+            clockMs = { testScheduler.currentTime },
+            dispatcher = dispatcher
         ) { raw -> byteTimes += testScheduler.currentTime to raw.size }
 
+        senderBytes.start(backgroundScope)
         val bigText = "x".repeat(650)
         repeat(30) { idx ->
             assertTrue(senderBytes.enqueue(makeChatPacket("b_$idx", bigText), SendPriority.HIGH))
         }
-        senderBytes.start(backgroundScope)
         runCurrent()
 
         val firstWindowBytes = byteTimes.filter { it.first < 1_000L }.sumOf { it.second }
@@ -200,36 +231,19 @@ class DataChannelSenderTest {
         advanceTimeBy(1_000L)
         runCurrent()
         assertEquals(30, byteTimes.size)
-        senderBytes.stop()
-
-        // 3) 50ms LOW spacing
-        val lowTimes = mutableListOf<Long>()
-        val senderLow = DataChannelSender(
-            codec = codec,
-            lowPrioritySpacingMs = 50L,
-            clockMs = { testScheduler.currentTime }
-        ) { lowTimes += testScheduler.currentTime }
-
-        repeat(4) { idx ->
-            assertTrue(senderLow.enqueue(makeSyncResPacket("r", idx + 1), SendPriority.LOW))
-        }
-        senderLow.start(backgroundScope)
-        runCurrent()
-        advanceTimeBy(160L)
-        runCurrent()
-        assertEquals(4, lowTimes.size)
-        for (i in 1 until lowTimes.size) {
-            assertTrue("LOW interval must be >= 50ms", lowTimes[i] - lowTimes[i - 1] >= 50L)
-        }
-        senderLow.stop()
+        senderBytes.stopAndJoin()
     }
 
     @Test
     fun oversizedPacketRejected_andTransmitExceptionDoesNotKillWorker() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
         val delivered = mutableListOf<String>()
         var attempts = 0
         // Also tests default monotonic clock fallback on JVM without Robolectric
-        val sender = DataChannelSender(codec = codec) { raw ->
+        val sender = DataChannelSender(
+            codec = codec,
+            dispatcher = dispatcher
+        ) { raw ->
             attempts++
             if (attempts == 1) {
                 throw IllegalStateException("simulated native send failure")
@@ -237,17 +251,45 @@ class DataChannelSenderTest {
             delivered += json.fromJsonObject<ChatData>(codec.decode(raw).d).id
         }
 
+        sender.start(backgroundScope)
+
         // > 900B packet rejected
         val oversized = makeChatPacket("huge", "a".repeat(900))
         assertFalse(sender.enqueue(oversized, SendPriority.HIGH))
 
-        sender.start(backgroundScope)
         assertTrue(sender.enqueue(makeChatPacket("first_fails"), SendPriority.HIGH))
         assertTrue(sender.enqueue(makeChatPacket("second_succeeds"), SendPriority.HIGH))
         runCurrent()
 
         assertEquals(2, attempts)
         assertEquals(listOf("second_succeeds"), delivered)
-        sender.stop()
+        sender.stopAndJoin()
+    }
+
+    @Test
+    fun concurrentEnqueueAndStop_onDefaultDispatcherIsThreadSafe() = runBlocking {
+        val sent = Collections.synchronizedList(mutableListOf<Int>())
+        val sender = DataChannelSender(codec = codec) { raw ->
+            sent += raw.size
+        }
+        sender.start(this)
+        val producers = (1..4).map { worker ->
+            launch(Dispatchers.Default) {
+                repeat(40) { idx ->
+                    sender.enqueue(makeChatPacket("w${worker}_$idx", "msg"), SendPriority.HIGH)
+                    if (idx % 10 == 0) {
+                        sender.enqueue(makePresencePacket("User$worker"), SendPriority.NORMAL)
+                    }
+                }
+            }
+        }
+        delay(15L)
+        sender.stopAndJoin()
+        producers.forEach { it.join() }
+
+        val countAfterStop = sent.size
+        delay(30L)
+        assertEquals("No packets may be transmitted after stopAndJoin()", countAfterStop, sent.size)
+        assertFalse(sender.enqueue(makeChatPacket("post_stop"), SendPriority.HIGH))
     }
 }

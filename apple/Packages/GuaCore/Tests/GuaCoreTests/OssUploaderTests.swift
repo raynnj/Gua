@@ -198,6 +198,10 @@ final class OssUploaderTests: XCTestCase {
             XCTFail("Expected CancellationError, got \(error)")
         }
 
+        for _ in 0..<50 {
+            if state.abortDeleteCalled { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         XCTAssertTrue(state.abortDeleteCalled, "AbortMultipartUpload HTTP DELETE must fire even when parent task is cancelled")
         let fingerprint = "test-bucket|big_clip.mp4|\(Int(OssUploader.multipartThresholdBytes) + 512 * 1024)|fp_cancel_1"
         XCTAssertNil(checkpointStore.get(fingerprint), "Checkpoint must be removed on upload cancellation")
@@ -255,6 +259,10 @@ final class OssUploaderTests: XCTestCase {
             XCTFail("Expected CancellationError, got \(error)")
         }
 
+        for _ in 0..<50 {
+            if state.abortDeleteCalled { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         XCTAssertTrue(state.abortDeleteCalled, "URLError(.cancelled) should trigger AbortMultipartUpload DELETE")
         let maxAttemptsPerPart = state.partAttemptCounts.values.max() ?? 0
         XCTAssertLessThanOrEqual(maxAttemptsPerPart, 1, "URLError(.cancelled) must not trigger retry loops")

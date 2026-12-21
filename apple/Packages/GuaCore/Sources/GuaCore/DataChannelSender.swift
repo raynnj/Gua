@@ -3,8 +3,7 @@ import Foundation
 
 public enum SendPriority: Sendable {
     case high   // 实时 chat
-    case normal // presence 心跳 & sync_req
-    case low    // sync_res 历史补发批次
+    case normal // presence 心跳
 }
 
 /// 单一优先级限速发包队列。
@@ -16,62 +15,104 @@ public actor DataChannelSender {
         let priority: SendPriority
     }
 
+    private enum WorkerStep: Sendable {
+        case stop
+        case waitForItem
+        case sleep(Int64)
+        case send(Data, @Sendable (Data) -> Void)
+    }
+
     private let codec: any PacketCodec
     private let maxBytesPerSec: Int
     private let maxPacketsPerSec: Int
-    private let lowPrioritySpacingMs: Int64
     private let clockMs: @Sendable () -> Int64
     private let transmit: @Sendable (Data) -> Void
 
+    private var isRunning: Bool = false
+    private var generation: UInt64 = 0
     private var highQueue: [QueuedPacket] = []
     private var normalQueue: [QueuedPacket] = []
-    private var lowQueue: [QueuedPacket] = []
     private var recentWindow: [(tsMs: Int64, size: Int)] = []
-    private var lastLowSendMs: Int64?
 
     private var workerTask: Task<Void, Never>?
-    private var wakeupContinuation: CheckedContinuation<Void, Never>?
+    private var wakeupContinuation: AsyncStream<Void>.Continuation?
 
     public init(
         codec: any PacketCodec = JsonPacketCodec(),
         maxBytesPerSec: Int = 20 * 1024,
         maxPacketsPerSec: Int = 30,
-        lowPrioritySpacingMs: Int64 = 50,
         clockMs: @escaping @Sendable () -> Int64 = { Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000) },
         transmit: @escaping @Sendable (Data) -> Void
     ) {
         self.codec = codec
         self.maxBytesPerSec = maxBytesPerSec
         self.maxPacketsPerSec = maxPacketsPerSec
-        self.lowPrioritySpacingMs = lowPrioritySpacingMs
         self.clockMs = clockMs
         self.transmit = transmit
     }
 
+    deinit {
+        workerTask?.cancel()
+        wakeupContinuation?.finish()
+    }
+
     public func start() {
-        guard workerTask == nil else { return }
+        guard !isRunning else { return }
+        isRunning = true
+        generation &+= 1
+        let activeGen = generation
+
+        let (stream, continuation) = AsyncStream<Void>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        wakeupContinuation = continuation
+
+        // workerTask 仅在每次短步调用 pollNextStep 时短暂强引用 self，
+        // 挂起在 iterator.next() 或 Task.sleep 时不强持有 self，避免未调用 stop() 导致 Actor 泄漏。
         workerTask = Task { [weak self] in
-            await self?.runLoop()
+            var iterator = stream.makeAsyncIterator()
+            while !Task.isCancelled {
+                let step: WorkerStep
+                if let sender = self {
+                    step = await sender.pollNextStep(expectedGeneration: activeGen)
+                } else {
+                    return
+                }
+                switch step {
+                case .stop:
+                    return
+                case .waitForItem:
+                    guard await iterator.next() != nil else { return }
+                case .sleep(let waitMs):
+                    try? await Task.sleep(for: .milliseconds(waitMs))
+                case .send(let data, let transmitFn):
+                    guard !Task.isCancelled else { return }
+                    transmitFn(data)
+                }
+            }
         }
     }
 
-    public func stop() {
-        workerTask?.cancel()
+    public func stop() async {
+        isRunning = false
+        generation &+= 1
+        let task = workerTask
         workerTask = nil
+        let continuation = wakeupContinuation
+        wakeupContinuation = nil
         highQueue.removeAll()
         normalQueue.removeAll()
-        lowQueue.removeAll()
         recentWindow.removeAll()
-        lastLowSendMs = nil
-        if let continuation = wakeupContinuation {
-            wakeupContinuation = nil
-            continuation.resume()
-        }
+        continuation?.finish()
+        task?.cancel()
+        // 等待 workerTask 退出（保证在途 transmit 完成，避免与底层引擎 leaveRoom/destroy 竞态）
+        await task?.value
     }
 
-    /// 入队发包；若单包超过 900 B 直接拒绝返回 false。
+    /// 入队发包；未启动、已停止或单包超过 900 B 直接拒绝返回 false。
     @discardableResult
     public func enqueue(_ packet: DcPacket, priority: SendPriority) -> Bool {
+        guard isRunning else { return false }
         guard let data = try? codec.encode(packet),
               data.count <= MessageValidator.maxPacketBytes else {
             return false
@@ -87,15 +128,29 @@ public actor DataChannelSender {
                 normalQueue.removeAll { $0.kind == PacketKinds.presence }
             }
             normalQueue.append(item)
-        case .low:
-            lowQueue.append(item)
         }
 
-        if let continuation = wakeupContinuation {
-            wakeupContinuation = nil
-            continuation.resume()
-        }
+        wakeupContinuation?.yield()
         return true
+    }
+
+    private func pollNextStep(expectedGeneration: UInt64) -> WorkerStep {
+        guard isRunning, generation == expectedGeneration else {
+            return .stop
+        }
+        guard let candidate = peekNext() else {
+            return .waitForItem
+        }
+        let waitMs = computeWaitMs(for: candidate)
+        if waitMs > 0 {
+            return .sleep(waitMs)
+        }
+        guard let next = popNext(priority: candidate.priority) else {
+            return .waitForItem
+        }
+        let now = clockMs()
+        recentWindow.append((tsMs: now, size: next.data.count))
+        return .send(next.data, transmit)
     }
 
     private func peekNext() -> QueuedPacket? {
@@ -103,9 +158,6 @@ public actor DataChannelSender {
             return first
         }
         if let first = normalQueue.first {
-            return first
-        }
-        if let first = lowQueue.first {
             return first
         }
         return nil
@@ -117,41 +169,6 @@ public actor DataChannelSender {
             return highQueue.isEmpty ? nil : highQueue.removeFirst()
         case .normal:
             return normalQueue.isEmpty ? nil : normalQueue.removeFirst()
-        case .low:
-            return lowQueue.isEmpty ? nil : lowQueue.removeFirst()
-        }
-    }
-
-    private func runLoop() async {
-        while !Task.isCancelled {
-            guard let candidate = peekNext() else {
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    if Task.isCancelled || peekNext() != nil {
-                        continuation.resume()
-                    } else {
-                        wakeupContinuation = continuation
-                    }
-                }
-                continue
-            }
-
-            let waitMs = computeWaitMs(for: candidate)
-            if waitMs > 0 {
-                try? await Task.sleep(for: .milliseconds(waitMs))
-                // 醒来后重新按 HIGH > NORMAL > LOW 优先级 peek，防止 LOW 包阻塞新到达的 HIGH 聊天包
-                continue
-            }
-
-            guard let next = popNext(priority: candidate.priority) else {
-                continue
-            }
-            if Task.isCancelled { break }
-            transmit(next.data)
-            let now = clockMs()
-            recentWindow.append((tsMs: now, size: next.data.count))
-            if next.priority == .low {
-                lastLowSendMs = now
-            }
         }
     }
 
@@ -162,21 +179,14 @@ public actor DataChannelSender {
         }
         let usedBytes = recentWindow.reduce(0) { $0 + $1.size }
         let usedPackets = recentWindow.count
-        let lowDelay: Int64 = if item.priority == .low, let lastLow = lastLowSendMs {
-            max(0, lowPrioritySpacingMs - max(0, now - lastLow))
-        } else {
-            0
-        }
         let overBytes = usedBytes + item.data.count > maxBytesPerSec
         let overCount = usedPackets + 1 > maxPacketsPerSec
-        if !overBytes && !overCount && lowDelay == 0 {
+        if !overBytes && !overCount {
             return 0
         }
-        let windowWait: Int64 = if (overBytes || overCount), let first = recentWindow.first {
-            max(10, 1000 - max(0, now - first.tsMs))
-        } else {
-            0
+        if let first = recentWindow.first {
+            return max(10, 1000 - max(0, now - first.tsMs))
         }
-        return max(10, max(windowWait, lowDelay))
+        return 10
     }
 }

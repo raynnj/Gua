@@ -318,27 +318,34 @@ public:
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         com_initialized_ = SUCCEEDED(hr);
 
-        auto fail = [this]() -> bool {
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        ComPtr<IMMDevice> device;
+        WAVEFORMATEX* mix = nullptr;
+
+        auto fail = [this, &enumerator, &device, &mix]() -> bool {
+            if (mix) {
+                CoTaskMemFree(mix);
+                mix = nullptr;
+            }
+            device.Reset();
+            enumerator.Reset();
             Shutdown();
             has_init_failed_ = true;
             last_init_fail_time_ = std::chrono::steady_clock::now();
             return false;
         };
 
-        ComPtr<IMMDeviceEnumerator> enumerator;
         hr = CoCreateInstance(
             __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
             __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.GetAddressOf()));
         if (FAILED(hr)) return fail();
 
-        ComPtr<IMMDevice> device;
         hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.GetAddressOf());
         if (FAILED(hr)) return fail();
 
         hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client_.GetAddressOf()));
         if (FAILED(hr)) return fail();
 
-        WAVEFORMATEX* mix = nullptr;
         hr = client_->GetMixFormat(&mix);
         if (FAILED(hr) || !mix) return fail();
 
@@ -350,7 +357,6 @@ public:
                 static_cast<unsigned>(mix->wBitsPerSample),
                 static_cast<unsigned>(mix->nChannels),
                 static_cast<unsigned>(mix->nSamplesPerSec));
-            CoTaskMemFree(mix);
             return fail();
         }
 
@@ -362,6 +368,7 @@ public:
         constexpr REFERENCE_TIME hns_buffer = 1000000;
         hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns_buffer, 0, mix, nullptr);
         CoTaskMemFree(mix);
+        mix = nullptr;
         if (FAILED(hr)) return fail();
 
         hr = client_->GetBufferSize(&buffer_frames_);
@@ -372,6 +379,9 @@ public:
 
         hr = client_->Start();
         if (FAILED(hr)) return fail();
+
+        device.Reset();
+        enumerator.Reset();
 
         input_sample_rate_ = sample_rate > 0 ? sample_rate : 48000;
         input_channels_ = channels > 0 ? channels : 2;
@@ -521,6 +531,9 @@ public:
     // 必须在 XAML UI 线程调用
     bool AttachPanel(void* panel_unknown) {
         std::lock_guard<std::mutex> lock(mu_);
+        if (panel_ && !panel_unknown) {
+            panel_->SetSwapChain(nullptr);
+        }
         panel_.Reset();
         if (!panel_unknown) return true;
 
@@ -555,10 +568,15 @@ public:
     }
 
     void SetTargetLogicalSize(int dip_w, int dip_h) {
-        std::lock_guard<std::mutex> lock(mu_);
-        target_dip_w_ = std::max(2, dip_w);
-        target_dip_h_ = std::max(2, dip_h);
-        ApplyMatrixTransformUnlocked();
+        // 使用原子字段保存逻辑尺寸，避免 UI 线程在窗口缩放时与 60fps PresentBgra 争抢 mu_
+        target_dip_w_.store(std::max(2, dip_w), std::memory_order_relaxed);
+        target_dip_h_.store(std::max(2, dip_h), std::memory_order_relaxed);
+        matrix_dirty_.store(true, std::memory_order_release);
+
+        std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+        if (lock.owns_lock()) {
+            ApplyMatrixTransformUnlocked();
+        }
     }
 
     bool PresentBgra(const uint8_t* bgra_data, int stride, int width, int height, bool& out_reattach_needed) {
@@ -571,6 +589,10 @@ public:
         }
         if (!EnsureStagingTextureUnlocked(width, height)) {
             return false;
+        }
+
+        if (matrix_dirty_.load(std::memory_order_acquire)) {
+            ApplyMatrixTransformUnlocked();
         }
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -643,7 +665,9 @@ public:
             logged_first_present_ = true;
             LiveDiagLogger::Log(
                 "[presenter] First frame presented OK (%dx%d, targetDip=%dx%d)",
-                width, height, target_dip_w_, target_dip_h_);
+                width, height,
+                target_dip_w_.load(std::memory_order_relaxed),
+                target_dip_h_.load(std::memory_order_relaxed));
         }
         return true;
     }
@@ -812,15 +836,19 @@ private:
 
     void ApplyMatrixTransformUnlocked() {
         if (!swap_chain_ || width_ <= 0 || height_ <= 0) return;
+        matrix_dirty_.exchange(false, std::memory_order_acq_rel);
+        const int dip_w = target_dip_w_.load(std::memory_order_relaxed);
+        const int dip_h = target_dip_h_.load(std::memory_order_relaxed);
+
         ComPtr<IDXGISwapChain2> sc2;
         if (FAILED(swap_chain_.As(&sc2)) || !sc2) return;
 
         // WinUI 3 SwapChainPanel 已由 DirectComposition 按 DPI 缩放，
         // 此处矩阵将 SwapChain 像素缓冲映射到逻辑 DIP 尺寸，避免高 DPI 下二次放大裁切
         DXGI_MATRIX_3X2_F m{};
-        if (target_dip_w_ > 0 && target_dip_h_ > 0) {
-            m._11 = static_cast<float>(target_dip_w_) / static_cast<float>(width_);
-            m._22 = static_cast<float>(target_dip_h_) / static_cast<float>(height_);
+        if (dip_w > 0 && dip_h > 0) {
+            m._11 = static_cast<float>(dip_w) / static_cast<float>(width_);
+            m._22 = static_cast<float>(dip_h) / static_cast<float>(height_);
         } else {
             m._11 = 1.0f;
             m._22 = 1.0f;
@@ -838,8 +866,9 @@ private:
     int height_{0};
     int staging_w_{0};
     int staging_h_{0};
-    int target_dip_w_{0};
-    int target_dip_h_{0};
+    std::atomic<int> target_dip_w_{0};
+    std::atomic<int> target_dip_h_{0};
+    std::atomic<bool> matrix_dirty_{false};
     bool logged_first_present_{false};
     bool logged_present_err_{false};
 };
@@ -856,7 +885,10 @@ public:
     }
 
     ~GuaRtsPlayer() {
-        Stop();
+        {
+            std::lock_guard<std::mutex> lock(lifecycle_mu_);
+            StopLocked(/*notify_idle=*/false);
+        }
 #ifdef _WIN32
         presenter_.Shutdown();
         if (rts_module_) {
@@ -889,8 +921,12 @@ public:
 
     int32_t Start(const char* artc_url, float volume, bool muted) {
         std::lock_guard<std::mutex> lock(lifecycle_mu_);
-        StopLocked();
-        if (!artc_url || artc_url[0] == '\0') return -1;
+        // 切流时不触发 StateIdle，避免冲掉新流加载状态
+        StopLocked(/*notify_idle=*/false);
+        if (!artc_url || artc_url[0] == '\0') {
+            NotifyState(StateIdle, "");
+            return -1;
+        }
 
         volume_.store(std::clamp(volume, 0.0f, 1.0f));
         muted_.store(muted);
@@ -908,14 +944,14 @@ public:
 
     int32_t Stop() {
         std::lock_guard<std::mutex> lock(lifecycle_mu_);
-        return StopLocked();
+        return StopLocked(/*notify_idle=*/true);
     }
 
     void SetVolume(float volume) { volume_.store(std::clamp(volume, 0.0f, 1.0f)); }
     void SetMuted(bool muted) { muted_.store(muted); }
 
 private:
-    int32_t StopLocked() {
+    int32_t StopLocked(bool notify_idle) {
         stop_requested_.store(true);
         if (worker_.joinable()) {
             worker_.join();
@@ -923,7 +959,9 @@ private:
 #ifdef _WIN32
         presenter_.Clear();
 #endif
-        NotifyState(StateIdle, "");
+        if (notify_idle) {
+            NotifyState(StateIdle, "");
+        }
         return 0;
     }
 
@@ -1165,7 +1203,9 @@ private:
 #ifdef _WIN32
             LiveDiagLogger::Log("[rts] open failed");
 #endif
-            NotifyState(StateError, "直播画面连接失败");
+            if (!stop_requested_.load()) {
+                NotifyState(StateError, "直播画面连接失败");
+            }
             return;
         }
 

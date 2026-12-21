@@ -36,7 +36,6 @@ targets:
         buildPhase: resources
     dependencies:
       - package: GuaCore
-      - sdk: libsqlite3.tbd
       - sdk: AVFoundation.framework
       - sdk: AudioToolbox.framework
       - sdk: VideoToolbox.framework
@@ -87,7 +86,6 @@ targets:
       - framework: Generated/MacFrameworks/AliRTCSdk.framework
         embed: true
         codeSign: true
-      - sdk: libsqlite3.tbd
       - sdk: AVFoundation.framework
       - sdk: WebKit.framework
       - sdk: AudioToolbox.framework

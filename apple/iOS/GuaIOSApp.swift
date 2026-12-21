@@ -25,11 +25,12 @@ struct GuaIOSApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack(alignment: .bottom) {
-                if viewModel.currentRoomCode == nil {
+                if viewModel.lifecycleState == .idle || viewModel.lifecycleState == .entering {
                     IOSJoinScreen(
                         nickname: viewModel.profile.nickname,
                         avatarId: viewModel.profile.avatarId,
                         joinMicEnabled: viewModel.profile.joinMicEnabled,
+                        isEntering: viewModel.lifecycleState == .entering,
                         onNicknameChange: { viewModel.updateNickname($0) },
                         onAvatarSelect: { viewModel.updateAvatarId($0) },
                         onJoinMicToggle: { viewModel.updateJoinMicEnabled($0) },
@@ -47,7 +48,7 @@ struct GuaIOSApp: App {
             .preferredColorScheme(.dark)
             .onAppear {
                 appDelegate.onWillTerminate = { [viewModel] in
-                    viewModel.leaveRoom()
+                    viewModel.leaveRoomOnTerminate()
                 }
                 PlatformUtils.sweepStaleUploadTempFiles()
             }

@@ -595,9 +595,9 @@ public final class OssUploader: Sendable {
         } catch {
             if Self.isCancellationError(error) {
                 checkpointStore.remove(fingerprint)
-                await Task.detached {
+                Task.detached(priority: .utility) { [self] in
                     await self.abortMultipart(objectKey: objectKey, uploadId: uploadId)
-                }.value
+                }
                 throw CancellationError()
             }
             throw error
@@ -777,6 +777,7 @@ public final class OssUploader: Sendable {
         guard let url = URL(string: "\(buildObjectUrl(objectKey))?\(subResource)") else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "DELETE"
+        request.timeoutInterval = 5
         request.setValue(gmtDate, forHTTPHeaderField: "Date")
         request.setValue(auth, forHTTPHeaderField: "Authorization")
         _ = try? await session.data(for: request)

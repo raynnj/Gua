@@ -22,11 +22,12 @@ struct GuaMacApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack(alignment: .bottom) {
-                if viewModel.currentRoomCode == nil {
+                if viewModel.lifecycleState == .idle || viewModel.lifecycleState == .entering {
                     MacJoinScreen(
                         nickname: viewModel.profile.nickname,
                         avatarId: viewModel.profile.avatarId,
                         joinMicEnabled: viewModel.profile.joinMicEnabled,
+                        isEntering: viewModel.lifecycleState == .entering,
                         onNicknameChange: { viewModel.updateNickname($0) },
                         onAvatarSelect: { viewModel.updateAvatarId($0) },
                         onJoinMicToggle: { viewModel.updateJoinMicEnabled($0) },
@@ -46,7 +47,7 @@ struct GuaMacApp: App {
             .navigationTitle(viewModel.currentRoomCode.map { "Gua · \($0)" } ?? "Gua")
             .onAppear {
                 appDelegate.onWillTerminate = { [viewModel] in
-                    viewModel.leaveRoom()
+                    viewModel.leaveRoomOnTerminate()
                 }
                 PlatformUtils.sweepStaleUploadTempFiles()
             }
@@ -58,13 +59,13 @@ struct GuaMacApp: App {
                     viewModel.toggleMic()
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
-                .disabled(viewModel.currentRoomCode == nil)
+                .disabled(viewModel.lifecycleState != .inRoom)
 
                 Button(viewModel.deafened ? "恢复收听语音" : "闭耳（静音房内语音）") {
                     viewModel.toggleDeafen()
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
-                .disabled(viewModel.currentRoomCode == nil)
+                .disabled(viewModel.lifecycleState != .inRoom)
 
                 Divider()
 
@@ -72,7 +73,7 @@ struct GuaMacApp: App {
                     viewModel.leaveRoom()
                 }
                 .keyboardShortcut("w", modifiers: [.command, .shift])
-                .disabled(viewModel.currentRoomCode == nil)
+                .disabled(viewModel.lifecycleState != .inRoom)
             }
         }
     }

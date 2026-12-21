@@ -13,7 +13,6 @@ sealed interface TextSegment {
 object MessageValidator {
     const val MAX_TEXT_UTF8_BYTES = 680
     const val MAX_PACKET_BYTES = 900
-    const val SYNC_BATCH_MAX_BYTES = 880
 
     val EMOJI_REGEX = Regex("::([a-zA-Z0-9_-]{1,24})::")
     private val SINGLE_EMOJI_REGEX = Regex("^::([a-zA-Z0-9_-]{1,24})::$")

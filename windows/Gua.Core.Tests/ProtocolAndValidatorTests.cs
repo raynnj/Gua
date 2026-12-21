@@ -48,15 +48,8 @@ public sealed class ProtocolAndValidatorTests
                     Assert.NotNull(c);
                     Assert.False(string.IsNullOrWhiteSpace(c.Id));
                     break;
-                case PacketKinds.SyncReq:
-                    var req = codec.DecodePayload<SyncReqData>(packet.D);
-                    Assert.NotNull(req);
-                    Assert.Equal("u_8f3a", req.TargetUid);
-                    break;
-                case PacketKinds.SyncRes:
-                    var res = codec.DecodePayload<SyncResData>(packet.D);
-                    Assert.NotNull(res);
-                    Assert.Single(res.Items);
+                default:
+                    Assert.Fail($"Unexpected fixture packet kind: {packet.K}");
                     break;
             }
 

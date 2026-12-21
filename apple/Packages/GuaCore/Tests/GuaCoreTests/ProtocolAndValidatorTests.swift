@@ -296,6 +296,46 @@ final class ProtocolAndValidatorTests: XCTestCase {
         XCTAssertEqual(zeroed.w, 0)
         XCTAssertEqual(zeroed.h, 0)
         XCTAssertEqual(zeroed.dur, 0)
+
+        // 5) ChatItem direct JSONValue decoding for text and file bodies
+        let textItem = ChatItem(
+            id: "t1",
+            uid: "u1",
+            ts: 123,
+            name: "测试",
+            avatar: 2,
+            type: ChatTypes.text,
+            body: ["text": .string("你好::heart::")]
+        )
+        XCTAssertEqual(textItem.decodeTextBody(), TextBody(text: "你好::heart::"))
+
+        let fileItem = ChatItem(
+            id: "f1",
+            uid: "u1",
+            ts: 124,
+            name: "测试",
+            avatar: 2,
+            type: ChatTypes.file,
+            body: [
+                "kind": .string("image"),
+                "url": .string("https://example.com/a.webp"),
+                "fileName": .string("a.webp"),
+                "mime": .null,
+                "size": .int(2048),
+                "w": .int(1920),
+                "h": .int(1080),
+                "dur": .null
+            ]
+        )
+        let decodedFile = try XCTUnwrap(fileItem.decodeFileBody())
+        XCTAssertEqual(decodedFile.kind, FileKinds.image)
+        XCTAssertEqual(decodedFile.url, "https://example.com/a.webp")
+        XCTAssertEqual(decodedFile.fileName, "a.webp")
+        XCTAssertNil(decodedFile.mime)
+        XCTAssertEqual(decodedFile.size, 2048)
+        XCTAssertEqual(decodedFile.w, 1920)
+        XCTAssertEqual(decodedFile.h, 1080)
+        XCTAssertNil(decodedFile.dur)
     }
 
     private func resolveSharedDir() throws -> URL {

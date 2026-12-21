@@ -7,44 +7,60 @@ import com.aliyun.player.AliPlayer
 import com.aliyun.player.AliPlayerFactory
 import com.aliyun.player.IPlayer
 import com.aliyun.player.source.UrlSource
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 阿里云 RTS 超低延时播放器封装：
- * - 低缓冲配置支持 artc:// 亚秒级拉流
+ * - 所有原生 AliPlayer 创建、起播、停播与销毁均在单线程后台调度器上串行执行（绝不阻塞主线程）
+ * - 低缓冲配置支持 artc:// 亚秒级拉流，依赖 isAutoPlay = true 自动起播，避免 onPrepared 与 stop() 竞态
  * - 不主动申请独占 AUDIOFOCUS_GAIN，与 ARTC 同走 STREAM_MUSIC 通道混音
  * - 独立软件音量 setVolume，互不干扰队友语音音量
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class AliRtsLivePlayer(
     context: Context
 ) : LiveStreamPlayer {
 
-    private var attachedSurface: Surface? = null
+    private val appContext: Context = context.applicationContext
+    private val playerDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val controlScope = CoroutineScope(SupervisorJob() + playerDispatcher)
+
+    private var player: AliPlayer? = null
+    @Volatile private var attachedSurface: Surface? = null
     @Volatile private var listener: LiveStreamListener? = null
+    @Volatile private var released: Boolean = false
 
-    private val player: AliPlayer = AliPlayerFactory.createAliPlayer(context.applicationContext).apply {
-        val config = config
-        config.mMaxDelayTime = 1000
-        config.mHighBufferDuration = 10
-        config.mStartBufferDuration = 10
-        this.config = config
-        scaleMode = IPlayer.ScaleMode.SCALE_ASPECT_FIT
-        isAutoPlay = true
+    private fun ensurePlayer(): AliPlayer {
+        player?.let { return it }
+        val created = AliPlayerFactory.createAliPlayer(appContext).apply {
+            val cfg = config
+            cfg.mMaxDelayTime = 1000
+            cfg.mHighBufferDuration = 10
+            cfg.mStartBufferDuration = 10
+            config = cfg
+            scaleMode = IPlayer.ScaleMode.SCALE_ASPECT_FIT
+            isAutoPlay = true
 
-        setOnPreparedListener {
-            Log.i(TAG, "onPrepared -> start()")
-            start()
+            setOnRenderingStartListener {
+                Log.i(TAG, "onRenderingStart")
+                listener?.onPlaybackStarted()
+            }
+            setOnVideoSizeChangedListener { width, height ->
+                Log.i(TAG, "onVideoSizeChanged ${width}x${height}")
+            }
+            setOnErrorListener { errorInfo ->
+                Log.e(TAG, "onError code=${errorInfo.code} msg=${errorInfo.msg}")
+                listener?.onPlaybackError()
+            }
         }
-        setOnRenderingStartListener {
-            Log.i(TAG, "onRenderingStart")
-            listener?.onPlaybackStarted()
-        }
-        setOnVideoSizeChangedListener { width, height ->
-            Log.i(TAG, "onVideoSizeChanged ${width}x${height}")
-        }
-        setOnErrorListener { errorInfo ->
-            Log.e(TAG, "onError code=${errorInfo.code} msg=${errorInfo.msg}")
-            listener?.onPlaybackError()
-        }
+        player = created
+        return created
     }
 
     override fun setListener(listener: LiveStreamListener?) {
@@ -53,51 +69,84 @@ class AliRtsLivePlayer(
 
     override fun attachSurface(surface: Surface?) {
         attachedSurface = surface
-        player.setSurface(surface)
-        if (surface != null) {
-            player.surfaceChanged()
+        controlScope.launch {
+            if (released) return@launch
+            val p = player ?: return@launch
+            runCatching {
+                p.setSurface(surface)
+                if (surface != null) {
+                    p.surfaceChanged()
+                }
+            }
         }
     }
 
     override fun onSurfaceChanged() {
-        if (attachedSurface != null) {
-            player.surfaceChanged()
+        controlScope.launch {
+            if (released || attachedSurface == null) return@launch
+            runCatching { player?.surfaceChanged() }
         }
     }
 
     override fun start(url: String, volume: Float, muted: Boolean) {
-        Log.i(TAG, "start url=${sanitizeUrl(url)} vol=$volume muted=$muted hasSurface=${attachedSurface != null}")
-        player.stop()
-        player.volume = volume.coerceIn(0f, 1.5f)
-        player.isMute = muted
-        attachedSurface?.let { player.setSurface(it) }
-        val source = UrlSource().apply { uri = url }
-        player.setDataSource(source)
-        player.prepare()
+        val clampedVol = volume.coerceIn(0f, 1.5f)
+        controlScope.launch {
+            if (released) return@launch
+            val surface = attachedSurface
+            Log.i(TAG, "start url=${sanitizeUrl(url)} vol=$clampedVol muted=$muted hasSurface=${surface != null}")
+            runCatching {
+                val p = ensurePlayer()
+                p.stop()
+                p.volume = clampedVol
+                p.isMute = muted
+                surface?.let { p.setSurface(it) }
+                val source = UrlSource().apply { uri = url }
+                p.setDataSource(source)
+                p.prepare()
+            }.onFailure { err ->
+                Log.e(TAG, "start failed", err)
+                listener?.onPlaybackError()
+            }
+        }
     }
 
     override fun stop() {
-        player.stop()
+        controlScope.launch {
+            runCatching { player?.stop() }
+        }
     }
 
     override fun setVolume(volume: Float) {
-        player.volume = volume.coerceIn(0f, 1.5f)
+        val clampedVol = volume.coerceIn(0f, 1.5f)
+        controlScope.launch {
+            if (released) return@launch
+            runCatching { player?.volume = clampedVol }
+        }
     }
 
     override fun setMuted(muted: Boolean) {
-        player.isMute = muted
+        controlScope.launch {
+            runCatching { player?.isMute = muted }
+        }
     }
 
-    override fun release() {
+    override suspend fun release() {
+        released = true
         listener = null
         attachedSurface = null
-        player.setOnPreparedListener(null)
-        player.setOnRenderingStartListener(null)
-        player.setOnVideoSizeChangedListener(null)
-        player.setOnErrorListener(null)
-        player.stop()
-        player.setSurface(null)
-        player.release()
+        withContext(NonCancellable + playerDispatcher) {
+            val p = player
+            player = null
+            p?.apply {
+                runCatching { isMute = true }
+                runCatching { setOnRenderingStartListener(null) }
+                runCatching { setOnVideoSizeChangedListener(null) }
+                runCatching { setOnErrorListener(null) }
+                runCatching { stop() }
+                runCatching { setSurface(null) }
+                runCatching { release() }
+            }
+        }
     }
 
     private companion object {

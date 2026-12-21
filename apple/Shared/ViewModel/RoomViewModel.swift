@@ -19,6 +19,13 @@ public struct BroadcastCredentials: Sendable, Equatable {
     }
 }
 
+public enum RoomLifecycleState: Equatable, Sendable {
+    case idle
+    case entering
+    case inRoom
+    case leaving
+}
+
 public enum VoiceConnectionState: Sendable, Equatable {
     case connecting
     case reconnecting(Int)
@@ -30,9 +37,11 @@ public enum VoiceConnectionState: Sendable, Equatable {
 @Observable
 public final class RoomViewModel {
     private static let maxVoiceRetries = 3
+    private static let reconnectHostGraceSeconds: TimeInterval = 6.0
 
     // MARK: - Published UI state
     public var profile: UserProfile
+    public var lifecycleState: RoomLifecycleState = .idle
     public var currentRoomCode: String?
     public var voiceConnectionState: VoiceConnectionState = .connecting
     public var micEnabled: Bool = true
@@ -58,39 +67,51 @@ public final class RoomViewModel {
     // MARK: - Internal dependencies & non-UI state
     @ObservationIgnored private let config: CloudConfig
     @ObservationIgnored private let prefs: UserPrefsStore
-    @ObservationIgnored private let messageStore: MessageStore
     @ObservationIgnored private let ossUploader: OssUploader
     @ObservationIgnored private let codec = JsonPacketCodec()
+    @ObservationIgnored private let rtcEngine: any RtcVoiceEngine
 
-    @ObservationIgnored private var rtcEngine: (any RtcVoiceEngine)?
     @ObservationIgnored private var livePlayer: (any LiveStreamPlayer)?
     @ObservationIgnored private var sender: DataChannelSender?
     @ObservationIgnored private var syncEngine: RoomSyncEngine?
     @ObservationIgnored private var rtcListenerBridge: RtcListenerBridge?
 
     @ObservationIgnored private var peersSnapshot: [String: PeerState] = [:]
-    @ObservationIgnored private var uploadTask: Task<Void, Never>?
+    @ObservationIgnored private var lastPeersRevision: UInt64 = 0
+    @ObservationIgnored private var suppressHostEndReconcileUntil: Date?
+    @ObservationIgnored private var signedUrlCache: [String: (window: Int64, url: String)] = [:]
+
+    @ObservationIgnored private var enterTask: Task<Void, Never>?
+    @ObservationIgnored private var leaveTask: Task<Void, Never>?
+    @ObservationIgnored private var connectTask: Task<Void, Never>?
     @ObservationIgnored private var voiceRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var rtcEventTask: Task<Void, Never>?
+    @ObservationIgnored private var uploadTask: Task<Void, Never>?
+    @ObservationIgnored private var importTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var danmakuTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var nicknameSaveTask: Task<Void, Never>?
     @ObservationIgnored private var liveVolumeSaveTask: Task<Void, Never>?
     @ObservationIgnored private var voiceVolumeSaveTask: Task<Void, Never>?
+
     @ObservationIgnored private var joinedAtMs: Int64 = 0
-    @ObservationIgnored private var initialSyncBaselineTs: Int64?
     @ObservationIgnored private weak var currentLiveView: PlatformView?
-    @ObservationIgnored private var roomSessionSeq: Int = 0
+    @ObservationIgnored public private(set) var roomSessionSeq: Int = 0
+    @ObservationIgnored private var voiceSessionSeq: Int = 0
+    @ObservationIgnored private var uploadSeq: Int = 0
 
     public init(
         config: CloudConfig = CloudConfigLoader.load(),
-        prefs: UserPrefsStore = UserPrefsStore(),
-        messageStore: MessageStore = MessageStore()
+        prefs: UserPrefsStore = UserPrefsStore()
     ) {
         self.config = config
         self.prefs = prefs
-        self.messageStore = messageStore
         self.ossUploader = OssUploader(
             config: config,
             checkpointStore: UserDefaultsCheckpointStore()
         )
+        self.rtcEngine = config.isArtcConfigured
+            ? AliRtcVoiceEngine()
+            : NoOpRtcVoiceEngine()
         let loaded = prefs.loadProfile()
         self.profile = loaded
         self.liveMuted = loaded.liveVolume <= 0
@@ -140,6 +161,8 @@ public final class RoomViewModel {
     }
 
     public func enterRoom(_ roomCode: String) {
+        guard lifecycleState == .idle else { return }
+
         let cleanRoom = String(
             roomCode
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -158,13 +181,18 @@ public final class RoomViewModel {
         }
         prefs.updateNickname(normalizedNick)
 
-        if currentRoomCode != nil || rtcEngine != nil || syncEngine != nil {
-            leaveRoom()
-        }
+        lifecycleState = .entering
         roomSessionSeq += 1
+        voiceSessionSeq += 1
+        uploadSeq += 1
         let sessionSeq = roomSessionSeq
 
-        currentRoomCode = cleanRoom
+        // 清理残留上传与会话状态
+        uploadTask?.cancel()
+        uploadTask = nil
+        cancelAllImportTasks()
+        cancelAllDanmakuTasks()
+
         voiceConnectionState = .connecting
         deafened = false
         localSpeaking = false
@@ -173,116 +201,234 @@ public final class RoomViewModel {
         watchingHostName = ""
         liveMuted = profile.liveVolume <= 0
         isLandscapeFullscreen = false
+        uploadingFile = false
+        uploadProgress = nil
         danmakuQueue = []
         peersSnapshot = [:]
+        lastPeersRevision = 0
+        suppressHostEndReconcileUntil = nil
+        signedUrlCache.removeAll(keepingCapacity: true)
+        members = []
         messages = []
-        initialSyncBaselineTs = nil
 
-        Task { @MainActor in
+        enterTask?.cancel()
+        enterTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             let micGranted = await PlatformUtils.requestMicrophonePermission()
-            guard roomSessionSeq == sessionSeq, currentRoomCode == cleanRoom else { return }
-            if !micGranted && profile.joinMicEnabled {
-                toastMessage = "未获得麦克风权限，已自动静音进房"
+            guard !Task.isCancelled,
+                  self.roomSessionSeq == sessionSeq,
+                  self.lifecycleState == .entering else { return }
+
+            if !micGranted && self.profile.joinMicEnabled {
+                self.toastMessage = "未获得麦克风权限，已自动静音进房"
             }
 
-            let uid = prefs.ensureUid()
-            profile.uid = uid
-            let initialMic = profile.joinMicEnabled && micGranted
-            micEnabled = initialMic
-            joinedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let uid = self.prefs.ensureUid()
+            self.profile.uid = uid
+            let initialMic = self.profile.joinMicEnabled && micGranted
+            self.micEnabled = initialMic
+            self.joinedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
 
-            // 进房时一次性加载本地历史并快照基线时间戳（早于任何实时 chat 到达）
-            let initialHistory = await messageStore.fetchAll(roomCode: cleanRoom)
-            guard roomSessionSeq == sessionSeq, currentRoomCode == cleanRoom else { return }
-            messages = Self.mergeMessagesInOrder(existing: messages, incoming: initialHistory)
-            initialSyncBaselineTs = initialHistory.last?.ts
+            self.currentRoomCode = cleanRoom
+            self.voiceConnectionState = .connecting
+            self.lifecycleState = .inRoom
+            self.enterTask = nil
+            self.refreshMembersUi()
 
-            refreshMembersUi()
-            await connectVoiceSession(roomCode: cleanRoom, sessionSeq: sessionSeq, attempt: 0)
+            self.startVoiceConnectTask(
+                roomCode: cleanRoom,
+                sessionSeq: sessionSeq,
+                attempt: 0,
+                isReconnect: false
+            )
         }
     }
 
     public func reconnectVoice() {
-        guard let roomCode = currentRoomCode else { return }
-        voiceRetryTask?.cancel()
-        voiceRetryTask = nil
+        guard lifecycleState == .inRoom, let roomCode = currentRoomCode else { return }
         let sessionSeq = roomSessionSeq
-        initialSyncBaselineTs = messages.last?.ts
         joinedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-        Task { @MainActor [weak self] in
-            guard let self, self.roomSessionSeq == sessionSeq, self.currentRoomCode == roomCode else { return }
-            await self.connectVoiceSession(roomCode: roomCode, sessionSeq: sessionSeq, attempt: 0)
-        }
+        startVoiceConnectTask(
+            roomCode: roomCode,
+            sessionSeq: sessionSeq,
+            attempt: 0,
+            isReconnect: true
+        )
     }
 
     public func leaveRoom() {
+        guard lifecycleState == .inRoom else { return }
+        lifecycleState = .leaving
         roomSessionSeq += 1
+        voiceSessionSeq += 1
+        uploadSeq += 1
+
         flushPendingPrefSaves()
+
+        enterTask?.cancel()
+        enterTask = nil
+        connectTask?.cancel()
+        connectTask = nil
+        voiceRetryTask?.cancel()
+        voiceRetryTask = nil
+        rtcEventTask?.cancel()
+        rtcEventTask = nil
+        uploadTask?.cancel()
+        uploadTask = nil
+        cancelAllImportTasks()
+        cancelAllDanmakuTasks()
+
+        // 点击退出立即静音并停播直播，防止清理期间残留声音
+        livePlayer?.setMuted(true)
         stopWatchingLive()
         OrientationManager.shared.setLandscape(false)
 
-        teardownVoiceSessionOnly(refreshUi: false)
+        let oldSync = syncEngine
+        syncEngine = nil
+        let oldSender = sender
+        sender = nil
+        let oldBridge = rtcListenerBridge
+        rtcListenerBridge = nil
+        oldBridge?.finish()
 
+        let oldLivePlayer = livePlayer
+        livePlayer = nil
+
+        leaveTask?.cancel()
+        leaveTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // 严格按序清理：sync.stop -> sender.stop -> rtcEngine.leaveRoom -> livePlayer.releasePlayer
+            await oldSync?.stop(notifyPeers: false)
+            await oldSender?.stop()
+            await self.rtcEngine.leaveRoom()
+            oldLivePlayer?.releasePlayer()
+
+            self.currentRoomCode = nil
+            self.voiceConnectionState = .connecting
+            self.isBroadcastingLive = false
+            self.watchingStream = nil
+            self.watchingHostName = ""
+            self.isLandscapeFullscreen = false
+            self.uploadingFile = false
+            self.uploadProgress = nil
+            self.localSpeaking = false
+            self.deafened = false
+            self.lastPeersRevision = 0
+            self.suppressHostEndReconcileUntil = nil
+            self.signedUrlCache.removeAll()
+            self.peersSnapshot = [:]
+            self.members = []
+            self.messages = []
+            self.danmakuQueue = []
+            self.leaveTask = nil
+            self.lifecycleState = .idle
+        }
+    }
+
+    /// 供 applicationWillTerminate 调用的终态清理：立即停止任务并同步销毁全局 AliRtcEngine 单例。
+    public func leaveRoomOnTerminate() {
+        roomSessionSeq += 1
+        voiceSessionSeq += 1
+        uploadSeq += 1
+        flushPendingPrefSaves()
+
+        enterTask?.cancel()
+        enterTask = nil
+        connectTask?.cancel()
+        connectTask = nil
+        voiceRetryTask?.cancel()
+        voiceRetryTask = nil
+        rtcEventTask?.cancel()
+        rtcEventTask = nil
+        uploadTask?.cancel()
+        uploadTask = nil
+        leaveTask?.cancel()
+        leaveTask = nil
+        cancelAllImportTasks()
+        cancelAllDanmakuTasks()
+
+        livePlayer?.setMuted(true)
         livePlayer?.releasePlayer()
         livePlayer = nil
 
-        uploadTask?.cancel()
-        uploadTask = nil
+        let oldSync = syncEngine
+        syncEngine = nil
+        let oldSender = sender
+        sender = nil
+        let oldBridge = rtcListenerBridge
+        rtcListenerBridge = nil
+        oldBridge?.finish()
+
+        Task.detached {
+            await oldSync?.stop(notifyPeers: false)
+            await oldSender?.stop()
+        }
+
+        // 在串行队列内同步 leaveChannel + destroy，避免进程退出后空跑计费
+        rtcEngine.releaseEngineSync()
 
         currentRoomCode = nil
-        voiceConnectionState = .connecting
-        isBroadcastingLive = false
-        watchingStream = nil
-        watchingHostName = ""
-        isLandscapeFullscreen = false
-        uploadingFile = false
-        uploadProgress = nil
-        initialSyncBaselineTs = nil
         peersSnapshot = [:]
         members = []
         messages = []
         danmakuQueue = []
+        lifecycleState = .idle
     }
 
     public func toggleMic() {
+        guard lifecycleState == .inRoom else { return }
         micEnabled.toggle()
-        rtcEngine?.setMicMuted(!micEnabled)
+        rtcEngine.setMicMuted(!micEnabled)
         refreshMembersUi()
     }
 
     public func toggleDeafen() {
+        guard lifecycleState == .inRoom else { return }
         deafened.toggle()
-        rtcEngine?.setDeafened(deafened)
+        rtcEngine.setDeafened(deafened)
     }
 
     public func refreshAudioDevices() {
-        guard let rtc = rtcEngine else { return }
-        audioInputDevices = rtc.listAudioInputDevices()
-        audioOutputDevices = rtc.listAudioOutputDevices()
-        selectedAudioInputId = rtc.currentAudioInputDeviceId()
-        selectedAudioOutputId = rtc.currentAudioOutputDeviceId()
+        guard lifecycleState == .inRoom else { return }
+        let sessionSeq = roomSessionSeq
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let inputs = await self.rtcEngine.listAudioInputDevices()
+            let outputs = await self.rtcEngine.listAudioOutputDevices()
+            let selectedIn = await self.rtcEngine.currentAudioInputDeviceId()
+            let selectedOut = await self.rtcEngine.currentAudioOutputDeviceId()
+            guard self.roomSessionSeq == sessionSeq, self.lifecycleState == .inRoom else { return }
+            self.audioInputDevices = inputs
+            self.audioOutputDevices = outputs
+            self.selectedAudioInputId = selectedIn
+            self.selectedAudioOutputId = selectedOut
+        }
     }
 
     public func selectAudioInput(id: String) {
-        rtcEngine?.selectAudioInputDevice(id: id)
+        guard lifecycleState == .inRoom else { return }
+        rtcEngine.selectAudioInputDevice(id: id)
         selectedAudioInputId = id
     }
 
     public func selectAudioOutput(id: String) {
-        rtcEngine?.selectAudioOutputDevice(id: id)
+        guard lifecycleState == .inRoom else { return }
+        rtcEngine.selectAudioOutputDevice(id: id)
         selectedAudioOutputId = id
     }
 
     public func toggleMyLiveBroadcast() {
+        guard lifecycleState == .inRoom else { return }
         isBroadcastingLive.toggle()
         reconcileWatchingHost()
         refreshMembersUi()
     }
 
     public func watchStreamer(_ member: VoiceMemberUi) {
-        guard let stream = member.liveStream else { return }
+        guard lifecycleState == .inRoom, let stream = member.liveStream else { return }
         watchingStream = stream
         watchingHostName = member.name
+        suppressHostEndReconcileUntil = nil
         startLivePlayback(streamName: stream)
     }
 
@@ -290,6 +436,8 @@ public final class RoomViewModel {
         livePlayer?.stop()
         watchingStream = nil
         watchingHostName = ""
+        suppressHostEndReconcileUntil = nil
+        cancelAllDanmakuTasks()
         danmakuQueue = []
         if isLandscapeFullscreen {
             isLandscapeFullscreen = false
@@ -312,6 +460,7 @@ public final class RoomViewModel {
     public func setLandscapeFullscreen(_ fullscreen: Bool) {
         isLandscapeFullscreen = fullscreen
         if !fullscreen {
+            cancelAllDanmakuTasks()
             danmakuQueue = []
         }
         OrientationManager.shared.setLandscape(fullscreen)
@@ -320,6 +469,7 @@ public final class RoomViewModel {
     public func toggleDanmaku() {
         danmakuEnabled.toggle()
         if !danmakuEnabled {
+            cancelAllDanmakuTasks()
             danmakuQueue = []
         }
     }
@@ -350,13 +500,18 @@ public final class RoomViewModel {
     public func setVoiceVolume(_ volume: Int) {
         let clamped = min(max(volume, 0), 200)
         profile.voiceVolume = clamped
-        rtcEngine?.setPlayoutVolume(clamped)
+        rtcEngine.setPlayoutVolume(clamped)
         scheduleVoiceVolumeSave(clamped)
     }
 
     @discardableResult
     public func sendTextMessage(_ rawText: String) -> Bool {
-        guard let roomCode = currentRoomCode else { return false }
+        guard lifecycleState == .inRoom, let roomCode = currentRoomCode else { return false }
+        guard voiceConnectionState == .connected, let currentSender = sender else {
+            toastMessage = "当前语音未连接，暂无法发送"
+            return false
+        }
+
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard MessageValidator.isTextWithinLimit(trimmed) else {
             toastMessage = "消息过长，请精简后再发送"
@@ -393,65 +548,122 @@ public final class RoomViewModel {
         }
 
         let sessionSeq = roomSessionSeq
-        let currentSender = sender
-        Task { @MainActor in
-            let queued = await currentSender?.enqueue(packet, priority: .high) ?? false
+        let vSeq = voiceSessionSeq
+        Task { @MainActor [weak self] in
+            let queued = await currentSender.enqueue(packet, priority: .high)
+            guard let self else { return }
             guard queued else {
-                if self.roomSessionSeq == sessionSeq {
+                if self.roomSessionSeq == sessionSeq, self.lifecycleState == .inRoom {
                     self.toastMessage = "当前语音未连接，暂无法发送"
                 }
                 return
             }
-            guard self.roomSessionSeq == sessionSeq, self.currentRoomCode == roomCode else { return }
+            guard self.roomSessionSeq == sessionSeq,
+                  self.voiceSessionSeq == vSeq,
+                  self.currentRoomCode == roomCode,
+                  self.lifecycleState == .inRoom else { return }
             if self.appendMessagesInMemory([item]) {
                 self.pushDanmakuIfEligible(item)
-            }
-            Task(priority: .utility) { [messageStore] in
-                _ = await messageStore.insert(roomCode: roomCode, item: item)
             }
         }
         return true
     }
 
     public func resolveMediaUrl(_ rawUrl: String) -> String {
-        ossUploader.resolveSignedGetUrl(rawUrl)
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let window = nowSec / 1800
+        if let cached = signedUrlCache[rawUrl], cached.window == window {
+            return cached.url
+        }
+        let signed = ossUploader.resolveSignedGetUrl(rawUrl, nowSec: nowSec)
+        if signedUrlCache.count > 256 {
+            signedUrlCache.removeAll(keepingCapacity: true)
+        }
+        signedUrlCache[rawUrl] = (window: window, url: signed)
+        return signed
     }
 
     public func cancelUpload() {
         uploadTask?.cancel()
     }
 
+    /// 跟踪与当前房间生命周期绑定的媒体/文件导入任务；退房时自动取消，避免跨房错发。
+    public func runRoomImportTask(
+        expectedSessionSeq: Int? = nil,
+        _ operation: @escaping @MainActor (_ sessionSeq: Int) async -> Void
+    ) {
+        guard lifecycleState == .inRoom else { return }
+        let sessionSeq = roomSessionSeq
+        if let expectedSessionSeq, expectedSessionSeq != sessionSeq {
+            return
+        }
+        let token = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer {
+                self?.importTasks.removeValue(forKey: token)
+            }
+            await operation(sessionSeq)
+        }
+        importTasks[token] = task
+    }
+
     public func sendLocalFile(
         fileUrl: URL,
         fileName: String,
         mimeType: String?,
-        deleteAfterUpload: Bool = false
+        deleteAfterUpload: Bool = false,
+        expectedSessionSeq: Int? = nil
     ) {
-        guard let roomCode = currentRoomCode else { return }
+        func cleanupTempIfNeeded() {
+            if deleteAfterUpload {
+                Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: fileUrl)
+                }
+            }
+        }
+
+        if let expectedSessionSeq, expectedSessionSeq != roomSessionSeq {
+            cleanupTempIfNeeded()
+            return
+        }
+        guard lifecycleState == .inRoom, let roomCode = currentRoomCode else {
+            cleanupTempIfNeeded()
+            return
+        }
         guard config.isOssConfigured else {
             toastMessage = "暂未启用图片与文件上传"
+            cleanupTempIfNeeded()
+            return
+        }
+        guard voiceConnectionState == .connected, sender != nil else {
+            toastMessage = "当前语音未连接，暂无法发送"
+            cleanupTempIfNeeded()
             return
         }
         guard uploadTask == nil else {
             toastMessage = "当前有文件正在上传，请稍候或先取消"
+            cleanupTempIfNeeded()
             return
         }
 
         let sessionSeq = roomSessionSeq
+        uploadSeq += 1
+        let currentUploadSeq = uploadSeq
         uploadingFile = true
-        uploadTask = Task {
+        uploadProgress = nil
+
+        uploadTask = Task { @MainActor [weak self] in
             defer {
-                if deleteAfterUpload {
-                    Task.detached(priority: .utility) {
-                        try? FileManager.default.removeItem(at: fileUrl)
-                    }
-                }
-                if self.roomSessionSeq == sessionSeq {
+                cleanupTempIfNeeded()
+                if let self,
+                   self.roomSessionSeq == sessionSeq,
+                   self.uploadSeq == currentUploadSeq {
                     self.uploadingFile = false
                     self.uploadProgress = nil
                     self.uploadTask = nil
                 }
             }
+            guard let self else { return }
             do {
                 let resolvedMime = OssUploader.inferMimeType(rawMime: mimeType, fileName: fileName)
                 let kind = OssUploader.resolveFileKind(
@@ -459,8 +671,10 @@ public final class RoomViewModel {
                     ext: OssUploader.sanitizeFileExtension(fileName)
                 )
                 let meta = await Self.extractLocalMediaMeta(fileUrl: fileUrl, kind: kind)
+                try Task.checkCancellation()
                 let fingerprint = await Self.computeStableFingerprint(fileUrl: fileUrl, fileName: fileName)
-                let fileBody = try await ossUploader.uploadFile(
+                try Task.checkCancellation()
+                let fileBody = try await self.ossUploader.uploadFile(
                     fileUrl: fileUrl,
                     fileName: fileName,
                     mimeType: resolvedMime,
@@ -470,28 +684,34 @@ public final class RoomViewModel {
                     durationMs: meta.durationMs,
                     onProgress: { [weak self] progress in
                         Task { @MainActor in
-                            guard let self, self.roomSessionSeq == sessionSeq else { return }
+                            guard let self,
+                                  self.roomSessionSeq == sessionSeq,
+                                  self.uploadSeq == currentUploadSeq,
+                                  self.uploadingFile else { return }
                             self.uploadProgress = progress
                         }
                     }
                 )
-                guard roomSessionSeq == sessionSeq, currentRoomCode == roomCode else { return }
-                await broadcastFileMessage(roomCode: roomCode, fileBody: fileBody, sessionSeq: sessionSeq)
+                guard self.roomSessionSeq == sessionSeq,
+                      self.uploadSeq == currentUploadSeq,
+                      self.currentRoomCode == roomCode,
+                      self.lifecycleState == .inRoom else { return }
+                await self.broadcastFileMessage(roomCode: roomCode, fileBody: fileBody, sessionSeq: sessionSeq)
             } catch let uploadErr as OssUploadError {
-                if roomSessionSeq == sessionSeq {
+                if self.roomSessionSeq == sessionSeq, self.uploadSeq == currentUploadSeq {
                     switch uploadErr {
                     case .notConfigured, .unreadableFile:
-                        toastMessage = uploadErr.errorDescription ?? "上传失败，请检查网络后重试"
+                        self.toastMessage = uploadErr.errorDescription ?? "上传失败，请检查网络后重试"
                     default:
-                        toastMessage = "上传失败，请检查网络后重试"
+                        self.toastMessage = "上传失败，请检查网络后重试"
                     }
                 }
             } catch {
-                if roomSessionSeq == sessionSeq {
+                if self.roomSessionSeq == sessionSeq, self.uploadSeq == currentUploadSeq {
                     if OssUploader.isCancellationError(error) {
-                        toastMessage = "已取消上传"
+                        self.toastMessage = "已取消上传"
                     } else {
-                        toastMessage = "上传失败，请检查网络后重试"
+                        self.toastMessage = "上传失败，请检查网络后重试"
                     }
                 }
             }
@@ -500,32 +720,68 @@ public final class RoomViewModel {
 
     // MARK: - Voice session lifecycle helpers
 
-    private func connectVoiceSession(roomCode: String, sessionSeq: Int, attempt: Int) async {
-        teardownVoiceSessionOnly(refreshUi: false)
-        guard roomSessionSeq == sessionSeq, currentRoomCode == roomCode else { return }
+    private func startVoiceConnectTask(
+        roomCode: String,
+        sessionSeq: Int,
+        attempt: Int,
+        isReconnect: Bool
+    ) {
+        connectTask?.cancel()
+        voiceRetryTask?.cancel()
+        voiceRetryTask = nil
+        voiceSessionSeq += 1
+        let targetVoiceSeq = voiceSessionSeq
+        voiceConnectionState = attempt == 0 ? .connecting : .reconnecting(attempt)
+
+        if isReconnect && watchingStream != nil {
+            suppressHostEndReconcileUntil = Date().addingTimeInterval(Self.reconnectHostGraceSeconds)
+        }
+
+        connectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.connectVoiceSession(
+                roomCode: roomCode,
+                sessionSeq: sessionSeq,
+                voiceSeq: targetVoiceSeq,
+                attempt: attempt
+            )
+        }
+    }
+
+    private func connectVoiceSession(
+        roomCode: String,
+        sessionSeq: Int,
+        voiceSeq: Int,
+        attempt: Int
+    ) async {
+        // 先按序释放旧语音会话（重连期间不误关正在观看的直播）
+        await teardownVoiceSessionOnly(refreshUi: false, reconcileLive: false, bumpVoiceSeq: false)
+        guard !Task.isCancelled,
+              roomSessionSeq == sessionSeq,
+              voiceSessionSeq == voiceSeq,
+              currentRoomCode == roomCode,
+              lifecycleState == .inRoom else { return }
 
         voiceConnectionState = attempt == 0 ? .connecting : .reconnecting(attempt)
 
         let uid = profile.uid.isEmpty ? prefs.ensureUid() : profile.uid
         profile.uid = uid
 
-        let engine: any RtcVoiceEngine = config.isArtcConfigured
-            ? AliRtcVoiceEngine()
-            : NoOpRtcVoiceEngine()
-
-        let dcSender = DataChannelSender(codec: codec) { [weak engine] data in
-            _ = engine?.sendDataChannelMessage(data)
+        let engine = rtcEngine
+        let dcSender = DataChannelSender(codec: codec) { data in
+            _ = engine.sendDataChannelMessage(data)
         }
         await dcSender.start()
 
-        // 异步 start() 后复检会话号，防止退房/切房后悬挂旧引擎
-        guard roomSessionSeq == sessionSeq, currentRoomCode == roomCode else {
+        guard !Task.isCancelled,
+              roomSessionSeq == sessionSeq,
+              voiceSessionSeq == voiceSeq,
+              currentRoomCode == roomCode,
+              lifecycleState == .inRoom else {
             await dcSender.stop()
-            engine.releaseEngine()
             return
         }
 
-        rtcEngine = engine
         sender = dcSender
 
         let sync = RoomSyncEngine(
@@ -545,35 +801,27 @@ public final class RoomViewModel {
                     )
                 }
             },
-            queryLocalHistory: { [messageStore] sinceTs, limit in
-                await messageStore.queryRecent(roomCode: roomCode, sinceTs: sinceTs, limit: limit)
-            },
-            getLatestLocalTs: { [messageStore] in
-                await messageStore.latestTimestamp(roomCode: roomCode)
-            },
-            onChatMessageReceived: { [weak self, messageStore] item in
-                Task(priority: .utility) {
-                    _ = await messageStore.insert(roomCode: roomCode, item: item)
-                }
+            onChatMessageReceived: { [weak self] item in
                 await MainActor.run {
-                    guard let self, self.roomSessionSeq == sessionSeq, self.currentRoomCode == roomCode else { return }
+                    guard let self,
+                          self.roomSessionSeq == sessionSeq,
+                          self.voiceSessionSeq == voiceSeq,
+                          self.currentRoomCode == roomCode,
+                          self.lifecycleState == .inRoom else { return }
                     if self.appendMessagesInMemory([item]) {
                         self.pushDanmakuIfEligible(item)
                     }
                 }
             },
-            onSyncedMessagesReceived: { [weak self, messageStore] items in
-                Task(priority: .utility) {
-                    _ = await messageStore.insertAll(roomCode: roomCode, items: items)
-                }
+            onPeersChanged: { [weak self] updatedPeers, revision in
                 await MainActor.run {
-                    guard let self, self.roomSessionSeq == sessionSeq, self.currentRoomCode == roomCode else { return }
-                    _ = self.appendMessagesInMemory(items)
-                }
-            },
-            onPeersChanged: { [weak self] updatedPeers in
-                await MainActor.run {
-                    guard let self, self.roomSessionSeq == sessionSeq, self.currentRoomCode == roomCode else { return }
+                    guard let self,
+                          self.roomSessionSeq == sessionSeq,
+                          self.voiceSessionSeq == voiceSeq,
+                          self.currentRoomCode == roomCode,
+                          self.lifecycleState == .inRoom else { return }
+                    guard revision >= self.lastPeersRevision else { return }
+                    self.lastPeersRevision = revision
                     self.peersSnapshot = updatedPeers
                     self.reconcileWatchingHost()
                     self.refreshMembersUi()
@@ -591,150 +839,216 @@ public final class RoomViewModel {
             )
             : ""
 
-        let bridge = RtcListenerBridge(
-            onJoin: { [weak self, weak engine] success, _ in
-                Task { @MainActor in
-                    guard let self,
-                          let engine,
-                          self.roomSessionSeq == sessionSeq,
-                          self.currentRoomCode == roomCode,
-                          (self.rtcEngine as AnyObject?) === (engine as AnyObject) else { return }
+        let (eventStream, eventContinuation) = AsyncStream<RtcEvent>.makeStream()
+        let bridge = RtcListenerBridge(continuation: eventContinuation)
+        rtcListenerBridge = bridge
+
+        rtcEventTask?.cancel()
+        rtcEventTask = Task { @MainActor [weak self] in
+            for await event in eventStream {
+                guard !Task.isCancelled,
+                      let self,
+                      self.roomSessionSeq == sessionSeq,
+                      self.voiceSessionSeq == voiceSeq,
+                      self.currentRoomCode == roomCode,
+                      self.lifecycleState == .inRoom else {
+                    break
+                }
+                switch event {
+                case .joinResult(let success, _):
                     if success {
                         self.voiceConnectionState = .connected
-                        let baseline = self.initialSyncBaselineTs
-                        await sync.start(initialBaselineTs: baseline)
+                        await sync.start()
                     } else {
-                        self.handleVoiceJoinFailure(
+                        self.scheduleVoiceJoinFailure(
                             roomCode: roomCode,
                             sessionSeq: sessionSeq,
+                            voiceSeq: voiceSeq,
                             failedAttempt: attempt
                         )
+                        return
                     }
-                }
-            },
-            onData: { [weak self, weak engine] _, data in
-                Task {
-                    let valid = await MainActor.run {
-                        guard let self, let engine else { return false }
-                        return self.roomSessionSeq == sessionSeq
-                            && (self.rtcEngine as AnyObject?) === (engine as AnyObject)
-                    }
-                    guard valid else { return }
+                case .data(_, let data):
                     await sync.handleIncomingData(data)
-                }
-            },
-            onOffline: { [weak self, weak engine] remoteUid in
-                Task {
-                    let valid = await MainActor.run {
-                        guard let self, let engine else { return false }
-                        return self.roomSessionSeq == sessionSeq
-                            && (self.rtcEngine as AnyObject?) === (engine as AnyObject)
-                    }
-                    guard valid else { return }
+                case .offline(let remoteUid):
                     await sync.onRemoteUserOffline(remoteUid)
-                }
-            },
-            onSpeaking: { [weak self, weak engine] speakingUids, localSpeak in
-                Task {
-                    let valid = await MainActor.run {
-                        guard let self, let engine else { return false }
-                        return self.roomSessionSeq == sessionSeq
-                            && (self.rtcEngine as AnyObject?) === (engine as AnyObject)
-                    }
-                    guard valid else { return }
+                case .speaking(let speakingUids, let localSpeak):
                     await sync.updateSpeakingStates(speakingUids)
-                    await MainActor.run {
-                        guard let self,
-                              let engine,
-                              self.roomSessionSeq == sessionSeq,
-                              (self.rtcEngine as AnyObject?) === (engine as AnyObject) else { return }
+                    guard !Task.isCancelled,
+                          self.roomSessionSeq == sessionSeq,
+                          self.voiceSessionSeq == voiceSeq else {
+                        break
+                    }
+                    if self.localSpeaking != localSpeak {
                         self.localSpeaking = localSpeak
                         self.refreshMembersUi()
                     }
-                }
-            },
-            onLost: { [weak self, weak engine] _ in
-                Task { @MainActor in
-                    guard let self,
-                          let engine,
-                          self.roomSessionSeq == sessionSeq,
-                          self.currentRoomCode == roomCode,
-                          (self.rtcEngine as AnyObject?) === (engine as AnyObject) else { return }
-                    self.handleVoicePermanentDisconnect()
+                case .connectionLost:
+                    self.scheduleVoicePermanentDisconnect(
+                        roomCode: roomCode,
+                        sessionSeq: sessionSeq,
+                        voiceSeq: voiceSeq
+                    )
+                    return
                 }
             }
-        )
-        rtcListenerBridge = bridge
+        }
 
-        engine.joinRoom(
+        await engine.joinRoom(
             base64Token: base64Token,
             displayName: profile.nickname,
             initialMicEnabled: micEnabled,
             initialVoiceVolume: profile.voiceVolume,
+            initialDeafened: deafened,
             listener: bridge
         )
-        if deafened {
-            engine.setDeafened(true)
-        }
+
+        guard !Task.isCancelled,
+              roomSessionSeq == sessionSeq,
+              voiceSessionSeq == voiceSeq,
+              currentRoomCode == roomCode,
+              lifecycleState == .inRoom else { return }
         refreshMembersUi()
     }
 
-    private func handleVoiceJoinFailure(roomCode: String, sessionSeq: Int, failedAttempt: Int) {
-        teardownVoiceSessionOnly(refreshUi: true)
-        guard roomSessionSeq == sessionSeq, currentRoomCode == roomCode else { return }
+    private func scheduleVoiceJoinFailure(
+        roomCode: String,
+        sessionSeq: Int,
+        voiceSeq: Int,
+        failedAttempt: Int
+    ) {
+        guard roomSessionSeq == sessionSeq,
+              voiceSessionSeq == voiceSeq,
+              currentRoomCode == roomCode,
+              lifecycleState == .inRoom else { return }
 
-        let nextAttempt = failedAttempt + 1
-        if nextAttempt <= Self.maxVoiceRetries {
-            voiceConnectionState = .reconnecting(nextAttempt)
-            let delaySec = 1 << (nextAttempt - 1) // 1s -> 2s -> 4s
-            voiceRetryTask?.cancel()
-            voiceRetryTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(delaySec))
-                guard !Task.isCancelled,
-                      let self,
-                      self.roomSessionSeq == sessionSeq,
-                      self.currentRoomCode == roomCode else { return }
-                await self.connectVoiceSession(roomCode: roomCode, sessionSeq: sessionSeq, attempt: nextAttempt)
+        connectTask?.cancel()
+        voiceRetryTask?.cancel()
+        voiceRetryTask = nil
+        voiceSessionSeq += 1
+        let teardownSeq = voiceSessionSeq
+
+        connectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // 重连清理期间不误杀正在观看的直播
+            await self.teardownVoiceSessionOnly(refreshUi: true, reconcileLive: false, bumpVoiceSeq: false)
+            guard !Task.isCancelled,
+                  self.roomSessionSeq == sessionSeq,
+                  self.voiceSessionSeq == teardownSeq,
+                  self.currentRoomCode == roomCode,
+                  self.lifecycleState == .inRoom else { return }
+
+            let nextAttempt = failedAttempt + 1
+            if nextAttempt <= Self.maxVoiceRetries {
+                self.voiceConnectionState = .reconnecting(nextAttempt)
+                let delaySec = 1 << (nextAttempt - 1) // 1s -> 2s -> 4s
+                self.voiceRetryTask?.cancel()
+                self.voiceRetryTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(delaySec))
+                    guard !Task.isCancelled,
+                          let self,
+                          self.roomSessionSeq == sessionSeq,
+                          self.voiceSessionSeq == teardownSeq,
+                          self.currentRoomCode == roomCode,
+                          self.lifecycleState == .inRoom else { return }
+                    self.startVoiceConnectTask(
+                        roomCode: roomCode,
+                        sessionSeq: sessionSeq,
+                        attempt: nextAttempt,
+                        isReconnect: true
+                    )
+                }
+            } else {
+                self.voiceConnectionState = .failed
+                self.toastMessage = "语音连接失败，请检查网络后重试"
             }
-        } else {
-            voiceConnectionState = .failed
-            toastMessage = "语音连接失败，请检查网络后重试"
         }
     }
 
-    private func handleVoicePermanentDisconnect() {
-        teardownVoiceSessionOnly(refreshUi: true)
-        voiceConnectionState = .failed
-        toastMessage = "语音连接已断开"
-    }
+    private func scheduleVoicePermanentDisconnect(
+        roomCode: String,
+        sessionSeq: Int,
+        voiceSeq: Int
+    ) {
+        guard roomSessionSeq == sessionSeq,
+              voiceSessionSeq == voiceSeq,
+              currentRoomCode == roomCode,
+              lifecycleState == .inRoom else { return }
 
-    /// 彻底释放底层语音与数据通道资源（保留当前房间号与聊天记录供房内「重新连接」）。
-    private func teardownVoiceSessionOnly(refreshUi: Bool) {
+        connectTask?.cancel()
         voiceRetryTask?.cancel()
         voiceRetryTask = nil
+        voiceSessionSeq += 1
+        let teardownSeq = voiceSessionSeq
+
+        connectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // 断线时保留正在观看的直播（由用户点击关闭或重连恢复），仅释放语音会话
+            await self.teardownVoiceSessionOnly(refreshUi: true, reconcileLive: false, bumpVoiceSeq: false)
+            guard !Task.isCancelled,
+                  self.roomSessionSeq == sessionSeq,
+                  self.voiceSessionSeq == teardownSeq,
+                  self.currentRoomCode == roomCode,
+                  self.lifecycleState == .inRoom else { return }
+            self.voiceConnectionState = .failed
+            self.toastMessage = "语音连接已断开"
+        }
+    }
+
+    /// 按序释放底层语音与数据通道会话（复用全局 AliRtcEngine 单例，保留当前房间号与聊天记录供房内「重新连接」）。
+    private func teardownVoiceSessionOnly(
+        refreshUi: Bool,
+        reconcileLive: Bool,
+        bumpVoiceSeq: Bool = true
+    ) async {
+        if bumpVoiceSeq {
+            voiceSessionSeq += 1
+        }
+        voiceRetryTask?.cancel()
+        voiceRetryTask = nil
+
+        let oldEventTask = rtcEventTask
+        rtcEventTask = nil
+        let oldBridge = rtcListenerBridge
+        rtcListenerBridge = nil
+        oldBridge?.finish()
+        oldEventTask?.cancel()
 
         let oldSync = syncEngine
         syncEngine = nil
         let oldSender = sender
         sender = nil
-        Task {
-            await oldSync?.stop(notifyPeers: false)
-            await oldSender?.stop()
-        }
 
-        rtcEngine?.releaseEngine()
-        rtcEngine = nil
-        rtcListenerBridge = nil
+        await oldSync?.stop(notifyPeers: false)
+        await oldSender?.stop()
+        await rtcEngine.leaveRoom()
 
         localSpeaking = false
+        lastPeersRevision = 0
         peersSnapshot = [:]
         if refreshUi {
-            reconcileWatchingHost()
+            if reconcileLive {
+                reconcileWatchingHost()
+            }
             refreshMembersUi()
         }
     }
 
     // MARK: - Private helpers
+
+    private func cancelAllImportTasks() {
+        for task in importTasks.values {
+            task.cancel()
+        }
+        importTasks.removeAll()
+    }
+
+    private func cancelAllDanmakuTasks() {
+        for task in danmakuTasks.values {
+            task.cancel()
+        }
+        danmakuTasks.removeAll()
+    }
 
     private func scheduleNicknameSave(_ name: String) {
         nicknameSaveTask?.cancel()
@@ -823,7 +1137,7 @@ public final class RoomViewModel {
         } else {
             let created = makeLiveStreamPlayer()
             created.onPlaybackError = { [weak self] message in
-                guard let self, self.watchingStream != nil else { return }
+                guard let self, self.watchingStream != nil, self.lifecycleState == .inRoom else { return }
                 self.toastMessage = message
             }
             created.attachView(currentLiveView)
@@ -848,10 +1162,16 @@ public final class RoomViewModel {
             return
         }
         if let host = peersSnapshot.values.first(where: { $0.liveStream == watching }) {
+            suppressHostEndReconcileUntil = nil
             if host.name != watchingHostName {
                 watchingHostName = host.name
             }
         } else {
+            // 语音重连后 6 秒宽限期内等待主播心跳到达，不误关正在观看的直播
+            if let graceUntil = suppressHostEndReconcileUntil, Date() < graceUntil {
+                return
+            }
+            suppressHostEndReconcileUntil = nil
             stopWatchingLive()
             toastMessage = "主播已结束直播"
         }
@@ -893,19 +1213,35 @@ public final class RoomViewModel {
         var updated = danmakuQueue
         updated.append(item)
         if updated.count > 12 {
+            let dropped = updated.prefix(updated.count - 12)
+            for old in dropped {
+                danmakuTasks.removeValue(forKey: old.id)?.cancel()
+            }
             updated.removeFirst(updated.count - 12)
         }
         danmakuQueue = updated
         let sessionSeq = roomSessionSeq
         let itemId = item.id
-        Task { @MainActor [weak self] in
+        danmakuTasks[itemId]?.cancel()
+        danmakuTasks[itemId] = Task { @MainActor [weak self] in
+            defer {
+                self?.danmakuTasks.removeValue(forKey: itemId)
+            }
             try? await Task.sleep(for: .seconds(7))
-            guard let self, self.roomSessionSeq == sessionSeq else { return }
+            guard !Task.isCancelled, let self, self.roomSessionSeq == sessionSeq else { return }
             self.danmakuQueue.removeAll { $0.id == itemId }
         }
     }
 
     private func broadcastFileMessage(roomCode: String, fileBody: FileBody, sessionSeq: Int) async {
+        guard lifecycleState == .inRoom,
+              roomSessionSeq == sessionSeq,
+              currentRoomCode == roomCode else { return }
+        guard voiceConnectionState == .connected, let currentSender = sender else {
+            toastMessage = "当前语音未连接，暂无法发送"
+            return
+        }
+
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let id = UUID().uuidString.lowercased()
         let fitted = MessageValidator.fitFileBodyToPacketLimit(fileBody) { candidate in
@@ -933,21 +1269,22 @@ public final class RoomViewModel {
         )
         guard let chatDataObj = try? ProtocolJSON.toJSONObject(item.toChatData()) else { return }
         let packet = DcPacket(v: 1, k: PacketKinds.chat, uid: profile.uid, ts: now, d: chatDataObj)
-        let queued = await sender?.enqueue(packet, priority: .high) ?? false
+        let queued = await currentSender.enqueue(packet, priority: .high)
+        guard roomSessionSeq == sessionSeq,
+              currentRoomCode == roomCode,
+              lifecycleState == .inRoom else { return }
         guard queued else {
-            toastMessage = "文件信息过长，未能发送到房间"
+            toastMessage = voiceConnectionState == .connected
+                ? "文件信息过长，未能发送到房间"
+                : "当前语音未连接，暂无法发送"
             return
         }
-        guard roomSessionSeq == sessionSeq, currentRoomCode == roomCode else { return }
         _ = appendMessagesInMemory([item])
-        Task(priority: .utility) { [messageStore] in
-            _ = await messageStore.insert(roomCode: roomCode, item: item)
-        }
     }
 
     /// 基于原始文件名 + 文件大小 + 首尾各 64KB 内容计算稳定指纹，保证临时目录拷贝后依然支持 24 小时断点续传。
     private static func computeStableFingerprint(fileUrl: URL, fileName: String) async -> String {
-        await Task.detached(priority: .utility) {
+        let work = Task.detached(priority: .utility) {
             let chunk = 65_536
             var hasher = SHA256()
             hasher.update(data: Data(fileName.utf8))
@@ -971,7 +1308,12 @@ public final class RoomViewModel {
             }
             let digest = hasher.finalize()
             return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
     }
 
     private static func extractLocalMediaMeta(
@@ -980,7 +1322,7 @@ public final class RoomViewModel {
     ) async -> (width: Int?, height: Int?, durationMs: Int64?) {
         switch kind {
         case FileKinds.image, FileKinds.gif:
-            return await Task.detached(priority: .utility) {
+            let work = Task.detached(priority: .utility) { () -> (Int?, Int?, Int64?) in
                 guard let source = CGImageSourceCreateWithURL(fileUrl as CFURL, nil),
                       let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                       let rawW = props[kCGImagePropertyPixelWidth] as? Int,
@@ -991,7 +1333,12 @@ public final class RoomViewModel {
                 let orientation = props[kCGImagePropertyOrientation] as? Int ?? 1
                 let swapped = orientation >= 5 && orientation <= 8
                 return (swapped ? rawH : rawW, swapped ? rawW : rawH, nil)
-            }.value
+            }
+            return await withTaskCancellationHandler {
+                await work.value
+            } onCancel: {
+                work.cancel()
+            }
         case FileKinds.video:
             let asset = AVURLAsset(url: fileUrl)
             var width: Int?
@@ -1019,45 +1366,43 @@ public final class RoomViewModel {
     }
 }
 
-private final class RtcListenerBridge: RtcVoiceListener {
-    private let onJoin: @Sendable (Bool, String?) -> Void
-    private let onData: @Sendable (String, Data) -> Void
-    private let onOffline: @Sendable (String) -> Void
-    private let onSpeaking: @Sendable (Set<String>, Bool) -> Void
-    private let onLost: @Sendable (String?) -> Void
+private enum RtcEvent: Sendable {
+    case joinResult(success: Bool, errorMessage: String?)
+    case data(uid: String, data: Data)
+    case offline(uid: String)
+    case speaking(speakingUids: Set<String>, localSpeaking: Bool)
+    case connectionLost(reason: String?)
+}
 
-    init(
-        onJoin: @escaping @Sendable (Bool, String?) -> Void,
-        onData: @escaping @Sendable (String, Data) -> Void,
-        onOffline: @escaping @Sendable (String) -> Void,
-        onSpeaking: @escaping @Sendable (Set<String>, Bool) -> Void,
-        onLost: @escaping @Sendable (String?) -> Void
-    ) {
-        self.onJoin = onJoin
-        self.onData = onData
-        self.onOffline = onOffline
-        self.onSpeaking = onSpeaking
-        self.onLost = onLost
+private final class RtcListenerBridge: RtcVoiceListener {
+    private let continuation: AsyncStream<RtcEvent>.Continuation
+
+    init(continuation: AsyncStream<RtcEvent>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func finish() {
+        continuation.finish()
     }
 
     func onJoinResult(success: Bool, errorMessage: String?) {
-        onJoin(success, errorMessage)
+        continuation.yield(.joinResult(success: success, errorMessage: errorMessage))
     }
 
     func onDataChannelMessage(uid: String, data: Data) {
-        onData(uid, data)
+        continuation.yield(.data(uid: uid, data: data))
     }
 
     func onRemoteUserOffline(uid: String) {
-        onOffline(uid)
+        continuation.yield(.offline(uid: uid))
     }
 
     func onSpeakingUsersChanged(speakingUids: Set<String>, localSpeaking: Bool) {
-        onSpeaking(speakingUids, localSpeaking)
+        continuation.yield(.speaking(speakingUids: speakingUids, localSpeaking: localSpeaking))
     }
 
     func onConnectionLost(reason: String?) {
-        onLost(reason)
+        continuation.yield(.connectionLost(reason: reason))
     }
 }
 

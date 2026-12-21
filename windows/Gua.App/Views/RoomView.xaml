@@ -30,6 +30,7 @@
                 </Grid.ColumnDefinitions>
 
                 <Button
+                    x:Name="LeaveButton"
                     Grid.Column="0"
                     Width="36"
                     Height="36"
@@ -412,6 +413,21 @@
                     </Grid>
                 </Border>
 
+                <!-- 发送错误轻提示（未连接/超长等，不清空输入框） -->
+                <Border
+                    x:Name="SendErrorBanner"
+                    Visibility="Collapsed"
+                    Background="#33EF4444"
+                    BorderBrush="#55EF4444"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="10,5">
+                    <TextBlock
+                        x:Name="SendErrorText"
+                        FontSize="12"
+                        Foreground="#FCA5A5" />
+                </Border>
+
                 <Grid ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -422,6 +438,7 @@
 
                     <!-- + 折叠面板 -->
                     <Button
+                        x:Name="PlusButton"
                         Grid.Column="0"
                         Width="38"
                         Height="38"
@@ -485,7 +502,7 @@
                             IsHitTestVisible="False" />
                     </Grid>
 
-                    <!-- 68 套纯动图表情面板（不在表情后添加文字说明） -->
+                    <!-- 68 套纯动图表情面板（首次展开时按需构建，不在表情后添加文字说明） -->
                     <Button
                         x:Name="EmojiButton"
                         Grid.Column="2"
@@ -499,7 +516,7 @@
                         ToolTipService.ToolTip="表情">
                         <FontIcon Glyph="&#xE76E;" FontSize="16" Foreground="{StaticResource GuaTextPrimaryBrush}" />
                         <Button.Flyout>
-                            <Flyout Placement="TopEdgeAlignedRight">
+                            <Flyout Placement="TopEdgeAlignedRight" Opening="OnEmojiFlyoutOpening">
                                 <ScrollViewer Width="320" MaxHeight="260" VerticalScrollBarVisibility="Auto">
                                     <controls:WrapPanel x:Name="EmojiGrid" HorizontalSpacing="2" VerticalSpacing="2" />
                                 </ScrollViewer>
@@ -509,6 +526,7 @@
 
                     <!-- 发送按钮 -->
                     <Button
+                        x:Name="SendButton"
                         Grid.Column="3"
                         Width="42"
                         Height="38"
@@ -523,5 +541,36 @@
                 </Grid>
             </StackPanel>
         </Border>
+
+        <!-- 退房清理态轻遮罩（Leaving 期间锁定交互并展示转圈提示） -->
+        <Grid
+            x:Name="LeavingOverlay"
+            Grid.Row="0"
+            Grid.RowSpan="5"
+            Background="#B30D0F16"
+            Visibility="Collapsed">
+            <Border
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Background="{StaticResource GuaOverlayBrush}"
+                BorderBrush="{StaticResource GuaBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="16"
+                Padding="26,20">
+                <StackPanel Spacing="12" HorizontalAlignment="Center">
+                    <ProgressRing
+                        x:Name="LeavingProgressRing"
+                        Width="28"
+                        Height="28"
+                        IsActive="False"
+                        Foreground="White" />
+                    <TextBlock
+                        Text="正在退出…"
+                        FontSize="14"
+                        Foreground="{StaticResource GuaTextPrimaryBrush}"
+                        HorizontalAlignment="Center" />
+                </StackPanel>
+            </Border>
+        </Grid>
     </Grid>
 </UserControl>

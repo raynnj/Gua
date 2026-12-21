@@ -59,6 +59,7 @@
 <AVPDelegate>
 @property (nonatomic, strong, nullable) AliPlayer *player;
 #endif
+@property (nonatomic, strong) dispatch_queue_t controlQueue;
 @property (nonatomic, weak, nullable) UIView *targetView;
 @end
 
@@ -67,24 +68,43 @@
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _controlQueue = dispatch_queue_create("com.gua.ios.live.player", DISPATCH_QUEUE_SERIAL);
 #if GUA_HAS_ALI_PLAYER
         if ([AliPlayer respondsToSelector:@selector(setAudioSessionDelegate:)]) {
             [AliPlayer setAudioSessionDelegate:[GuaAliPlayerAudioSessionGuard sharedGuard]];
         }
-        AliPlayer *p = [[AliPlayer alloc] init];
-        p.delegate = self;
-        p.autoPlay = YES;
-        p.scalingMode = AVP_SCALINGMODE_SCALEASPECTFIT;
-        AVPConfig *cfg = [p getConfig];
-        cfg.maxDelayTime = 1000;
-        cfg.highBufferDuration = 10;
-        cfg.startBufferDuration = 10;
-        [p setConfig:cfg];
-        _player = p;
 #endif
     }
     return self;
 }
+
+#if GUA_HAS_ALI_PLAYER
+- (AliPlayer *)createConfiguredPlayer {
+    AliPlayer *p = [[AliPlayer alloc] init];
+    p.delegate = self;
+    p.autoPlay = YES;
+    p.scalingMode = AVP_SCALINGMODE_SCALEASPECTFIT;
+    AVPConfig *cfg = [p getConfig];
+    cfg.maxDelayTime = 1000;
+    cfg.highBufferDuration = 10;
+    cfg.startBufferDuration = 10;
+    [p setConfig:cfg];
+    return p;
+}
+
+- (void)detachAndDestroyCurrentPlayerAsync {
+    AliPlayer *oldPlayer = self.player;
+    self.player = nil;
+    if (!oldPlayer) return;
+    oldPlayer.delegate = nil;
+    oldPlayer.playerView = nil;
+    dispatch_queue_t queue = self.controlQueue;
+    dispatch_async(queue, ^{
+        [oldPlayer stop];
+        [oldPlayer destroy];
+    });
+}
+#endif
 
 - (void)attachView:(nullable UIView *)view {
     self.targetView = view;
@@ -95,34 +115,37 @@
 
 - (void)startWithUrl:(NSString *)url volume:(float)volume muted:(BOOL)muted {
 #if GUA_HAS_ALI_PLAYER
-    if (!self.player) return;
-    [self.player stop];
+    // 先将旧实例解绑并投递到串行后台队列 stop/destroy，彻底避免主线程阻塞与旧流竞态
+    [self detachAndDestroyCurrentPlayerAsync];
+
+    AliPlayer *p = [self createConfiguredPlayer];
+    self.player = p;
 
     float clamped = MAX(0.0f, MIN(1.0f, volume));
-    self.player.volume = clamped;
-    self.player.muted = muted;
+    p.volume = clamped;
+    p.muted = muted;
     if (self.targetView) {
-        self.player.playerView = self.targetView;
+        p.playerView = self.targetView;
     }
 
-    AVPConfig *cfg = [self.player getConfig];
+    AVPConfig *cfg = [p getConfig];
     if ([url hasPrefix:@"artc://"]) {
         cfg.maxDelayTime = 1000;
         cfg.highBufferDuration = 10;
         cfg.startBufferDuration = 10;
     }
-    [self.player setConfig:cfg];
+    [p setConfig:cfg];
 
     AVPUrlSource *source = [[AVPUrlSource alloc] urlWithString:url];
-    [self.player setUrlSource:source];
-    [self.player prepare];
-    [self.player start];
+    [p setUrlSource:source];
+    [p prepare];
+    [p start];
 #endif
 }
 
 - (void)stop {
 #if GUA_HAS_ALI_PLAYER
-    [self.player stop];
+    [self detachAndDestroyCurrentPlayerAsync];
 #endif
 }
 
@@ -140,17 +163,11 @@
 }
 
 - (void)releasePlayer {
-#if GUA_HAS_ALI_PLAYER
-    if (self.player) {
-        self.player.delegate = nil;
-        self.player.playerView = nil;
-        [self.player stop];
-        [self.player destroy];
-        self.player = nil;
-    }
-#endif
-    self.targetView = nil;
     self.onPlaybackError = nil;
+    self.targetView = nil;
+#if GUA_HAS_ALI_PLAYER
+    [self detachAndDestroyCurrentPlayerAsync];
+#endif
 }
 
 #if GUA_HAS_ALI_PLAYER
@@ -165,12 +182,21 @@
 
 - (void)dealloc {
 #if GUA_HAS_ALI_PLAYER
-    if (_player) {
-        _player.delegate = nil;
-        _player.playerView = nil;
-        [_player stop];
-        [_player destroy];
-        _player = nil;
+    AliPlayer *p = _player;
+    _player = nil;
+    if (p) {
+        p.delegate = nil;
+        p.playerView = nil;
+        dispatch_queue_t queue = _controlQueue;
+        if (queue) {
+            dispatch_async(queue, ^{
+                [p stop];
+                [p destroy];
+            });
+        } else {
+            [p stop];
+            [p destroy];
+        }
     }
 #endif
     _targetView = nil;

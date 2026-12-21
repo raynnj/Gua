@@ -25,7 +25,6 @@ public static partial class MessageValidator
     public const int MaxTextUtf8Bytes = 680;
     public const int SilentCounterThresholdBytes = 500;
     public const int MaxPacketUtf8Bytes = 900;
-    public const int MaxSyncBatchUtf8Bytes = 880;
 
     [GeneratedRegex(@"::([a-zA-Z0-9_-]{1,24})::", RegexOptions.Compiled)]
     private static partial Regex InlineEmojiRegex();

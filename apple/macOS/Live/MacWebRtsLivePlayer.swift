@@ -2,6 +2,43 @@ import AppKit
 import Foundation
 import WebKit
 
+/// 后台异步读取并进程内缓存本地 `aliyun-rts-sdk.js`，避免阻塞主线程。
+private actor BundledRtsSdkCache {
+    static let shared = BundledRtsSdkCache()
+    private var loaded = false
+    private var cachedScript: String?
+
+    func loadScript() -> String? {
+        if loaded {
+            return cachedScript
+        }
+        loaded = true
+        if let localJsUrl = Bundle.main.url(forResource: "aliyun-rts-sdk", withExtension: "js"),
+           let jsText = try? String(contentsOf: localJsUrl, encoding: .utf8),
+           jsText.utf8.count >= 50_000 {
+            cachedScript = jsText
+        } else {
+            cachedScript = nil
+        }
+        return cachedScript
+    }
+}
+
+@MainActor
+private final class OnceAction {
+    private var action: (@MainActor () -> Void)?
+
+    init(_ action: @escaping @MainActor () -> Void) {
+        self.action = action
+    }
+
+    func run() {
+        let block = action
+        action = nil
+        block?()
+    }
+}
+
 /// macOS 原生 SwiftUI 端的低延时直播播放器：
 /// - 借助系统原生 WebKit (WKWebView) 内建媒体引擎与 VideoToolbox 硬解播放直播流
 /// - 与语音引擎通过 macOS CoreAudio 天然多路混音，独立控制直播音量与静音
@@ -16,7 +53,11 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
     private var webView: WKWebView?
     private weak var containerView: NSView?
     private var pageLoaded = false
+    private var isReleased = false
+    private var webViewGeneration: UInt64 = 0
+    private var webViewLoadTask: Task<Void, Never>?
     private var pendingUrl: String?
+    private var lastDispatchedUrl: String?
     private var currentVolume: Float = 0.65
     private var currentMuted: Bool = false
 
@@ -25,38 +66,43 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
     }
 
     public func attachView(_ view: PlatformView?) {
+        guard !isReleased else { return }
         containerView = view
         guard let view else {
             webView?.removeFromSuperview()
             return
         }
-        let wv = ensureWebView()
-        pinWebView(wv, into: view)
-        if pageLoaded, pendingUrl != nil {
-            wv.evaluateJavaScript("window.guaEnsurePlaying && window.guaEnsurePlaying();", completionHandler: nil)
+        if let wv = webView {
+            pinWebView(wv, into: view)
+            dispatchPlayIfReady()
+        } else {
+            prepareWebViewIfNeeded()
         }
     }
 
     public func start(url: String, volume: Float, muted: Bool) {
+        guard !isReleased else { return }
         currentVolume = min(max(volume, 0), 1)
         currentMuted = muted
         pendingUrl = url
+        lastDispatchedUrl = nil
         appendDiagnosticLog("start requested url=\(Self.sanitizeUrlForLog(url)) vol=\(currentVolume) muted=\(currentMuted)")
 
-        let wv = ensureWebView()
-        if let containerView {
-            pinWebView(wv, into: containerView)
-        }
-
-        if pageLoaded {
-            dispatchPlay(url: url, volume: currentVolume, muted: currentMuted)
+        if let wv = webView {
+            if let containerView {
+                pinWebView(wv, into: containerView)
+            }
+            dispatchPlayIfReady()
+        } else {
+            prepareWebViewIfNeeded()
         }
     }
 
     public func stop() {
         pendingUrl = nil
+        lastDispatchedUrl = nil
         if pageLoaded {
-            webView?.evaluateJavaScript("window.guaStop && window.guaStop();", completionHandler: nil)
+            webView?.evaluateJavaScript("void (window.guaStop && window.guaStop());", completionHandler: nil)
         }
     }
 
@@ -64,7 +110,7 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         currentVolume = min(max(volume, 0), 1)
         if pageLoaded {
             webView?.evaluateJavaScript(
-                "window.guaSetVolume && window.guaSetVolume(\(currentVolume));",
+                "void (window.guaSetVolume && window.guaSetVolume(\(currentVolume)));",
                 completionHandler: nil
             )
         }
@@ -74,21 +120,62 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         currentMuted = muted
         if pageLoaded {
             webView?.evaluateJavaScript(
-                "window.guaSetMuted && window.guaSetMuted(\(muted ? "true" : "false"));",
+                "void (window.guaSetMuted && window.guaSetMuted(\(muted ? "true" : "false")));",
                 completionHandler: nil
             )
         }
     }
 
     public func releasePlayer() {
-        stop()
-        teardownWebView()
+        isReleased = true
+        webViewGeneration &+= 1
+        webViewLoadTask?.cancel()
+        webViewLoadTask = nil
+        pendingUrl = nil
+        lastDispatchedUrl = nil
         containerView = nil
         onPlaybackError = nil
-        diagLogger.close()
+
+        guard let wv = webView else {
+            pageLoaded = false
+            diagLogger.close()
+            return
+        }
+        webView = nil
+        let wasLoaded = pageLoaded
+        pageLoaded = false
+        wv.navigationDelegate = nil
+
+        let logger = diagLogger
+        let teardownOnce = OnceAction {
+            wv.stopLoading()
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.logMessageHandlerName)
+            wv.configuration.userContentController.removeAllUserScripts()
+            wv.loadHTMLString("", baseURL: nil)
+            wv.removeFromSuperview()
+            logger.close()
+        }
+
+        if wasLoaded {
+            // 等待 guaStop() 执行回调（或 250ms 兜底超时）后再销毁页面，确保 WebRTC 连接有序释放
+            wv.evaluateJavaScript("void (window.guaStop && window.guaStop());") { _, _ in
+                Task { @MainActor in
+                    teardownOnce.run()
+                }
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(250))
+                teardownOnce.run()
+            }
+        } else {
+            teardownOnce.run()
+        }
     }
 
-    private func teardownWebView() {
+    private func teardownWebViewNow() {
+        webViewGeneration &+= 1
+        webViewLoadTask?.cancel()
+        webViewLoadTask = nil
         if let wv = webView {
             wv.stopLoading()
             wv.navigationDelegate = nil
@@ -115,10 +202,26 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         view.layoutSubtreeIfNeeded()
     }
 
-    private func ensureWebView() -> WKWebView {
-        if let existing = webView {
-            return existing
+    private func prepareWebViewIfNeeded() {
+        guard webView == nil, webViewLoadTask == nil, !isReleased else { return }
+        webViewGeneration &+= 1
+        let expectedGen = webViewGeneration
+
+        webViewLoadTask = Task { @MainActor [weak self] in
+            let localScript = await BundledRtsSdkCache.shared.loadScript()
+            guard let self,
+                  !Task.isCancelled,
+                  !self.isReleased,
+                  self.webViewGeneration == expectedGen,
+                  self.webView == nil else {
+                return
+            }
+            self.webViewLoadTask = nil
+            self.createWebView(localSdkScript: localScript)
         }
+    }
+
+    private func createWebView(localSdkScript: String?) {
         let config = WKWebViewConfiguration()
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsAirPlayForMediaPlayback = false
@@ -126,10 +229,8 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         let userContentController = WKUserContentController()
         userContentController.add(ScriptMessageProxy(owner: self), name: Self.logMessageHandlerName)
 
-        var injectedLocalSdk = false
-        if let localJsUrl = Bundle.main.url(forResource: "aliyun-rts-sdk", withExtension: "js"),
-           let jsText = try? String(contentsOf: localJsUrl, encoding: .utf8),
-           jsText.utf8.count >= 50_000 {
+        let injectedLocalSdk: Bool
+        if let jsText = localSdkScript {
             let script = WKUserScript(
                 source: jsText,
                 injectionTime: .atDocumentStart,
@@ -137,8 +238,9 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
             )
             userContentController.addUserScript(script)
             injectedLocalSdk = true
-            appendDiagnosticLog("loaded bundled aliyun-rts-sdk.js (\(jsText.utf8.count) bytes)")
+            appendDiagnosticLog("loaded cached aliyun-rts-sdk.js (\(jsText.utf8.count) bytes)")
         } else {
+            injectedLocalSdk = false
             appendDiagnosticLog("bundled aliyun-rts-sdk.js unavailable; falling back to CDN \(Self.fallbackCdnUrl)")
         }
         config.userContentController = userContentController
@@ -150,9 +252,27 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         wv.layer?.backgroundColor = NSColor.black.cgColor
         webView = wv
 
+        if let containerView {
+            pinWebView(wv, into: containerView)
+        }
+
         let html = buildPlayerHTML(useCdnFallback: !injectedLocalSdk)
         wv.loadHTMLString(html, baseURL: URL(string: "https://gua.local/"))
-        return wv
+    }
+
+    private func dispatchPlayIfReady() {
+        guard pageLoaded,
+              containerView != nil,
+              let url = pendingUrl,
+              webView != nil else {
+            return
+        }
+        if lastDispatchedUrl == url {
+            webView?.evaluateJavaScript("void (window.guaEnsurePlaying && window.guaEnsurePlaying());", completionHandler: nil)
+            return
+        }
+        lastDispatchedUrl = url
+        dispatchPlay(url: url, volume: currentVolume, muted: currentMuted)
     }
 
     private func dispatchPlay(url: String, volume: Float, muted: Bool) {
@@ -160,7 +280,8 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
               let urlLiteral = String(data: encoded, encoding: .utf8) else {
             return
         }
-        let js = "window.guaPlay && window.guaPlay(\(urlLiteral), \(volume), \(muted ? "true" : "false"));"
+        // 使用 void(...) 包裹 async 函数调用，避免 evaluateJavaScript 因返回 Promise 报错
+        let js = "void (window.guaPlay && window.guaPlay(\(urlLiteral), \(volume), \(muted ? "true" : "false")));"
         webView?.evaluateJavaScript(js) { [weak self] _, error in
             if let error {
                 Task { @MainActor in
@@ -174,16 +295,16 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         guard webView === self.webView else { return }
         pageLoaded = true
         appendDiagnosticLog("WKWebView didFinish navigation")
-        if let url = pendingUrl {
-            dispatchPlay(url: url, volume: currentVolume, muted: currentMuted)
-        }
+        dispatchPlayIfReady()
     }
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard webView === self.webView else { return }
         if (error as NSError).code == NSURLErrorCancelled { return }
         appendDiagnosticLog("WKWebView didFail navigation: \(error.localizedDescription)")
-        teardownWebView()
+        pendingUrl = nil
+        lastDispatchedUrl = nil
+        teardownWebViewNow()
         onPlaybackError?("直播画面加载失败，请稍后重试")
     }
 
@@ -191,7 +312,9 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         guard webView === self.webView else { return }
         if (error as NSError).code == NSURLErrorCancelled { return }
         appendDiagnosticLog("WKWebView didFailProvisionalNavigation: \(error.localizedDescription)")
-        teardownWebView()
+        pendingUrl = nil
+        lastDispatchedUrl = nil
+        teardownWebViewNow()
         onPlaybackError?("直播画面加载失败，请稍后重试")
     }
 

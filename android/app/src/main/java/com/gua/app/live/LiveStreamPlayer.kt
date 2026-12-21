@@ -15,5 +15,5 @@ interface LiveStreamPlayer {
     fun stop()
     fun setVolume(volume: Float)
     fun setMuted(muted: Boolean)
-    fun release()
+    suspend fun release()
 }

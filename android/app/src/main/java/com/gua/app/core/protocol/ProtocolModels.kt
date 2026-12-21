@@ -16,8 +16,6 @@ object AvatarSpec {
 object PacketKinds {
     const val PRESENCE = "presence"
     const val CHAT = "chat"
-    const val SYNC_REQ = "sync_req"
-    const val SYNC_RES = "sync_res"
 }
 
 object ChatTypes {
@@ -93,23 +91,6 @@ data class ChatItem(
         body = body
     )
 }
-
-@Serializable
-data class SyncReqData(
-    val reqId: String,
-    val targetUid: String,
-    val sinceTs: Long,
-    val limit: Int = 100
-)
-
-@Serializable
-data class SyncResData(
-    val reqId: String,
-    val toUid: String,
-    val idx: Int,
-    val tot: Int,
-    val items: List<ChatItem>
-)
 
 interface PacketCodec {
     fun encode(packet: DcPacket): ByteArray

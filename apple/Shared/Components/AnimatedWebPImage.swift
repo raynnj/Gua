@@ -80,20 +80,41 @@ final class AnimatedImageCache: @unchecked Sendable {
         if let cached = get(forKey: key) {
             return cached
         }
-        return await Task.detached(priority: .userInitiated) { [weak self] in
+        let work = Task.detached(priority: .userInitiated) { [weak self] () -> DecodedAnimatedFrames? in
+            guard !Task.isCancelled else { return nil }
             let url = Bundle.main.url(forResource: code, withExtension: "webp", subdirectory: "Emojis")
                 ?? Bundle.main.url(forResource: code, withExtension: "webp")
             guard let url,
+                  !Task.isCancelled,
                   let data = try? Data(contentsOf: url),
+                  !Task.isCancelled,
                   let decoded = Self.decodeFrames(from: data, maxPixelSize: Self.emojiMaxPixelSize) else {
                 return nil
             }
             self?.set(decoded, forKey: key)
             return decoded
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    static func decodeFramesAsync(from data: Data, maxPixelSize: CGFloat? = nil) async -> DecodedAnimatedFrames? {
+        let work = Task.detached(priority: .userInitiated) { () -> DecodedAnimatedFrames? in
+            guard !Task.isCancelled else { return nil }
+            return Self.decodeFrames(from: data, maxPixelSize: maxPixelSize)
+        }
+        return await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
     }
 
     static func decodeFrames(from data: Data, maxPixelSize: CGFloat? = nil) -> DecodedAnimatedFrames? {
+        guard !Task.isCancelled else { return nil }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             return nil
         }
@@ -106,6 +127,7 @@ final class AnimatedImageCache: @unchecked Sendable {
         durations.reserveCapacity(count)
 
         for idx in 0..<count {
+            if Task.isCancelled { return nil }
             guard let cg = createCGImage(from: source, at: idx, maxPixelSize: maxPixelSize) else {
                 continue
             }
@@ -113,7 +135,7 @@ final class AnimatedImageCache: @unchecked Sendable {
             durations.append(count > 1 ? frameDuration(from: source, at: idx) : 1.0)
         }
 
-        guard !frames.isEmpty else { return nil }
+        guard !Task.isCancelled, !frames.isEmpty else { return nil }
         return DecodedAnimatedFrames(frames: frames, durations: durations)
     }
 
@@ -252,6 +274,8 @@ public struct CustomEmojiIconView: View {
                 loadFailed = false
                 return
             }
+            decoded = nil
+            loadFailed = false
             let loaded = await AnimatedImageCache.shared.loadBundledEmojiAsync(code: code)
             guard !Task.isCancelled else { return }
             if let loaded {
@@ -300,28 +324,35 @@ public struct RemoteMediaImageView: View {
         .task(id: cacheKey) {
             if let cached = AnimatedImageCache.shared.get(forKey: "remote:\(cacheKey)") {
                 loadedFrames = cached
+                failed = false
                 return
             }
+            loadedFrames = nil
+            failed = false
             guard let url = URL(string: signedUrlString) else {
                 failed = true
                 return
             }
             do {
                 let (data, response) = try await URLSession.shared.data(from: url)
+                guard !Task.isCancelled else { return }
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                     failed = true
                     return
                 }
-                let decoded = await Task.detached(priority: .userInitiated) {
-                    AnimatedImageCache.decodeFrames(from: data, maxPixelSize: 1080)
-                }.value
+                let decoded = await AnimatedImageCache.decodeFramesAsync(from: data, maxPixelSize: 1080)
+                guard !Task.isCancelled else { return }
                 if let decoded {
                     AnimatedImageCache.shared.set(decoded, forKey: "remote:\(cacheKey)")
                     loadedFrames = decoded
+                    failed = false
                 } else {
                     failed = true
                 }
             } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                    return
+                }
                 failed = true
             }
         }

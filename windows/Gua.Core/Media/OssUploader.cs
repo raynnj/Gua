@@ -230,14 +230,17 @@ public sealed partial class OssUploader
             throw new InvalidOperationException("暂未启用文件上传功能");
         }
 
-        var fileInfo = new FileInfo(localFilePath);
-        if (!fileInfo.Exists)
+        var (fileName, fileSize, lastWriteTicks) = await Task.Run(() =>
         {
-            throw new FileNotFoundException("待上传文件不存在", localFilePath);
-        }
+            ct.ThrowIfCancellationRequested();
+            var fileInfo = new FileInfo(localFilePath);
+            if (!fileInfo.Exists)
+            {
+                throw new FileNotFoundException("待上传文件不存在", localFilePath);
+            }
+            return (fileInfo.Name, fileInfo.Length, fileInfo.LastWriteTimeUtc.Ticks);
+        }, ct).ConfigureAwait(false);
 
-        var fileName = fileInfo.Name;
-        var fileSize = fileInfo.Length;
         var mime = InferMimeType(rawMime, fileName);
         var kind = ResolveFileKind(mime, fileName);
         var ext = SanitizeFileExtension(fileName);
@@ -258,12 +261,17 @@ public sealed partial class OssUploader
                 "PUT", config.OssEndpoint, config.OssBucket, objectKey, mime,
                 config.OssAccessKeyId, config.OssAccessKeySecret);
 
+            var lastReportedPct = 0;
             progress?.Report(new UploadProgressInfo(fileName, 0, fileSize, 0, false));
             await using var fs = File.OpenRead(localFilePath);
             using var content = new ProgressStreamContent(fs, fileSize, mime, uploaded =>
             {
                 var pct = fileSize > 0 ? Math.Min(99, (int)(uploaded * 100 / fileSize)) : 100;
-                progress?.Report(new UploadProgressInfo(fileName, uploaded, fileSize, pct, false));
+                if (pct > lastReportedPct)
+                {
+                    lastReportedPct = pct;
+                    progress?.Report(new UploadProgressInfo(fileName, uploaded, fileSize, pct, false));
+                }
             });
 
             using var resp = await _http.PutAsync(putUrl, content, ct).ConfigureAwait(false);
@@ -285,7 +293,7 @@ public sealed partial class OssUploader
         }
 
         // >= 10MB 分片并发上传 + 断点续传（遇 HTTP 404 过期会话时自动清除旧断点并全新重传一次）
-        var fingerprint = $"{config.OssBucket}|{fileName}|{fileSize}|{fileInfo.LastWriteTimeUtc.Ticks}";
+        var fingerprint = $"{config.OssBucket}|{fileName}|{fileSize}|{lastWriteTicks}";
 
         for (var multipartAttempt = 0; multipartAttempt < 2; multipartAttempt++)
         {
@@ -314,7 +322,8 @@ public sealed partial class OssUploader
             }
 
             var inFlight = new ConcurrentDictionary<int, long>();
-            void EmitProgress()
+            var lastReportedPct = -1;
+            void EmitProgress(bool force = false)
             {
                 long uploaded = 0;
                 lock (_checkpointGate)
@@ -328,10 +337,23 @@ public sealed partial class OssUploader
                 foreach (var v in inFlight.Values) uploaded += v;
                 var clamped = Math.Min(fileSize, uploaded);
                 var pct = fileSize > 0 ? Math.Min(99, (int)(clamped * 100 / fileSize)) : 100;
+                if (!force)
+                {
+                    while (true)
+                    {
+                        var prev = Volatile.Read(ref lastReportedPct);
+                        if (pct <= prev) return;
+                        if (Interlocked.CompareExchange(ref lastReportedPct, pct, prev) == prev) break;
+                    }
+                }
+                else
+                {
+                    Volatile.Write(ref lastReportedPct, pct);
+                }
                 progress?.Report(new UploadProgressInfo(fileName, clamped, fileSize, pct, resumed));
             }
 
-            EmitProgress();
+            EmitProgress(force: true);
 
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             StaleMultipartUploadException? staleEx = null;
@@ -531,14 +553,15 @@ public sealed partial class OssUploader
     {
         try
         {
+            using var abortCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             var (signedUrl, _) = BuildPresignedUrl(
                 "DELETE", config.OssEndpoint, config.OssBucket, objectKey, string.Empty,
                 config.OssAccessKeyId, config.OssAccessKeySecret, subResource: $"uploadId={uploadId}");
-            using var _ = await _http.DeleteAsync(signedUrl).ConfigureAwait(false);
+            using var _ = await _http.DeleteAsync(signedUrl, abortCts.Token).ConfigureAwait(false);
         }
         catch
         {
-            // ignore cleanup error
+            // ignore cleanup error or timeout
         }
     }
 

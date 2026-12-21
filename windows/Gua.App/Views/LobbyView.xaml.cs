@@ -23,6 +23,7 @@ public sealed partial class LobbyView : UserControl
         InitializeComponent();
         _controller = controller;
         _onEnterRoom = onEnterRoom;
+        _controller.LifecycleStateChanged += OnLifecycleStateChanged;
         RefreshFromProfile();
     }
 
@@ -39,6 +40,25 @@ public sealed partial class LobbyView : UserControl
         RenderSelectedAvatar();
         RenderCategories();
         RenderAvatarGrid();
+        UpdateEnteringState(_controller.LifecycleState);
+    }
+
+    private void OnLifecycleStateChanged(RoomLifecycleState state) => UpdateEnteringState(state);
+
+    private void UpdateEnteringState(RoomLifecycleState state)
+    {
+        var isBusy = state != RoomLifecycleState.Idle;
+        var isEntering = state == RoomLifecycleState.Entering;
+        AvatarPickerCard.IsHitTestVisible = !isBusy;
+        AvatarPickerCard.Opacity = isBusy ? 0.6 : 1.0;
+        NicknameBox.IsEnabled = !isBusy;
+        RoomIdBox.IsEnabled = !isBusy;
+        RandomRoomButton.IsEnabled = !isBusy;
+        DefaultMicSwitch.IsEnabled = !isBusy;
+        EnterButton.IsEnabled = !isBusy;
+        EnterProgressRing.IsActive = isEntering;
+        EnterProgressRing.Visibility = isEntering ? Visibility.Visible : Visibility.Collapsed;
+        EnterButtonText.Text = isEntering ? "正在进入…" : "进入房间";
     }
 
     private void RenderSelectedAvatar()
@@ -159,6 +179,8 @@ public sealed partial class LobbyView : UserControl
 
     private void TryEnterRoom()
     {
+        if (_controller.LifecycleState != RoomLifecycleState.Idle) return;
+
         var roomId = RoomIdBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(roomId))
         {

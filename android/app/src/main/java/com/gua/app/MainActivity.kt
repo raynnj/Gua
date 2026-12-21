@@ -90,11 +90,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                if (state.currentRoomCode == null) {
+                if (state.lifecycleState == com.gua.app.ui.room.RoomLifecycleState.IDLE ||
+                    state.lifecycleState == com.gua.app.ui.room.RoomLifecycleState.ENTERING
+                ) {
                     JoinScreen(
                         nickname = state.profile.nickname,
                         avatarId = state.profile.avatarId,
                         joinMicEnabled = state.profile.joinMicEnabled,
+                        isEntering = state.lifecycleState == com.gua.app.ui.room.RoomLifecycleState.ENTERING,
                         onNicknameChange = viewModel::updateNickname,
                         onAvatarSelect = viewModel::updateAvatarId,
                         onJoinMicToggle = viewModel::updateJoinMicEnabled,
@@ -135,6 +138,7 @@ class MainActivity : ComponentActivity() {
             PackageManager.PERMISSION_GRANTED
 
     private fun requestPermissionsAndJoin(roomCode: String) {
+        if (viewModel.uiState.value.lifecycleState != com.gua.app.ui.room.RoomLifecycleState.IDLE) return
         val needed = mutableListOf<String>()
         if (!hasMicPermission()) {
             needed += Manifest.permission.RECORD_AUDIO

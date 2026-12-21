@@ -27,6 +27,7 @@
 
                 <!-- 36 套本地预设头像分类筛选 + 滚动网格 -->
                 <Border
+                    x:Name="AvatarPickerCard"
                     Background="{StaticResource GuaSurfaceBrush}"
                     BorderBrush="{StaticResource GuaBorderBrush}"
                     BorderThickness="1"
@@ -78,6 +79,7 @@
                         TextChanged="OnRoomIdTextChanged"
                         KeyDown="OnRoomInputKeyDown" />
                     <Button
+                        x:Name="RandomRoomButton"
                         Grid.Column="1"
                         Content="随机"
                         Height="42"
@@ -117,10 +119,9 @@
                     FontSize="13"
                     HorizontalAlignment="Center" />
 
-                <!-- 主按钮：进入房间 -->
+                <!-- 主按钮：进入房间（Entering 期间展示 ProgressRing + 正在进入…） -->
                 <Button
                     x:Name="EnterButton"
-                    Content="进入房间"
                     HorizontalAlignment="Stretch"
                     Height="46"
                     CornerRadius="14"
@@ -129,7 +130,21 @@
                     Foreground="White"
                     Background="{StaticResource GuaPrimaryGradient}"
                     BorderThickness="0"
-                    Click="OnEnterRoomClick" />
+                    Click="OnEnterRoomClick">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                        <ProgressRing
+                            x:Name="EnterProgressRing"
+                            Width="18"
+                            Height="18"
+                            IsActive="False"
+                            Visibility="Collapsed"
+                            Foreground="White" />
+                        <TextBlock
+                            x:Name="EnterButtonText"
+                            Text="进入房间"
+                            VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
             </StackPanel>
         </ScrollViewer>
     </Grid>

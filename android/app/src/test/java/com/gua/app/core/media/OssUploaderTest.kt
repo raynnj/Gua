@@ -1,5 +1,6 @@
 package com.gua.app.core.media
 
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -267,6 +268,65 @@ class OssUploaderTest {
                 val signed = uploader.resolveSignedGetUrl(rawUrl, nowSec = 1765980000L)
                 assertTrue(signed.contains("Signature="))
             } finally {
+                runCatching { serverSocket.close() }
+                serverThread.join(1_000L)
+            }
+        }
+
+    @Test
+    fun `executeCancellable propagates CancellationException rather than IOException when job is cancelled`() =
+        kotlinx.coroutines.runBlocking {
+            val accepted = java.util.concurrent.CountDownLatch(1)
+            val releaseServer = java.util.concurrent.CountDownLatch(1)
+            val serverSocket = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+            val serverThread = Thread {
+                runCatching {
+                    serverSocket.accept().use { _ ->
+                        accepted.countDown()
+                        releaseServer.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }
+            }.apply { start() }
+
+            try {
+                val cfg = com.gua.app.config.CloudConfig(
+                    artcAppId = "",
+                    artcAppKey = "",
+                    livePushDomain = "",
+                    livePlayDomain = "",
+                    liveAppName = "gua",
+                    liveAuthKey = "",
+                    ossEndpoint = "https://oss-cn-shanghai.aliyuncs.com",
+                    ossBucket = "my-bucket",
+                    ossAccessKeyId = "AK_MOCK",
+                    ossAccessKeySecret = "SK_MOCK_SECRET",
+                    ossPublicBaseUrl = ""
+                )
+                val uploader = OssUploader(
+                    config = cfg,
+                    baseUrlOverride = "http://127.0.0.1:${serverSocket.localPort}"
+                )
+
+                var caughtError: Throwable? = null
+                val job = launch(kotlinx.coroutines.Dispatchers.IO) {
+                    try {
+                        uploader.initiateMultipart("gua/20261221/cancel.bin", "application/octet-stream")
+                    } catch (t: Throwable) {
+                        caughtError = t
+                        throw t
+                    }
+                }
+
+                assertTrue("Server should accept connection", accepted.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                job.cancel()
+                job.join()
+
+                assertTrue(
+                    "Cancelled HTTP request must propagate CancellationException, got $caughtError",
+                    caughtError is kotlinx.coroutines.CancellationException
+                )
+            } finally {
+                releaseServer.countDown()
                 runCatching { serverSocket.close() }
                 serverThread.join(1_000L)
             }

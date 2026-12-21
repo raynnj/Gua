@@ -18,6 +18,7 @@ import com.gua.app.MainActivity
  * 房间语音后台保活前台服务：
  * - 进房时启动，退房时立即停止，防止后台空跑
  * - 通知栏提供一键闭麦/开麦与退房操作
+ * - 运行中更新通知直接调用 NotificationManager.notify()，避免 Android 12-15 后台二次调 startForegroundService/startForeground(MICROPHONE) 触发系统限制
  */
 class VoiceKeepAliveService : Service() {
 
@@ -30,21 +31,23 @@ class VoiceKeepAliveService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_LEAVE_ROOM -> {
+                isServiceRunning = false
                 onLeaveRoomAction?.invoke()
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                isServiceRunning = false
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                 stopSelf()
                 return START_NOT_STICKY
             }
             else -> {
                 val roomCode = intent?.getStringExtra(EXTRA_ROOM_CODE).orEmpty()
                 val micMuted = intent?.getBooleanExtra(EXTRA_MIC_MUTED, false) ?: false
-                ensureChannel()
-                val notification = buildNotification(roomCode, micMuted)
+                ensureChannel(this)
+                val notification = buildNotification(this, roomCode, micMuted)
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         startForeground(
@@ -56,10 +59,13 @@ class VoiceKeepAliveService : Service() {
                     } else {
                         startForeground(NOTIFICATION_ID, notification)
                     }
+                    isServiceRunning = true
                 } catch (_: SecurityException) {
+                    isServiceRunning = false
                     stopSelf()
                 } catch (_: IllegalStateException) {
                     // Android 12+ ForegroundServiceStartNotAllowedException 继承自 IllegalStateException
+                    isServiceRunning = false
                     stopSelf()
                 }
             }
@@ -67,61 +73,17 @@ class VoiceKeepAliveService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onDestroy() {
+        isServiceRunning = false
+        super.onDestroy()
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
+        isServiceRunning = false
         onLeaveRoomAction?.invoke()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
         super.onTaskRemoved(rootIntent)
-    }
-
-    private fun ensureChannel() {
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        if (manager.getNotificationChannel(CHANNEL_ID) == null) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "语音通话",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "保持房间语音在后台正常运行"
-                setShowBadge(false)
-            }
-            manager.createNotificationChannel(channel)
-        }
-    }
-
-    private fun buildNotification(roomCode: String, micMuted: Boolean): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val toggleMicIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, VoiceKeepAliveService::class.java).setAction(ACTION_TOGGLE_MIC),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val leaveIntent = PendingIntent.getService(
-            this,
-            2,
-            Intent(this, VoiceKeepAliveService::class.java).setAction(ACTION_LEAVE_ROOM),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("正在房间 $roomCode 语音中")
-            .setContentText(if (micMuted) "麦克风已关闭" else "麦克风已开启")
-            .setOngoing(true)
-            .setContentIntent(openIntent)
-            .addAction(0, if (micMuted) "开麦" else "闭麦", toggleMicIntent)
-            .addAction(0, "退房", leaveIntent)
-            .build()
     }
 
     companion object {
@@ -134,10 +96,42 @@ class VoiceKeepAliveService : Service() {
         private const val ACTION_LEAVE_ROOM = "com.gua.app.action.LEAVE_ROOM"
         private const val ACTION_STOP = "com.gua.app.action.STOP_VOICE"
 
-        var onToggleMicAction: (() -> Unit)? = null
-        var onLeaveRoomAction: (() -> Unit)? = null
+        private val callbackLock = Any()
+        private var callbackOwner: Any? = null
+        @Volatile var onToggleMicAction: (() -> Unit)? = null
+        @Volatile var onLeaveRoomAction: (() -> Unit)? = null
+        @Volatile private var isServiceRunning: Boolean = false
 
-        fun startOrUpdate(context: Context, roomCode: String, micMuted: Boolean) {
+        fun registerCallbacks(
+            owner: Any,
+            onToggleMic: () -> Unit,
+            onLeaveRoom: () -> Unit
+        ) {
+            synchronized(callbackLock) {
+                callbackOwner = owner
+                onToggleMicAction = onToggleMic
+                onLeaveRoomAction = onLeaveRoom
+            }
+        }
+
+        fun unregisterCallbacks(owner: Any) {
+            synchronized(callbackLock) {
+                if (callbackOwner === owner) {
+                    callbackOwner = null
+                    onToggleMicAction = null
+                    onLeaveRoomAction = null
+                }
+            }
+        }
+
+        /**
+         * 进房成功时启动前台服务；若已在运行，仅通过 NotificationManager 刷新通知，绝不再次调用 startForegroundService。
+         */
+        fun start(context: Context, roomCode: String, micMuted: Boolean) {
+            if (isServiceRunning) {
+                updateNotification(context, roomCode, micMuted)
+                return
+            }
             val intent = Intent(context, VoiceKeepAliveService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_ROOM_CODE, roomCode)
@@ -152,10 +146,75 @@ class VoiceKeepAliveService : Service() {
             }
         }
 
+        /**
+         * 运行中刷新麦克风状态通知：直接通过 NotificationManager.notify() 更新，
+         * 避免在后台（如点击通知栏闭麦按钮时）调用 startForegroundService/startForeground(MICROPHONE) 触发系统限制。
+         */
+        fun updateNotification(context: Context, roomCode: String, micMuted: Boolean) {
+            if (!isServiceRunning) return
+            val appCtx = context.applicationContext
+            ensureChannel(appCtx)
+            val manager = appCtx.getSystemService(NotificationManager::class.java) ?: return
+            runCatching {
+                manager.notify(NOTIFICATION_ID, buildNotification(appCtx, roomCode, micMuted))
+            }
+        }
+
         fun stop(context: Context) {
+            isServiceRunning = false
             runCatching {
                 context.stopService(Intent(context, VoiceKeepAliveService::class.java))
             }
+        }
+
+        private fun ensureChannel(context: Context) {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "语音通话",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "保持房间语音在后台正常运行"
+                    setShowBadge(false)
+                }
+                manager.createNotificationChannel(channel)
+            }
+        }
+
+        private fun buildNotification(context: Context, roomCode: String, micMuted: Boolean): Notification {
+            val openIntent = PendingIntent.getActivity(
+                context,
+                0,
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+            val toggleMicIntent = PendingIntent.getService(
+                context,
+                1,
+                Intent(context, VoiceKeepAliveService::class.java).setAction(ACTION_TOGGLE_MIC),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+            val leaveIntent = PendingIntent.getService(
+                context,
+                2,
+                Intent(context, VoiceKeepAliveService::class.java).setAction(ACTION_LEAVE_ROOM),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("正在房间 $roomCode 语音中")
+                .setContentText(if (micMuted) "麦克风已关闭" else "麦克风已开启")
+                .setOngoing(true)
+                .setContentIntent(openIntent)
+                .addAction(0, if (micMuted) "开麦" else "闭麦", toggleMicIntent)
+                .addAction(0, "退房", leaveIntent)
+                .build()
         }
     }
 }

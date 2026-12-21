@@ -27,11 +27,19 @@ public struct MacRoomScreen: View {
     @State private var previewImageFile: FileBody?
 
     public var body: some View {
-        Group {
-            if viewModel.isLandscapeFullscreen && viewModel.watchingStream != nil {
-                MacTheaterLiveOverlay(viewModel: viewModel)
-            } else {
-                standardDesktopBody
+        let isLeaving = viewModel.lifecycleState == .leaving
+        ZStack {
+            Group {
+                if viewModel.isLandscapeFullscreen && viewModel.watchingStream != nil {
+                    MacTheaterLiveOverlay(viewModel: viewModel)
+                } else {
+                    standardDesktopBody
+                }
+            }
+            .disabled(isLeaving)
+
+            if isLeaving {
+                LeavingRoomOverlayView()
             }
         }
         .sheet(isPresented: $showObsSheet) {
@@ -481,47 +489,78 @@ public struct MacRoomScreen: View {
     }
 
     private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard viewModel.lifecycleState == .inRoom else { return false }
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             return false
         }
         let vm = viewModel
+        let originSessionSeq = vm.roomSessionSeq
         provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
             guard let data,
                   let url = URL(dataRepresentation: data, relativeTo: nil) else {
                 return
             }
             Task { @MainActor in
-                MacRoomScreen.importDocument(url, into: vm)
+                guard vm.roomSessionSeq == originSessionSeq, vm.lifecycleState == .inRoom else { return }
+                MacRoomScreen.importDocument(url, into: vm, expectedSessionSeq: originSessionSeq)
             }
         }
         return true
     }
 
     private func handleImportedDocument(_ sourceUrl: URL) {
-        MacRoomScreen.importDocument(sourceUrl, into: viewModel)
+        MacRoomScreen.importDocument(sourceUrl, into: viewModel, expectedSessionSeq: viewModel.roomSessionSeq)
     }
 
     @MainActor
-    private static func importDocument(_ sourceUrl: URL, into viewModel: RoomViewModel) {
-        Task.detached(priority: .userInitiated) {
-            let accessed = sourceUrl.startAccessingSecurityScopedResource()
-            defer { if accessed { sourceUrl.stopAccessingSecurityScopedResource() } }
-            let fileName = sourceUrl.lastPathComponent.isEmpty
-                ? "file_\(Int(Date().timeIntervalSince1970))"
-                : sourceUrl.lastPathComponent
-            let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("gua_uploads", isDirectory: true)
-            do {
-                try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-                let dest = destDir.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
-                try FileManager.default.copyItem(at: sourceUrl, to: dest)
-                let mime = UTType(filenameExtension: dest.pathExtension)?.preferredMIMEType
-                await MainActor.run {
-                    viewModel.sendLocalFile(fileUrl: dest, fileName: fileName, mimeType: mime, deleteAfterUpload: true)
+    private static func importDocument(_ sourceUrl: URL, into viewModel: RoomViewModel, expectedSessionSeq: Int) {
+        viewModel.runRoomImportTask(expectedSessionSeq: expectedSessionSeq) { sessionSeq in
+            let copyWork = Task.detached(priority: .userInitiated) { () -> (url: URL, fileName: String, mime: String?)? in
+                guard !Task.isCancelled else { return nil }
+                let accessed = sourceUrl.startAccessingSecurityScopedResource()
+                defer { if accessed { sourceUrl.stopAccessingSecurityScopedResource() } }
+                let fileName = sourceUrl.lastPathComponent.isEmpty
+                    ? "file_\(Int(Date().timeIntervalSince1970))"
+                    : sourceUrl.lastPathComponent
+                let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("gua_uploads", isDirectory: true)
+                do {
+                    try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+                    let dest = destDir.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
+                    try FileManager.default.copyItem(at: sourceUrl, to: dest)
+                    if Task.isCancelled {
+                        try? FileManager.default.removeItem(at: dest)
+                        return nil
+                    }
+                    let mime = UTType(filenameExtension: dest.pathExtension)?.preferredMIMEType
+                    return (dest, fileName, mime)
+                } catch {
+                    return nil
                 }
-            } catch {
-                await MainActor.run {
-                    viewModel.toastMessage = "无法读取所选文件"
+            }
+            let copied = await withTaskCancellationHandler {
+                await copyWork.value
+            } onCancel: {
+                copyWork.cancel()
+            }
+
+            if Task.isCancelled || viewModel.roomSessionSeq != sessionSeq || viewModel.lifecycleState != .inRoom {
+                if let tempUrl = copied?.url {
+                    Task.detached(priority: .utility) {
+                        try? FileManager.default.removeItem(at: tempUrl)
+                    }
                 }
+                return
+            }
+            if let copied {
+                viewModel.sendLocalFile(
+                    fileUrl: copied.url,
+                    fileName: copied.fileName,
+                    mimeType: copied.mime,
+                    deleteAfterUpload: true,
+                    expectedSessionSeq: sessionSeq
+                )
+            } else {
+                viewModel.toastMessage = "无法读取所选文件"
             }
         }
     }

@@ -74,10 +74,15 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.gua.app.core.protocol.FileBody
 import com.gua.app.ui.theme.GuaColors
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+
+private val mediaCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 private object VideoThumbnailCache {
     private val cache = object : LruCache<String, Bitmap>(24) {}
@@ -547,13 +552,20 @@ private fun EmbeddedMediaPlayerBox(
     DisposableEffect(videoUrl) {
         onDispose {
             holder.released = true
-            runCatching { holder.player?.setSurface(null) }
-            runCatching { holder.player?.stop() }
-            runCatching { holder.player?.release() }
+            val mp = holder.player
+            val surf = holder.surface
             holder.player = null
-            mediaPlayer = null
-            runCatching { holder.surface?.release() }
             holder.surface = null
+            mediaPlayer = null
+            if (mp != null || surf != null) {
+                runCatching { mp?.setVolume(0f, 0f) }
+                mediaCleanupScope.launch {
+                    runCatching { mp?.setSurface(null) }
+                    runCatching { mp?.stop() }
+                    runCatching { mp?.release() }
+                    runCatching { surf?.release() }
+                }
+            }
         }
     }
 
@@ -669,8 +681,13 @@ private fun EmbeddedMediaPlayerBox(
                                         durationMs = prepared.duration.coerceAtLeast(0)
                                         val vol = if (isMuted) 0f else 1f
                                         prepared.setVolume(vol, vol)
-                                        prepared.start()
-                                        isPlaying = true
+                                        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                                            prepared.start()
+                                            isPlaying = true
+                                        } else {
+                                            isPlaying = false
+                                            showControls = true
+                                        }
                                         isCompleted = false
                                     }
                                     mp.setOnCompletionListener {

@@ -402,10 +402,36 @@ public struct ToastOverlayView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .task(id: toast) {
                     try? await Task.sleep(for: .seconds(2.6))
+                    guard !Task.isCancelled else { return }
                     withAnimation(.easeOut(duration: 0.2)) {
                         onConsume()
                     }
                 }
         }
+    }
+}
+
+/// 退房清理期间的半透明轻遮罩与转圈提示（锁定交互，防止重入）。
+public struct LeavingRoomOverlayView: View {
+    public init() {}
+
+    public var body: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+            HStack(spacing: 10) {
+                ProgressView()
+                    .tint(.white)
+                Text("正在退出…")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(GuaColors.textPrimary)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .glassEffect(.regular, in: .capsule)
+            .shadow(color: .black.opacity(0.35), radius: 14, y: 4)
+        }
+        .contentShape(Rectangle())
+        .transition(.opacity)
     }
 }

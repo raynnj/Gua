@@ -14,8 +14,6 @@ public static class PacketKinds
 {
     public const string Presence = "presence";
     public const string Chat = "chat";
-    public const string SyncReq = "sync_req";
-    public const string SyncRes = "sync_res";
 }
 
 public static class ChatTypes
@@ -100,19 +98,6 @@ public sealed record ChatItem(
         }
     }
 }
-
-public sealed record SyncReqData(
-    [property: JsonPropertyName("reqId")] string ReqId,
-    [property: JsonPropertyName("targetUid")] string TargetUid,
-    [property: JsonPropertyName("sinceTs")] long SinceTs,
-    [property: JsonPropertyName("limit")] int Limit);
-
-public sealed record SyncResData(
-    [property: JsonPropertyName("reqId")] string ReqId,
-    [property: JsonPropertyName("toUid")] string ToUid,
-    [property: JsonPropertyName("idx")] int Idx,
-    [property: JsonPropertyName("tot")] int Tot,
-    [property: JsonPropertyName("items")] List<ChatItem> Items);
 
 /// <summary>
 /// 报文编解码抽象，默认使用 UTF-8 JSON（忽略未知字段），预留切换二进制（如 Protobuf）扩展点。

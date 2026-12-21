@@ -69,11 +69,19 @@ public struct IOSRoomScreen: View {
     @State private var previewImageFile: FileBody?
 
     public var body: some View {
-        Group {
-            if viewModel.isLandscapeFullscreen && viewModel.watchingStream != nil {
-                IOSLandscapeLiveOverlay(viewModel: viewModel)
-            } else {
-                portraitBody
+        let isLeaving = viewModel.lifecycleState == .leaving
+        ZStack {
+            Group {
+                if viewModel.isLandscapeFullscreen && viewModel.watchingStream != nil {
+                    IOSLandscapeLiveOverlay(viewModel: viewModel)
+                } else {
+                    portraitBody
+                }
+            }
+            .disabled(isLeaving)
+
+            if isLeaving {
+                LeavingRoomOverlayView()
             }
         }
         .sheet(isPresented: $showObsSheet) {
@@ -96,16 +104,28 @@ public struct IOSRoomScreen: View {
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
             selectedPhotoItem = nil
-            Task {
-                if let picked = try? await newItem.loadTransferable(type: IOSPickedTempFile.self) {
-                    viewModel.sendLocalFile(
+            let vm = viewModel
+            let originSessionSeq = vm.roomSessionSeq
+            vm.runRoomImportTask(expectedSessionSeq: originSessionSeq) { sessionSeq in
+                let picked = try? await newItem.loadTransferable(type: IOSPickedTempFile.self)
+                if Task.isCancelled || vm.roomSessionSeq != sessionSeq || vm.lifecycleState != .inRoom {
+                    if let tempUrl = picked?.url {
+                        Task.detached(priority: .utility) {
+                            try? FileManager.default.removeItem(at: tempUrl)
+                        }
+                    }
+                    return
+                }
+                if let picked {
+                    vm.sendLocalFile(
                         fileUrl: picked.url,
                         fileName: picked.fileName,
                         mimeType: picked.mimeType,
-                        deleteAfterUpload: true
+                        deleteAfterUpload: true,
+                        expectedSessionSeq: sessionSeq
                     )
                 } else {
-                    viewModel.toastMessage = "无法读取所选媒体"
+                    vm.toastMessage = "无法读取所选媒体"
                 }
             }
         }
@@ -479,25 +499,54 @@ public struct IOSRoomScreen: View {
 
     private func handleImportedDocument(_ securityScopedUrl: URL) {
         let vm = viewModel
-        Task.detached(priority: .userInitiated) {
-            let accessed = securityScopedUrl.startAccessingSecurityScopedResource()
-            defer { if accessed { securityScopedUrl.stopAccessingSecurityScopedResource() } }
-            let fileName = securityScopedUrl.lastPathComponent.isEmpty
-                ? "file_\(Int(Date().timeIntervalSince1970))"
-                : securityScopedUrl.lastPathComponent
-            let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("gua_uploads", isDirectory: true)
-            do {
-                try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-                let dest = destDir.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
-                try FileManager.default.copyItem(at: securityScopedUrl, to: dest)
-                let mime = UTType(filenameExtension: dest.pathExtension)?.preferredMIMEType
-                await MainActor.run {
-                    vm.sendLocalFile(fileUrl: dest, fileName: fileName, mimeType: mime, deleteAfterUpload: true)
+        let originSessionSeq = vm.roomSessionSeq
+        vm.runRoomImportTask(expectedSessionSeq: originSessionSeq) { sessionSeq in
+            let copyWork = Task.detached(priority: .userInitiated) { () -> (url: URL, fileName: String, mime: String?)? in
+                guard !Task.isCancelled else { return nil }
+                let accessed = securityScopedUrl.startAccessingSecurityScopedResource()
+                defer { if accessed { securityScopedUrl.stopAccessingSecurityScopedResource() } }
+                let fileName = securityScopedUrl.lastPathComponent.isEmpty
+                    ? "file_\(Int(Date().timeIntervalSince1970))"
+                    : securityScopedUrl.lastPathComponent
+                let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("gua_uploads", isDirectory: true)
+                do {
+                    try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+                    let dest = destDir.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
+                    try FileManager.default.copyItem(at: securityScopedUrl, to: dest)
+                    if Task.isCancelled {
+                        try? FileManager.default.removeItem(at: dest)
+                        return nil
+                    }
+                    let mime = UTType(filenameExtension: dest.pathExtension)?.preferredMIMEType
+                    return (dest, fileName, mime)
+                } catch {
+                    return nil
                 }
-            } catch {
-                await MainActor.run {
-                    vm.toastMessage = "无法读取所选文件"
+            }
+            let copied = await withTaskCancellationHandler {
+                await copyWork.value
+            } onCancel: {
+                copyWork.cancel()
+            }
+
+            if Task.isCancelled || vm.roomSessionSeq != sessionSeq || vm.lifecycleState != .inRoom {
+                if let tempUrl = copied?.url {
+                    Task.detached(priority: .utility) {
+                        try? FileManager.default.removeItem(at: tempUrl)
+                    }
                 }
+                return
+            }
+            if let copied {
+                vm.sendLocalFile(
+                    fileUrl: copied.url,
+                    fileName: copied.fileName,
+                    mimeType: copied.mime,
+                    deleteAfterUpload: true,
+                    expectedSessionSeq: sessionSeq
+                )
+            } else {
+                vm.toastMessage = "无法读取所选文件"
             }
         }
     }

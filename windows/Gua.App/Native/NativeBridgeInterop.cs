@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -166,8 +167,12 @@ public sealed class NativeVoiceEngine : IVoiceEngine
     public event Action<IReadOnlyDictionary<string, bool>>? SpeakingStatesChanged;
 
     private readonly object _gate = new();
-    private readonly object _handleGate = new();
+    private readonly ReaderWriterLockSlim _handleLock = new();
+    private readonly BlockingCollection<Action> _voiceQueue = new();
+    private readonly Thread _voiceWorker;
+    private readonly TaskCompletionSource _initTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Dictionary<string, bool> _speaking = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, bool> _pendingSpeaking = new(StringComparer.Ordinal);
 
     // 强引用委托，防止 Native 回调期间被 GC 回收
     private readonly NativeBridgeDll.ArtcJoinCb _joinCb;
@@ -178,11 +183,14 @@ public sealed class NativeVoiceEngine : IVoiceEngine
     private readonly NativeBridgeDll.ArtcConnStatusCb _connStatusCb;
 
     private nint _handle;
+    private bool _isNativeAvailable;
     private volatile string _localUid = string.Empty;
     private volatile string? _activeRoomId;
+    private long _requestedJoinGen;
+    private long _nativeActiveJoinGen;
     private volatile bool _disposed;
 
-    public bool IsNativeAvailable { get; }
+    public bool IsNativeAvailable => Volatile.Read(ref _isNativeAvailable);
 
     public NativeVoiceEngine()
     {
@@ -193,12 +201,44 @@ public sealed class NativeVoiceEngine : IVoiceEngine
         _volumeCb = OnAudioVolume;
         _connStatusCb = OnConnectionStatus;
 
-        var caps = NativeBridgeDll.TryGetCapabilities();
-        IsNativeAvailable = (caps & NativeBridgeDll.CapArtc) != 0;
+        _voiceWorker = new Thread(RunVoiceWorker)
+        {
+            IsBackground = true,
+            Name = "Gua.NativeVoiceQueue",
+        };
+        _voiceWorker.Start();
 
-        if (caps != 0 || File.Exists(Path.Combine(AppContext.BaseDirectory, "Gua.NativeBridge.dll")))
+        // 将耗时的 ARTC SDK / WASAPI 初始化放到专用后台线程执行，绝不阻塞窗口首帧启动
+        EnqueueVoiceWork(InitializeNativeOnWorker);
+    }
+
+    public Task EnsureInitializedAsync() => _initTcs.Task;
+
+    private void RunVoiceWorker()
+    {
+        foreach (var work in _voiceQueue.GetConsumingEnumerable())
         {
             try
+            {
+                work();
+            }
+            catch
+            {
+                // isolated per-work-item failure
+            }
+        }
+    }
+
+    private void InitializeNativeOnWorker()
+    {
+        try
+        {
+            if (_disposed) return;
+            var caps = NativeBridgeDll.TryGetCapabilities();
+            var available = (caps & NativeBridgeDll.CapArtc) != 0;
+            Volatile.Write(ref _isNativeAvailable, available);
+
+            if (caps != 0 || File.Exists(Path.Combine(AppContext.BaseDirectory, "Gua.NativeBridge.dll")))
             {
                 var cbs = new NativeBridgeDll.ArtcCallbacks
                 {
@@ -210,92 +250,212 @@ public sealed class NativeVoiceEngine : IVoiceEngine
                     OnAudioVolume = _volumeCb,
                     OnConnectionStatus = _connStatusCb,
                 };
-                _handle = NativeBridgeDll.gua_artc_create(ref cbs);
+                var created = NativeBridgeDll.gua_artc_create(ref cbs);
+                _handleLock.EnterWriteLock();
+                try
+                {
+                    if (_disposed)
+                    {
+                        if (created != nint.Zero)
+                        {
+                            try { NativeBridgeDll.gua_artc_destroy(created); } catch { /* ignore */ }
+                        }
+                    }
+                    else
+                    {
+                        _handle = created;
+                    }
+                }
+                finally
+                {
+                    _handleLock.ExitWriteLock();
+                }
             }
-            catch
-            {
-                _handle = nint.Zero;
-            }
+        }
+        catch
+        {
+            Volatile.Write(ref _isNativeAvailable, false);
+        }
+        finally
+        {
+            _initTcs.TrySetResult();
+        }
+    }
+
+    private void EnqueueVoiceWork(Action action)
+    {
+        if (_disposed) return;
+        try
+        {
+            _voiceQueue.Add(action);
+        }
+        catch (InvalidOperationException)
+        {
+            // queue already completed during Dispose
         }
     }
 
     public Task JoinRoomAsync(string appId, string appKey, string roomId, string userId, string userName, bool micEnabled)
     {
-        _localUid = userId;
-        _activeRoomId = roomId;
-        ConnectionStateChanged?.Invoke(VoiceConnectionState.Connecting, "正在连接语音房间...");
-
-        var unavailable = false;
-        var rc = 0;
-        lock (_handleGate)
+        if (_disposed)
         {
-            if (_disposed || _handle == nint.Zero || !IsNativeAvailable)
-            {
-                unavailable = true;
-            }
-            else
-            {
-                var token = AliyunSigner.BuildArtcBase64Token(appId, appKey, roomId, userId);
-                rc = NativeBridgeDll.gua_artc_join_channel(_handle, token, roomId, userId, userName, micEnabled ? 1 : 0);
-            }
-        }
-
-        if (unavailable)
-        {
-            ConnectionStateChanged?.Invoke(VoiceConnectionState.Failed, "语音服务暂不可用，请稍后重试");
             return Task.CompletedTask;
         }
-        if (rc != 0)
+
+        var joinGen = Interlocked.Increment(ref _requestedJoinGen);
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        EnqueueVoiceWork(() =>
         {
-            ConnectionStateChanged?.Invoke(VoiceConnectionState.Failed, "进入语音房间失败，请稍后重试");
+            try
+            {
+                if (_disposed || Volatile.Read(ref _requestedJoinGen) != joinGen)
+                {
+                    return;
+                }
+
+                var unavailable = false;
+                var rc = 0;
+
+                _handleLock.EnterReadLock();
+                try
+                {
+                    if (_disposed || _handle == nint.Zero || !IsNativeAvailable)
+                    {
+                        unavailable = true;
+                    }
+                    else if (Volatile.Read(ref _requestedJoinGen) == joinGen)
+                    {
+                        // 仅在真正进入本次原生 join 前激活 nativeActiveJoinGen，
+                        // 确保上一次 LeaveRoom 的迟到回调在旧房间彻底离开前绝不会命中新房间
+                        _localUid = userId;
+                        _activeRoomId = roomId;
+                        Volatile.Write(ref _nativeActiveJoinGen, joinGen);
+
+                        var token = AliyunSigner.BuildArtcBase64Token(appId, appKey, roomId, userId);
+                        rc = NativeBridgeDll.gua_artc_join_channel(_handle, token, roomId, userId, userName, micEnabled ? 1 : 0);
+                    }
+                }
+                finally
+                {
+                    _handleLock.ExitReadLock();
+                }
+
+                if (unavailable)
+                {
+                    Volatile.Write(ref _nativeActiveJoinGen, 0);
+                    _activeRoomId = null;
+                    DispatchConnectionStateAsync(joinGen, VoiceConnectionState.Failed, "语音服务暂不可用，请稍后重试", ignoreGenCheck: true);
+                }
+                else if (rc != 0)
+                {
+                    DispatchConnectionStateAsync(joinGen, VoiceConnectionState.Failed, "进入语音房间失败，请稍后重试");
+                }
+            }
+            finally
+            {
+                tcs.TrySetResult();
+            }
+        });
+
+        if (_disposed)
+        {
+            tcs.TrySetResult();
         }
-        return Task.CompletedTask;
+        return tcs.Task;
     }
 
     public Task LeaveRoomAsync()
     {
+        // 立刻递增请求代际并清零活跃原生代际，瞬时屏蔽所有旧房延迟回调
+        Interlocked.Increment(ref _requestedJoinGen);
+        Volatile.Write(ref _nativeActiveJoinGen, 0);
         _activeRoomId = null;
-        lock (_handleGate)
-        {
-            if (!_disposed && _handle != nint.Zero && IsNativeAvailable)
-            {
-                NativeBridgeDll.gua_artc_leave_channel(_handle);
-            }
-        }
+
         lock (_gate)
         {
             _speaking.Clear();
             _pendingSpeaking.Clear();
         }
-        ConnectionStateChanged?.Invoke(VoiceConnectionState.Disconnected, null);
-        return Task.CompletedTask;
+
+        if (_disposed)
+        {
+            return Task.CompletedTask;
+        }
+
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        EnqueueVoiceWork(() =>
+        {
+            try
+            {
+                _handleLock.EnterReadLock();
+                try
+                {
+                    if (!_disposed && _handle != nint.Zero && IsNativeAvailable)
+                    {
+                        NativeBridgeDll.gua_artc_leave_channel(_handle);
+                    }
+                }
+                finally
+                {
+                    _handleLock.ExitReadLock();
+                }
+
+                lock (_gate)
+                {
+                    _speaking.Clear();
+                    _pendingSpeaking.Clear();
+                }
+            }
+            finally
+            {
+                tcs.TrySetResult();
+            }
+        });
+
+        if (_disposed)
+        {
+            tcs.TrySetResult();
+        }
+        return tcs.Task;
     }
 
     public void SetMicMuted(bool muted)
     {
-        lock (_handleGate)
+        _handleLock.EnterReadLock();
+        try
         {
             if (!_disposed && _handle != nint.Zero && IsNativeAvailable)
             {
                 NativeBridgeDll.gua_artc_mute_local_mic(_handle, muted ? 1 : 0);
             }
         }
+        finally
+        {
+            _handleLock.ExitReadLock();
+        }
     }
 
     public void SetDeafened(bool deafened)
     {
-        lock (_handleGate)
+        _handleLock.EnterReadLock();
+        try
         {
             if (!_disposed && _handle != nint.Zero && IsNativeAvailable)
             {
                 NativeBridgeDll.gua_artc_set_deafened(_handle, deafened ? 1 : 0);
             }
         }
+        finally
+        {
+            _handleLock.ExitReadLock();
+        }
     }
 
     public void SetPlayoutVolume(float volume)
     {
-        lock (_handleGate)
+        _handleLock.EnterReadLock();
+        try
         {
             if (!_disposed && _handle != nint.Zero && IsNativeAvailable)
             {
@@ -303,15 +463,24 @@ public sealed class NativeVoiceEngine : IVoiceEngine
                 NativeBridgeDll.gua_artc_set_playout_volume(_handle, pct);
             }
         }
+        finally
+        {
+            _handleLock.ExitReadLock();
+        }
     }
 
     public bool SendDataChannelMessage(byte[] payload)
     {
-        if (payload.Length == 0) return false;
-        lock (_handleGate)
+        if (payload.Length == 0 || Volatile.Read(ref _nativeActiveJoinGen) == 0) return false;
+        _handleLock.EnterReadLock();
+        try
         {
             if (_disposed || _handle == nint.Zero || !IsNativeAvailable) return false;
             return NativeBridgeDll.gua_artc_send_data_channel(_handle, payload, payload.Length) == 0;
+        }
+        finally
+        {
+            _handleLock.ExitReadLock();
         }
     }
 
@@ -323,19 +492,29 @@ public sealed class NativeVoiceEngine : IVoiceEngine
 
     public bool SetRecordingDevice(string deviceId)
     {
-        lock (_handleGate)
+        _handleLock.EnterReadLock();
+        try
         {
             return !_disposed && _handle != nint.Zero && IsNativeAvailable &&
                    NativeBridgeDll.gua_artc_set_recording_device(_handle, deviceId) == 0;
+        }
+        finally
+        {
+            _handleLock.ExitReadLock();
         }
     }
 
     public bool SetPlayoutDevice(string deviceId)
     {
-        lock (_handleGate)
+        _handleLock.EnterReadLock();
+        try
         {
             return !_disposed && _handle != nint.Zero && IsNativeAvailable &&
                    NativeBridgeDll.gua_artc_set_playout_device(_handle, deviceId) == 0;
+        }
+        finally
+        {
+            _handleLock.ExitReadLock();
         }
     }
 
@@ -343,12 +522,17 @@ public sealed class NativeVoiceEngine : IVoiceEngine
     {
         var buf = new byte[16 * 1024];
         int len;
-        lock (_handleGate)
+        _handleLock.EnterReadLock();
+        try
         {
             if (_disposed || _handle == nint.Zero || !IsNativeAvailable) return [];
             len = isRecording
                 ? NativeBridgeDll.gua_artc_get_recording_devices_json(_handle, buf, buf.Length)
                 : NativeBridgeDll.gua_artc_get_playout_devices_json(_handle, buf, buf.Length);
+        }
+        finally
+        {
+            _handleLock.ExitReadLock();
         }
         if (len <= 0) return [];
         try
@@ -367,19 +551,38 @@ public sealed class NativeVoiceEngine : IVoiceEngine
     {
         var buf = new byte[1024];
         int len;
-        lock (_handleGate)
+        _handleLock.EnterReadLock();
+        try
         {
             if (_disposed || _handle == nint.Zero || !IsNativeAvailable) return null;
             len = isRecording
                 ? NativeBridgeDll.gua_artc_get_current_recording_device(_handle, buf, buf.Length)
                 : NativeBridgeDll.gua_artc_get_current_playout_device(_handle, buf, buf.Length);
         }
+        finally
+        {
+            _handleLock.ExitReadLock();
+        }
         return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : null;
+    }
+
+    private void DispatchConnectionStateAsync(long expectedGen, VoiceConnectionState state, string? hint, bool ignoreGenCheck = false)
+    {
+        // 一律异步派发到线程池，杜绝原生回调内联重入 NativeVoiceEngine / 锁导致自死锁
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            if (_disposed) return;
+            if (!ignoreGenCheck && Volatile.Read(ref _nativeActiveJoinGen) != expectedGen) return;
+            if (ignoreGenCheck && Volatile.Read(ref _requestedJoinGen) != expectedGen) return;
+            ConnectionStateChanged?.Invoke(state, hint);
+        });
     }
 
     private void OnJoinResult(nint _, int result, string channelId, string userId)
     {
-        if (_disposed) return;
+        var activeGen = Volatile.Read(ref _nativeActiveJoinGen);
+        if (_disposed || activeGen == 0) return;
+
         var activeRoom = _activeRoomId;
         if (string.IsNullOrEmpty(activeRoom) ||
             (!string.IsNullOrEmpty(channelId) && !string.Equals(channelId, activeRoom, StringComparison.Ordinal)))
@@ -388,57 +591,60 @@ public sealed class NativeVoiceEngine : IVoiceEngine
         }
         if (result == 0)
         {
-            ConnectionStateChanged?.Invoke(VoiceConnectionState.Connected, null);
+            DispatchConnectionStateAsync(activeGen, VoiceConnectionState.Connected, null);
         }
         else
         {
-            ConnectionStateChanged?.Invoke(VoiceConnectionState.Failed, "进入语音房间失败，请稍后重试");
+            DispatchConnectionStateAsync(activeGen, VoiceConnectionState.Failed, "进入语音房间失败，请稍后重试");
         }
     }
 
     private void OnLeaveResult(nint _, int result)
     {
         // 忽略旧房间延迟到达的退房回调，避免覆盖新房间连接状态
-        if (_disposed || !string.IsNullOrEmpty(_activeRoomId)) return;
+        if (_disposed || Volatile.Read(ref _nativeActiveJoinGen) != 0) return;
     }
 
     private void OnConnectionStatus(nint _, int status, int reason)
     {
-        if (_disposed || string.IsNullOrEmpty(_activeRoomId)) return;
+        var activeGen = Volatile.Read(ref _nativeActiveJoinGen);
+        if (_disposed || activeGen == 0 || string.IsNullOrEmpty(_activeRoomId)) return;
+
         switch (status)
         {
             case NativeBridgeDll.ArtcConnConnected:
-                ConnectionStateChanged?.Invoke(VoiceConnectionState.Connected, null);
+                DispatchConnectionStateAsync(activeGen, VoiceConnectionState.Connected, null);
                 break;
             case NativeBridgeDll.ArtcConnReconnecting:
-                ConnectionStateChanged?.Invoke(VoiceConnectionState.Reconnecting, "正在重连…");
+                DispatchConnectionStateAsync(activeGen, VoiceConnectionState.Reconnecting, "正在重连…");
                 break;
             case NativeBridgeDll.ArtcConnFailed:
-                ConnectionStateChanged?.Invoke(VoiceConnectionState.Failed, "语音连接已断开");
+                DispatchConnectionStateAsync(activeGen, VoiceConnectionState.Failed, "语音连接已断开");
                 break;
         }
     }
 
     private void OnPeerPresence(nint _, string uid, int isOnline)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(uid)) return;
+        var activeGen = Volatile.Read(ref _nativeActiveJoinGen);
+        if (_disposed || activeGen == 0 || string.IsNullOrWhiteSpace(uid)) return;
         if (isOnline != 0) RemoteUserOnline?.Invoke(uid);
         else RemoteUserOffline?.Invoke(uid);
     }
 
     private void OnDataChannelMsg(nint _, string uid, nint data, int length)
     {
-        if (_disposed || data == nint.Zero || length <= 0 || length > 4096) return;
+        var activeGen = Volatile.Read(ref _nativeActiveJoinGen);
+        if (_disposed || activeGen == 0 || data == nint.Zero || length <= 0 || length > 4096) return;
         var bytes = new byte[length];
         Marshal.Copy(data, bytes, 0, length);
         DataChannelMessageReceived?.Invoke(uid, bytes);
     }
 
-    private readonly Dictionary<string, bool> _pendingSpeaking = new(StringComparer.Ordinal);
-
     private void OnAudioVolume(nint _, string uid, int isSpeaking, int volume)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(uid)) return;
+        var activeGen = Volatile.Read(ref _nativeActiveJoinGen);
+        if (_disposed || activeGen == 0 || string.IsNullOrWhiteSpace(uid)) return;
         if (uid == "__reset__")
         {
             lock (_gate) _pendingSpeaking.Clear();
@@ -471,16 +677,51 @@ public sealed class NativeVoiceEngine : IVoiceEngine
 
     public void Dispose()
     {
-        lock (_handleGate)
+        if (_disposed) return;
+        _disposed = true;
+        Interlocked.Increment(ref _requestedJoinGen);
+        Volatile.Write(ref _nativeActiveJoinGen, 0);
+        _activeRoomId = null;
+
+        try { _voiceQueue.CompleteAdding(); } catch { /* ignore */ }
+        _initTcs.TrySetResult();
+
+        if (_handleLock.TryEnterWriteLock(TimeSpan.FromMilliseconds(250)))
         {
-            if (_disposed) return;
-            _disposed = true;
-            _activeRoomId = null;
-            if (_handle != nint.Zero)
+            try
             {
-                try { NativeBridgeDll.gua_artc_destroy(_handle); } catch { /* ignore */ }
-                _handle = nint.Zero;
+                DestroyHandleLocked();
             }
+            finally
+            {
+                _handleLock.ExitWriteLock();
+            }
+        }
+        else
+        {
+            // 若后台原生调用尚未返回，不阻塞关窗 UI 线程，转交后台线程安全收尾销毁
+            _ = Task.Run(() =>
+            {
+                _handleLock.EnterWriteLock();
+                try
+                {
+                    DestroyHandleLocked();
+                }
+                finally
+                {
+                    _handleLock.ExitWriteLock();
+                }
+            });
+        }
+    }
+
+    private void DestroyHandleLocked()
+    {
+        if (_handle != nint.Zero)
+        {
+            var h = _handle;
+            _handle = nint.Zero;
+            try { NativeBridgeDll.gua_artc_destroy(h); } catch { /* ignore */ }
         }
     }
 }
@@ -491,12 +732,14 @@ public sealed class NativeLiveStreamPlayer : ILiveStreamPlayer
     public event Action<int, int>? VideoSizeChanged;
 
     private readonly ReaderWriterLockSlim _handleLock = new();
+    private readonly TaskCompletionSource _initTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly NativeBridgeDll.RtsStateCb _stateCb;
     private readonly NativeBridgeDll.RtsVideoSizeCb _sizeCb;
     private nint _handle;
+    private bool _isNativeAvailable;
     private volatile bool _disposed;
 
-    public bool IsNativeAvailable { get; }
+    public bool IsNativeAvailable => Volatile.Read(ref _isNativeAvailable);
 
     public NativeLiveStreamPlayer()
     {
@@ -511,12 +754,22 @@ public sealed class NativeLiveStreamPlayer : ILiveStreamPlayer
             VideoSizeChanged?.Invoke(w, h);
         };
 
-        var caps = NativeBridgeDll.TryGetCapabilities();
-        IsNativeAvailable = (caps & NativeBridgeDll.CapRts) != 0 && (caps & NativeBridgeDll.CapFfmpeg) != 0;
+        // 后台异步创建 D3D11/RTS 原生上下文，避免启动期阻塞 UI 线程
+        _ = Task.Run(InitializeNativeAsync);
+    }
 
-        if (File.Exists(Path.Combine(AppContext.BaseDirectory, "Gua.NativeBridge.dll")))
+    public Task EnsureInitializedAsync() => _initTcs.Task;
+
+    private void InitializeNativeAsync()
+    {
+        try
         {
-            try
+            if (_disposed) return;
+            var caps = NativeBridgeDll.TryGetCapabilities();
+            var available = (caps & NativeBridgeDll.CapRts) != 0 && (caps & NativeBridgeDll.CapFfmpeg) != 0;
+            Volatile.Write(ref _isNativeAvailable, available);
+
+            if (File.Exists(Path.Combine(AppContext.BaseDirectory, "Gua.NativeBridge.dll")))
             {
                 var cbs = new NativeBridgeDll.RtsCallbacks
                 {
@@ -524,12 +777,35 @@ public sealed class NativeLiveStreamPlayer : ILiveStreamPlayer
                     OnStateChanged = _stateCb,
                     OnVideoSizeChanged = _sizeCb,
                 };
-                _handle = NativeBridgeDll.gua_rts_create(ref cbs);
+                var created = NativeBridgeDll.gua_rts_create(ref cbs);
+                _handleLock.EnterWriteLock();
+                try
+                {
+                    if (_disposed)
+                    {
+                        if (created != nint.Zero)
+                        {
+                            try { NativeBridgeDll.gua_rts_destroy(created); } catch { /* ignore */ }
+                        }
+                    }
+                    else
+                    {
+                        _handle = created;
+                    }
+                }
+                finally
+                {
+                    _handleLock.ExitWriteLock();
+                }
             }
-            catch
-            {
-                _handle = nint.Zero;
-            }
+        }
+        catch
+        {
+            Volatile.Write(ref _isNativeAvailable, false);
+        }
+        finally
+        {
+            _initTcs.TrySetResult();
         }
     }
 
@@ -587,7 +863,13 @@ public sealed class NativeLiveStreamPlayer : ILiveStreamPlayer
 
         if (unavailable && !_disposed)
         {
-            StateChanged?.Invoke(LivePlayerState.Error, "播放引擎尚未就绪");
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (!_disposed)
+                {
+                    StateChanged?.Invoke(LivePlayerState.Error, "播放引擎尚未就绪");
+                }
+            });
         }
     }
 
@@ -641,20 +923,63 @@ public sealed class NativeLiveStreamPlayer : ILiveStreamPlayer
 
     public void Dispose()
     {
-        _handleLock.EnterWriteLock();
-        try
+        if (_disposed) return;
+        _disposed = true;
+        _initTcs.TrySetResult();
+
+        // 在 UI 线程先解绑 SwapChainPanel 并静音，不等待可能阻塞在 rts->open/read 的后台操作
+        if (_handleLock.TryEnterReadLock(TimeSpan.FromMilliseconds(50)))
         {
-            if (_disposed) return;
-            _disposed = true;
-            if (_handle != nint.Zero)
+            try
             {
-                try { NativeBridgeDll.gua_rts_destroy(_handle); } catch { /* ignore */ }
-                _handle = nint.Zero;
+                if (_handle != nint.Zero)
+                {
+                    try { NativeBridgeDll.gua_rts_set_muted(_handle, 1); } catch { /* ignore */ }
+                    try { NativeBridgeDll.gua_rts_attach_swapchain_panel(_handle, nint.Zero); } catch { /* ignore */ }
+                }
+            }
+            finally
+            {
+                _handleLock.ExitReadLock();
             }
         }
-        finally
+
+        // 有界等待写锁：若后台正卡在 rts->open/read 中，转交后台线程释放，避免关窗无限挂起 UI 线程
+        if (_handleLock.TryEnterWriteLock(TimeSpan.FromMilliseconds(250)))
         {
-            _handleLock.ExitWriteLock();
+            try
+            {
+                DestroyHandleLocked();
+            }
+            finally
+            {
+                _handleLock.ExitWriteLock();
+            }
+        }
+        else
+        {
+            _ = Task.Run(() =>
+            {
+                _handleLock.EnterWriteLock();
+                try
+                {
+                    DestroyHandleLocked();
+                }
+                finally
+                {
+                    _handleLock.ExitWriteLock();
+                }
+            });
+        }
+    }
+
+    private void DestroyHandleLocked()
+    {
+        if (_handle != nint.Zero)
+        {
+            var h = _handle;
+            _handle = nint.Zero;
+            try { NativeBridgeDll.gua_rts_destroy(h); } catch { /* ignore */ }
         }
     }
 }

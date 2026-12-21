@@ -7,7 +7,7 @@ public final class AliRtsLivePlayer: LiveStreamPlayer {
 
     public init() {
         bridge.onPlaybackError = { [weak self] message in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.onPlaybackError?(message)
             }
         }

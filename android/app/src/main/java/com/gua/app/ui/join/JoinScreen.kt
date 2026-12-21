@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Casino
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -67,6 +68,7 @@ fun JoinScreen(
     nickname: String,
     avatarId: Int,
     joinMicEnabled: Boolean,
+    isEntering: Boolean = false,
     onNicknameChange: (String) -> Unit,
     onAvatarSelect: (Int) -> Unit,
     onJoinMicToggle: (Boolean) -> Unit,
@@ -157,7 +159,7 @@ fun JoinScreen(
                                         Modifier
                                     }
                                 )
-                                .clickable { activeCategory = cat.id }
+                                .clickable(enabled = !isEntering) { activeCategory = cat.id }
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                             contentAlignment = Alignment.Center
                         ) {
@@ -193,7 +195,7 @@ fun JoinScreen(
                                         Modifier.alpha(0.72f)
                                     }
                                 )
-                                .clickable { onAvatarSelect(item.id) },
+                                .clickable(enabled = !isEntering) { onAvatarSelect(item.id) },
                             contentAlignment = Alignment.Center
                         ) {
                             PresetAvatar(avatarId = item.id, size = 42.dp)
@@ -226,6 +228,7 @@ fun JoinScreen(
                                 onNicknameChange(it)
                             }
                         },
+                        enabled = !isEntering,
                         singleLine = true,
                         cursorBrush = SolidColor(GuaColors.Accent),
                         textStyle = TextStyle(
@@ -274,6 +277,7 @@ fun JoinScreen(
                                 }.take(32)
                                 roomCode = filtered
                             },
+                            enabled = !isEntering,
                             singleLine = true,
                             cursorBrush = SolidColor(GuaColors.Accent),
                             textStyle = TextStyle(
@@ -291,7 +295,7 @@ fun JoinScreen(
                             .size(34.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(Color(0x0FFFFFFF))
-                            .clickable {
+                            .clickable(enabled = !isEntering) {
                                 roomCode = Random.nextInt(1000, 10000).toString()
                             },
                         contentAlignment = Alignment.Center
@@ -320,6 +324,7 @@ fun JoinScreen(
                     Switch(
                         checked = joinMicEnabled,
                         onCheckedChange = onJoinMicToggle,
+                        enabled = !isEntering,
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = GuaColors.Accent,
@@ -333,7 +338,7 @@ fun JoinScreen(
 
         Spacer(modifier = Modifier.height(24.dp))
 
-        // 主进房按钮
+        // 主进房按钮（进房准备期锁定表单并显示转圈 +「正在进入…」）
         Button(
             onClick = {
                 val targetRoom = roomCode.trim().ifBlank {
@@ -341,22 +346,46 @@ fun JoinScreen(
                 }
                 onEnterRoom(targetRoom)
             },
+            enabled = !isEntering,
             shape = RoundedCornerShape(18.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Color.Transparent,
+                disabledContainerColor = Color.Transparent
+            ),
             modifier = Modifier
                 .fillMaxWidth()
                 .height(52.dp)
+                .alpha(if (isEntering) 0.78f else 1f)
                 .clip(RoundedCornerShape(18.dp))
                 .background(
                     Brush.linearGradient(listOf(GuaColors.Accent, GuaColors.AccentEnd))
                 )
         ) {
-            Text(
-                text = "进入房间",
-                color = Color.White,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold
-            )
+            if (isEntering) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "正在进入…",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            } else {
+                Text(
+                    text = "进入房间",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ public struct MacJoinScreen: View {
     public let nickname: String
     public let avatarId: Int
     public let joinMicEnabled: Bool
+    public let isEntering: Bool
     public let onNicknameChange: (String) -> Void
     public let onAvatarSelect: (Int) -> Void
     public let onJoinMicToggle: (Bool) -> Void
@@ -182,21 +183,31 @@ public struct MacJoinScreen: View {
                     )
 
                     Button(action: submitEnterRoom) {
-                        Text("进入房间")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 44)
-                            .background(GuaColors.accentGradient)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        HStack(spacing: 8) {
+                            if isEntering {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(.white)
+                            }
+                            Text(isEntering ? "正在进入…" : "进入房间")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(GuaColors.accentGradient)
+                        .opacity(isEntering ? 0.85 : 1.0)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .disabled(isEntering)
                 }
                 .frame(maxWidth: 440)
                 .padding(.horizontal, 28)
                 .padding(.vertical, 28)
                 .frame(maxWidth: .infinity)
             }
+            .disabled(isEntering)
         }
         .onAppear {
             if !nicknameEdited { nicknameInput = nickname }
@@ -207,6 +218,7 @@ public struct MacJoinScreen: View {
     }
 
     private func submitEnterRoom() {
+        guard !isEntering else { return }
         let trimmed = roomCode.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = trimmed.isEmpty ? String(Int.random(in: 1000...9999)) : trimmed
         roomCode = target

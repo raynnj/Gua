@@ -27,12 +27,13 @@ public interface IVoiceEngine : IDisposable
 
     bool IsNativeAvailable { get; }
 
+    Task EnsureInitializedAsync() => Task.CompletedTask;
     Task JoinRoomAsync(string appId, string appKey, string roomId, string userId, string userName, bool micEnabled);
     Task LeaveRoomAsync();
 
     void SetMicMuted(bool muted);
     void SetDeafened(bool deafened);
-    void SetPlayoutVolume(float volume); // 0.0 .. 1.5
+    void SetPlayoutVolume(float volume); // 0.0 .. 2.0
 
     bool SendDataChannelMessage(byte[] payload);
 
@@ -64,11 +65,12 @@ public interface ILiveStreamPlayer : IDisposable
 
     bool IsNativeAvailable { get; }
 
+    Task EnsureInitializedAsync() => Task.CompletedTask;
     void AttachSwapChainPanel(nint swapChainPanelUnknown);
     void ResizeSurface(int width, int height);
     void Start(string artcUrl, float volume, bool muted);
     void Stop();
-    void SetVolume(float volume); // 0.0 .. 1.5
+    void SetVolume(float volume); // 0.0 .. 1.0
     void SetMuted(bool muted);
 }
 

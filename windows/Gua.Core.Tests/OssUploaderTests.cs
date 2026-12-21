@@ -379,4 +379,51 @@ public sealed class OssUploaderTests
             if (File.Exists(ckptFile)) File.Delete(ckptFile);
         }
     }
+
+    [Fact]
+    public async Task SinglePutUpload_ThrottlesProgressReportsByIntegerPercent()
+    {
+        var tmpFile = Path.Combine(Path.GetTempPath(), $"gua_prog_{Guid.NewGuid():N}.bin");
+        var ckptFile = Path.Combine(Path.GetTempPath(), $"gua_ckpt_{Guid.NewGuid():N}.json");
+        try
+        {
+            // 8MB 文件（128 个 64KB 缓冲块），按百分比节流后上报次数应 <= 101 次且严格递增
+            await using (var fs = File.Create(tmpFile))
+            {
+                fs.SetLength(8L * 1024 * 1024);
+            }
+
+            var handler = new RecordingHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+            using var http = new HttpClient(handler);
+            var uploader = new OssUploader(http, ckptFile);
+
+            var reportedPercents = new List<int>();
+            var gate = new object();
+            var progress = new SyncProgress<UploadProgressInfo>(info =>
+            {
+                lock (gate) reportedPercents.Add(info.Percent);
+            });
+
+            await uploader.UploadFileAsync(MakeOssConfig(), tmpFile, progress: progress);
+
+            Assert.NotEmpty(reportedPercents);
+            Assert.Equal(0, reportedPercents[0]);
+            Assert.Equal(100, reportedPercents[^1]);
+            Assert.True(reportedPercents.Count <= 101);
+            for (var i = 1; i < reportedPercents.Count; i++)
+            {
+                Assert.True(reportedPercents[i] > reportedPercents[i - 1]);
+            }
+        }
+        finally
+        {
+            if (File.Exists(tmpFile)) File.Delete(tmpFile);
+            if (File.Exists(ckptFile)) File.Delete(ckptFile);
+        }
+    }
+
+    private sealed class SyncProgress<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
+    }
 }

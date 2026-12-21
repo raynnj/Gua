@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -105,8 +106,9 @@ public:
         AliRTCSdk::IAliEngineAudioDeviceManager* audio_mgr = nullptr;
         AliRTCSdk::AliEngine* engine = nullptr;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::unique_lock<std::mutex> lock(mu_);
             destroyed_.store(true);
+            call_cv_.wait(lock, [this]() { return active_calls_ == 0; });
             audio_mgr = audio_mgr_;
             audio_mgr_ = nullptr;
             engine = engine_;
@@ -124,35 +126,55 @@ public:
     }
 
     int32_t Join(const char* token, const char* channel, const char* uid, const char* name, bool mic_enabled) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!engine_) return -1;
-        // 每次进房重置闭耳状态，避免上一房间闭耳后退房导致新房间无声
-        deafened_ = false;
-        engine_->MuteAllRemoteAudio(false);
-        engine_->SetPlayoutVolume(last_volume_);
+        AliRTCSdk::AliEngine* engine = nullptr;
+        int32_t volume = 100;
+        const std::string tok(token ? token : "");
+        const std::string ch(channel ? channel : "");
+        const std::string u(uid ? uid : "");
+        const std::string n(name ? name : "");
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (destroyed_.load() || !engine_) return -1;
+            // 每次进房重置闭耳状态，避免上一房间闭耳后退房导致新房间无声
+            deafened_ = false;
+            volume = last_volume_;
+            engine = engine_;
+            ++active_calls_;
+        }
+        ActiveCallGuard guard(this);
+        // 释放 mu_ 后再调用 SDK 接口，避免同步回调重入 Leave() 时自死锁
+        engine->MuteAllRemoteAudio(false);
+        engine->SetPlayoutVolume(volume);
         // 进房前保持推音频流开启，闭麦仅通过 MuteLocalMic(true) 推静音帧以维持 DataChannel 活跃
-        engine_->PublishLocalAudioStream(true);
-        engine_->MuteLocalMic(!mic_enabled, AliRTCSdk::AliEngineMuteLocalAudioModeDefault);
-        return engine_->JoinChannel(token ? token : "", channel ? channel : "", uid ? uid : "", name ? name : "");
+        engine->PublishLocalAudioStream(true);
+        engine->MuteLocalMic(!mic_enabled, AliRTCSdk::AliEngineMuteLocalAudioModeDefault);
+        return engine->JoinChannel(tok.c_str(), ch.c_str(), u.c_str(), n.c_str());
     }
 
     int32_t Leave() {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!engine_) return -1;
-        deafened_ = false;
-        engine_->MuteAllRemoteAudio(false);
-        return engine_->LeaveChannel();
+        AliRTCSdk::AliEngine* engine = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (destroyed_.load() || !engine_) return -1;
+            deafened_ = false;
+            engine = engine_;
+            ++active_calls_;
+        }
+        ActiveCallGuard guard(this);
+        // 释放 mu_ 后再调用 LeaveChannel，防止同步事件回调重入导致自死锁
+        engine->MuteAllRemoteAudio(false);
+        return engine->LeaveChannel();
     }
 
     int32_t MuteLocalMic(bool muted) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!engine_) return -1;
+        if (destroyed_.load() || !engine_) return -1;
         return engine_->MuteLocalMic(muted, AliRTCSdk::AliEngineMuteLocalAudioModeDefault);
     }
 
     int32_t SetDeafened(bool deafened) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!engine_) return -1;
+        if (destroyed_.load() || !engine_) return -1;
         deafened_ = deafened;
         engine_->MuteAllRemoteAudio(deafened);
         return engine_->SetPlayoutVolume(deafened ? 0 : last_volume_);
@@ -160,7 +182,7 @@ public:
 
     int32_t SetPlayoutVolume(int32_t volume_percent) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!engine_) return -1;
+        if (destroyed_.load() || !engine_) return -1;
         last_volume_ = std::clamp(volume_percent, 0, 200);
         if (deafened_) return 0;
         return engine_->SetPlayoutVolume(last_volume_);
@@ -168,7 +190,7 @@ public:
 
     int32_t SendDataChannel(const uint8_t* data, int32_t length) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!engine_ || !data || length <= 0) return -1;
+        if (destroyed_.load() || !engine_ || !data || length <= 0) return -1;
         AliRTCSdk::AliEngineDataChannelMsg msg{};
         msg.type = AliRTCSdk::AliEngineDataChannelCustom;
         msg.data = const_cast<uint8_t*>(data);
@@ -305,8 +327,21 @@ public:
     }
 
 private:
+    struct ActiveCallGuard {
+        GuaArtcContext* self;
+        explicit ActiveCallGuard(GuaArtcContext* ctx) : self(ctx) {}
+        ~ActiveCallGuard() {
+            std::lock_guard<std::mutex> lock(self->mu_);
+            if (--self->active_calls_ == 0) {
+                self->call_cv_.notify_all();
+            }
+        }
+    };
+
     gua_artc_callbacks callbacks_{};
     std::mutex mu_;
+    std::condition_variable call_cv_;
+    int active_calls_{0};
     std::atomic<bool> destroyed_{false};
     AliRTCSdk::AliEngine* engine_{nullptr};
     AliRTCSdk::IAliEngineAudioDeviceManager* audio_mgr_{nullptr};

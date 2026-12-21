@@ -9,7 +9,6 @@ public enum TextSegment: Sendable, Equatable, Hashable {
 public enum MessageValidator {
     public static let maxTextUtf8Bytes = 680
     public static let maxPacketBytes = 900
-    public static let syncBatchMaxBytes = 880
 
     private static let emojiPattern = #"::([a-zA-Z0-9_-]{1,24})::"#
     private static let singleEmojiPattern = #"^::([a-zA-Z0-9_-]{1,24})::$"#
