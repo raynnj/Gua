@@ -259,11 +259,7 @@ public sealed class NativeVoiceEngine : IVoiceEngine
         }
         catch (InvalidOperationException)
         {
-            // queue already completed during Dispose
-        }
-        catch (ObjectDisposedException)
-        {
-            // queue already disposed after worker exit
+            // queue already completed or disposed during Dispose (covers ObjectDisposedException)
         }
     }
 
