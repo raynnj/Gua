@@ -39,17 +39,8 @@ android {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
 
-        buildConfigField("String", "GUA_ARTC_APP_ID", "\"${prop("GUA_ARTC_APP_ID")}\"")
-        buildConfigField("String", "GUA_ARTC_APP_KEY", "\"${prop("GUA_ARTC_APP_KEY")}\"")
-        buildConfigField("String", "GUA_LIVE_PUSH_DOMAIN", "\"${prop("GUA_LIVE_PUSH_DOMAIN")}\"")
-        buildConfigField("String", "GUA_LIVE_PLAY_DOMAIN", "\"${prop("GUA_LIVE_PLAY_DOMAIN")}\"")
-        buildConfigField("String", "GUA_LIVE_APP_NAME", "\"${prop("GUA_LIVE_APP_NAME", "gua")}\"")
-        buildConfigField("String", "GUA_LIVE_AUTH_KEY", "\"${prop("GUA_LIVE_AUTH_KEY")}\"")
-        buildConfigField("String", "GUA_OSS_ENDPOINT", "\"${prop("GUA_OSS_ENDPOINT")}\"")
-        buildConfigField("String", "GUA_OSS_BUCKET", "\"${prop("GUA_OSS_BUCKET")}\"")
-        buildConfigField("String", "GUA_OSS_ACCESS_KEY_ID", "\"${prop("GUA_OSS_ACCESS_KEY_ID")}\"")
-        buildConfigField("String", "GUA_OSS_ACCESS_KEY_SECRET", "\"${prop("GUA_OSS_ACCESS_KEY_SECRET")}\"")
-        buildConfigField("String", "GUA_OSS_PUBLIC_BASE_URL", "\"${prop("GUA_OSS_PUBLIC_BASE_URL")}\"")
+        buildConfigField("String", "GUA_API_BASE_URL", "\"${prop("GUA_API_BASE_URL")}\"")
+        buildConfigField("String", "GUA_APP_TOKEN", "\"${prop("GUA_APP_TOKEN")}\"")
     }
 
     val keystorePath = rawProp("GUA_KEYSTORE_PATH")

@@ -68,7 +68,7 @@ iscc /DAppVersion=0.1.0 "/DSourceDir=$publishDir" "/DOutputDir=$PWD\windows\dist
 
 ## GitHub Actions 自动构建
 
-工作流位于 `.github/workflows/windows-app.yml`，自动拉取阿里云 ARTC SDK 与 Web RTS SDK，复用仓库现有 `GUA_ARTC_*`、`GUA_LIVE_*`、`GUA_OSS_*` Secrets，最终输出并发布单文件安装包 `Gua-v<version>-win11-x64-setup.exe`。
+工作流位于 `.github/workflows/windows-app.yml`，自动拉取阿里云 ARTC SDK 与 Web RTS SDK，注入 `GUA_API_BASE_URL` 与 `GUA_APP_TOKEN` Secrets（所有阿里云永久密钥均托管于 ESA 边缘函数），最终输出单文件安装包 `Gua-v<version>-win11-x64-setup.exe`。
 
 ## OBS 推流推荐配置（H.264 + 无 B 帧）
 

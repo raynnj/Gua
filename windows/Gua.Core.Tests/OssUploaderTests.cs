@@ -12,7 +12,7 @@ public sealed class OssUploaderTests
     private sealed class RecordingHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
         : HttpMessageHandler
     {
-        public List<(HttpMethod Method, string Url, string? RawContentType)> Requests { get; } = [];
+        public List<(HttpMethod Method, string Url, string? RawContentType, string? Token)> Requests { get; } = [];
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -22,10 +22,15 @@ public sealed class OssUploaderTests
             {
                 rawContentType = string.Join(", ", values);
             }
+            string? token = null;
+            if (request.Headers.TryGetValues("X-Gua-Token", out var tokenVals))
+            {
+                token = string.Join(",", tokenVals);
+            }
 
             lock (Requests)
             {
-                Requests.Add((request.Method, request.RequestUri?.ToString() ?? string.Empty, rawContentType));
+                Requests.Add((request.Method, request.RequestUri?.ToString() ?? string.Empty, rawContentType, token));
             }
 
             if (request.Content is not null)
@@ -38,20 +43,11 @@ public sealed class OssUploaderTests
     }
 
     private static CloudConfig MakeOssConfig() => new(
-        ArtcAppId: "",
-        ArtcAppKey: "",
-        LivePushDomain: "",
-        LivePlayDomain: "",
-        LiveAppName: "gua",
-        LiveAuthKey: "",
-        OssEndpoint: "https://oss-cn-hangzhou.aliyuncs.com",
-        OssBucket: "mybucket",
-        OssAccessKeyId: "ak123",
-        OssAccessKeySecret: "sk456",
-        OssPublicBaseUrl: "");
+        ApiBaseUrl: "https://app.example.com/gua",
+        AppToken: "test-app-token");
 
     [Fact]
-    public async Task SinglePutUpload_SendsExactContentTypeHeaderBeforeSerialization()
+    public async Task SinglePutUpload_SendsExactContentTypeHeaderAndTokenToStorageProxy()
     {
         var tmpFile = Path.Combine(Path.GetTempPath(), $"gua_small_{Guid.NewGuid():N}.png");
         var ckptFile = Path.Combine(Path.GetTempPath(), $"gua_ckpt_{Guid.NewGuid():N}.json");
@@ -66,12 +62,14 @@ public sealed class OssUploaderTests
 
             Assert.Equal(FileKinds.Image, body.Kind);
             Assert.Equal("image/png", body.Mime);
+            Assert.StartsWith("https://app.example.com/gua/storage/", body.Url);
             Assert.Equal(640, body.W);
             Assert.Equal(480, body.H);
 
             var req = Assert.Single(handler.Requests);
             Assert.Equal(HttpMethod.Put, req.Method);
             Assert.Equal("image/png", req.RawContentType);
+            Assert.Equal("test-app-token", req.Token);
         }
         finally
         {
@@ -318,7 +316,7 @@ public sealed class OssUploaderTests
             // 写入 ChunkSize == 0 的损坏断点，验证加载时被忽略不会除零崩溃
             var cfg = MakeOssConfig();
             var fi = new FileInfo(tmpFile);
-            var key = $"{cfg.OssBucket}|{fi.Name}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
+            var key = $"{cfg.NormalizedBaseUrl}|{fi.Name}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
             var invalidCkpt = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object>
             {
                 [key] = new

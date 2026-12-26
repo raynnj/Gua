@@ -58,3 +58,9 @@ windows/**/x64/
 *.suo
 *.pdb
 
+# ESA Edge Routine (edge/)
+edge/node_modules/
+edge/.esa/
+edge/.dev.vars
+edge/dist/
+

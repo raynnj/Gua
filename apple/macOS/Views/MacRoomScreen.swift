@@ -44,7 +44,7 @@ public struct MacRoomScreen: View {
         }
         .sheet(isPresented: $showObsSheet) {
             ObsStreamSheetView(
-                getFreshCredentials: { viewModel.buildFreshBroadcastCredentials() },
+                getFreshCredentials: { await viewModel.fetchFreshBroadcastCredentials() },
                 isBroadcasting: viewModel.isBroadcastingLive,
                 onToggleBroadcast: { viewModel.toggleMyLiveBroadcast() },
                 onDismiss: { showObsSheet = false }

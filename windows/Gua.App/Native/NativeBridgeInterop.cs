@@ -4,7 +4,6 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Gua.Core.Engines;
-using Gua.Core.Signing;
 
 namespace Gua.App.Native;
 
@@ -264,8 +263,7 @@ public sealed class NativeVoiceEngine : IVoiceEngine
     }
 
     public Task JoinRoomAsync(
-        string appId,
-        string appKey,
+        string base64Token,
         string roomId,
         string userId,
         string userName,
@@ -307,10 +305,9 @@ public sealed class NativeVoiceEngine : IVoiceEngine
                         _activeRoomId = roomId;
                         Volatile.Write(ref _nativeActiveJoinGen, joinGen);
 
-                        var token = AliyunSigner.BuildArtcBase64Token(appId, appKey, roomId, userId);
                         rc = NativeBridgeDll.gua_artc_join_channel(
                             _handle,
-                            token,
+                            base64Token,
                             roomId,
                             userId,
                             userName,

@@ -10,8 +10,8 @@
  *     node .github/scripts/upload-to-oss.mjs --clean-prefix downloads [--dry-run]
  *
  * Required env vars:
- *   GUA_OSS_ENDPOINT          e.g. https://oss-cn-shanghai.aliyuncs.com
- *   GUA_OSS_BUCKET            e.g. raynnj
+ *   GUA_OSS_ENDPOINT          e.g. https://oss-cn-hangzhou.aliyuncs.com
+ *   GUA_OSS_BUCKET            e.g. your-bucket
  *   GUA_OSS_ACCESS_KEY_ID
  *   GUA_OSS_ACCESS_KEY_SECRET
  */

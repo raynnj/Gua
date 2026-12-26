@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Gua.Core.Config;
+using Gua.Core.Network;
 using Gua.Core.Protocol;
 
 namespace Gua.Core.Media;
@@ -20,11 +21,11 @@ public sealed record UploadProgressInfo(
 public sealed record MediaMetadata(int? Width, int? Height, long? DurationMs);
 
 /// <summary>
-/// 阿里云 OSS 客户端直传（与 Android / Desktop 完全对齐）：
-/// - V1 HMAC-SHA1 预签名（无自建后端）
+/// 基于阿里云 ESA 边缘代理的流式文件上传与加速读取封装（与 Android / Apple 完全对齐）：
+/// - 客户端零阿里云永久密钥，上传统一发往 `{ApiBaseUrl}/storage/<yyyyMMdd>/<uuid>[.<ext>]` 并携带 `X-Gua-Token`
 /// - < 10 MB 单次流式 PUT
 /// - >= 10 MB 自动分片上传（5 MB 切片、3 并发、单片重试、本地 JSON 24h 断点续传）
-/// - 支持私有 Bucket 签名 GET 链接（30 分钟窗口对齐缓存）
+/// - 读取链接同步计算 30 分钟窗口稳定的 HMAC-SHA256 签名，命中 ESA 边缘缓存加速
 /// </summary>
 public sealed partial class OssUploader : IDisposable
 {
@@ -170,62 +171,18 @@ public sealed partial class OssUploader : IDisposable
         return match.Success ? match.Groups[1].Value.Trim() : null;
     }
 
-    public static (string SignedUrl, string PlainUrl) BuildPresignedUrl(
-        string method,
-        string endpoint,
-        string bucket,
-        string objectKey,
-        string contentType,
-        string accessKeyId,
-        string accessKeySecret,
-        string? subResource = null,
-        long? expiresSec = null,
-        string? baseUrlOverride = null)
-    {
-        var expires = expiresSec ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 3600;
-        var endpointHost = StripHttpScheme(endpoint);
-        var sub = string.IsNullOrEmpty(subResource) ? string.Empty : $"?{subResource}";
-        var canonicalResource = $"/{bucket}/{objectKey}{sub}";
-        var stringToSign = $"{method}\n\n{contentType}\n{expires}\n{canonicalResource}";
-        var signature = HmacSha1Base64(accessKeySecret, stringToSign);
-
-        var baseUrl = !string.IsNullOrWhiteSpace(baseUrlOverride)
-            ? baseUrlOverride.TrimEnd('/')
-            : $"https://{bucket}.{endpointHost}";
-        var plainUrl = $"{baseUrl}/{objectKey}";
-        var sep = string.IsNullOrEmpty(subResource) ? "?" : "&";
-        var signedUrl =
-            $"{plainUrl}{sub}{sep}OSSAccessKeyId={Uri.EscapeDataString(accessKeyId)}" +
-            $"&Expires={expires}&Signature={Uri.EscapeDataString(signature)}";
-
-        return (signedUrl, plainUrl);
-    }
-
     public string ResolveSignedGetUrl(CloudConfig config, string rawUrl, long? nowSec = null, long? expiresSec = null)
     {
-        if (string.IsNullOrWhiteSpace(rawUrl) || !config.IsOssConfigured) return rawUrl;
-        if (rawUrl.Contains("Signature=", StringComparison.Ordinal)) return rawUrl;
-
-        var target = ExtractObjectTarget(config, rawUrl);
-        if (target is null) return rawUrl;
+        if (string.IsNullOrWhiteSpace(rawUrl) || !config.IsConfigured) return rawUrl;
+        if (rawUrl.Contains("sig=", StringComparison.Ordinal)) return rawUrl;
 
         var now = nowSec ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var expires = expiresSec ?? ((now / SignedGetWindowSec) + 2) * SignedGetWindowSec;
-        var cacheKey = $"{target.Value.BaseUrl}/{target.Value.ObjectKey}@{expires}";
+        var cacheKey = $"{config.NormalizedBaseUrl}|{rawUrl}@{expires}";
 
         if (_signedGetCache.TryGetValue(cacheKey, out var cached)) return cached;
 
-        var (signedUrl, _) = BuildPresignedUrl(
-            method: "GET",
-            endpoint: config.OssEndpoint,
-            bucket: config.OssBucket,
-            objectKey: target.Value.ObjectKey,
-            contentType: string.Empty,
-            accessKeyId: config.OssAccessKeyId,
-            accessKeySecret: config.OssAccessKeySecret,
-            expiresSec: expires,
-            baseUrlOverride: target.Value.BaseUrl);
-
+        var signedUrl = EdgeMediaSigner.ResolveSignedMediaUrl(config, rawUrl, nowSec: now, expOverrideSec: expires);
         if (_signedGetCache.Count > 500) _signedGetCache.Clear();
         _signedGetCache[cacheKey] = signedUrl;
         return signedUrl;
@@ -239,7 +196,7 @@ public sealed partial class OssUploader : IDisposable
         IProgress<UploadProgressInfo>? progress = null,
         CancellationToken ct = default)
     {
-        if (!config.IsOssConfigured)
+        if (!config.IsConfigured)
         {
             throw new InvalidOperationException("暂未启用文件上传功能");
         }
@@ -260,20 +217,13 @@ public sealed partial class OssUploader : IDisposable
         var ext = SanitizeFileExtension(fileName);
         var suffix = string.IsNullOrEmpty(ext) ? string.Empty : $".{ext}";
 
-        string MakePublicUrl(string objectKey)
-        {
-            var host = StripHttpScheme(config.OssEndpoint);
-            return !string.IsNullOrWhiteSpace(config.OssPublicBaseUrl)
-                ? $"{config.OssPublicBaseUrl.TrimEnd('/')}/{objectKey}"
-                : $"https://{config.OssBucket}.{host}/{objectKey}";
-        }
+        string MakePublicUrl(string storagePath) =>
+            $"{config.NormalizedBaseUrl}/storage/{storagePath}";
 
         if (fileSize < MultipartThresholdBytes)
         {
-            var objectKey = $"gua/{DateTime.UtcNow:yyyyMMdd}/{RandomHex12()}{suffix}";
-            var (putUrl, _) = BuildPresignedUrl(
-                "PUT", config.OssEndpoint, config.OssBucket, objectKey, mime,
-                config.OssAccessKeyId, config.OssAccessKeySecret);
+            var storagePath = $"{DateTime.UtcNow:yyyyMMdd}/{RandomHex12()}{suffix}";
+            var putUrl = MakePublicUrl(storagePath);
 
             var lastReportedPct = 0;
             progress?.Report(new UploadProgressInfo(fileName, 0, fileSize, 0, false));
@@ -288,7 +238,9 @@ public sealed partial class OssUploader : IDisposable
                 }
             });
 
-            using var resp = await _http.PutAsync(putUrl, content, ct).ConfigureAwait(false);
+            using var req = new HttpRequestMessage(HttpMethod.Put, putUrl) { Content = content };
+            req.Headers.TryAddWithoutValidation("X-Gua-Token", config.NormalizedAppToken);
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
                 throw new InvalidOperationException($"上传失败 ({(int)resp.StatusCode})");
@@ -297,7 +249,7 @@ public sealed partial class OssUploader : IDisposable
             progress?.Report(new UploadProgressInfo(fileName, fileSize, fileSize, 100, false));
             return new FileBody(
                 Kind: kind,
-                Url: MakePublicUrl(objectKey),
+                Url: putUrl,
                 FileName: fileName,
                 Mime: mime,
                 Size: fileSize,
@@ -307,7 +259,7 @@ public sealed partial class OssUploader : IDisposable
         }
 
         // >= 10MB 分片并发上传 + 断点续传（遇 HTTP 404 过期会话时自动清除旧断点并全新重传一次）
-        var fingerprint = $"{config.OssBucket}|{fileName}|{fileSize}|{lastWriteTicks}";
+        var fingerprint = $"{config.NormalizedBaseUrl}|{fileName}|{fileSize}|{lastWriteTicks}";
 
         for (var multipartAttempt = 0; multipartAttempt < 2; multipartAttempt++)
         {
@@ -315,7 +267,7 @@ public sealed partial class OssUploader : IDisposable
             var resumed = existing is not null && existing.CompletedParts.Count > 0;
             var checkpoint = existing ?? new UploadCheckpoint
             {
-                ObjectKey = $"gua/{DateTime.UtcNow:yyyyMMdd}/{RandomHex12()}{suffix}",
+                ObjectKey = $"{DateTime.UtcNow:yyyyMMdd}/{RandomHex12()}{suffix}",
                 UploadId = string.Empty,
                 ChunkSize = ComputeChunkSize(fileSize),
                 CompletedParts = [],
@@ -401,10 +353,7 @@ public sealed partial class OssUploader : IDisposable
                     {
                         try
                         {
-                            var (partUrl, _) = BuildPresignedUrl(
-                                "PUT", config.OssEndpoint, config.OssBucket, checkpoint.ObjectKey,
-                                "application/octet-stream", config.OssAccessKeyId, config.OssAccessKeySecret,
-                                subResource: $"partNumber={partNum}&uploadId={checkpoint.UploadId}");
+                            var partUrl = $"{MakePublicUrl(checkpoint.ObjectKey)}?partNumber={partNum}&uploadId={Uri.EscapeDataString(checkpoint.UploadId)}";
 
                             using var ms = new MemoryStream(buffer, writable: false);
                             using var partContent = new ProgressStreamContent(ms, len, "application/octet-stream", loaded =>
@@ -413,7 +362,9 @@ public sealed partial class OssUploader : IDisposable
                                 EmitProgress();
                             });
 
-                            using var resp = await _http.PutAsync(partUrl, partContent, linkedCts.Token).ConfigureAwait(false);
+                            using var req = new HttpRequestMessage(HttpMethod.Put, partUrl) { Content = partContent };
+                            req.Headers.TryAddWithoutValidation("X-Gua-Token", config.NormalizedAppToken);
+                            using var resp = await _http.SendAsync(req, linkedCts.Token).ConfigureAwait(false);
 
                             if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
                             {
@@ -528,17 +479,15 @@ public sealed partial class OssUploader : IDisposable
         throw new InvalidOperationException("上传失败，请重试");
     }
 
-    private async Task<string> InitiateMultipartAsync(CloudConfig config, string objectKey, string mime, CancellationToken ct)
+    private async Task<string> InitiateMultipartAsync(CloudConfig config, string storagePath, string mime, CancellationToken ct)
     {
-        var (signedUrl, _) = BuildPresignedUrl(
-            "POST", config.OssEndpoint, config.OssBucket, objectKey, mime,
-            config.OssAccessKeyId, config.OssAccessKeySecret, subResource: "uploads");
-
-        using var req = new HttpRequestMessage(HttpMethod.Post, signedUrl)
+        var initUrl = $"{config.NormalizedBaseUrl}/storage/{storagePath}?uploads";
+        using var req = new HttpRequestMessage(HttpMethod.Post, initUrl)
         {
             Content = new ByteArrayContent([]),
         };
         req.Content.Headers.ContentType = ParseContentTypeOrFallback(mime);
+        req.Headers.TryAddWithoutValidation("X-Gua-Token", config.NormalizedAppToken);
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
         {
@@ -556,14 +505,14 @@ public sealed partial class OssUploader : IDisposable
             parts = cp.CompletedParts.Select(kv => (kv.Key, kv.Value)).ToList();
         }
         var xml = BuildCompleteMultipartXml(parts);
-        var (signedUrl, _) = BuildPresignedUrl(
-            "POST", config.OssEndpoint, config.OssBucket, cp.ObjectKey, "application/xml",
-            config.OssAccessKeyId, config.OssAccessKeySecret, subResource: $"uploadId={cp.UploadId}");
+        var completeUrl = $"{config.NormalizedBaseUrl}/storage/{cp.ObjectKey}?uploadId={Uri.EscapeDataString(cp.UploadId)}";
 
-        // 严禁使用 StringContent(..., Encoding.UTF8, "application/xml")，避免附带 `; charset=utf-8` 导致 V1 签名不匹配 403
+        // 严禁使用 StringContent(..., Encoding.UTF8, "application/xml")，避免附带 `; charset=utf-8` 导致上游 OSS V1 签名不匹配
         using var content = new ByteArrayContent(Encoding.UTF8.GetBytes(xml));
         content.Headers.ContentType = new MediaTypeHeaderValue("application/xml");
-        using var resp = await _http.PostAsync(signedUrl, content, ct).ConfigureAwait(false);
+        using var req = new HttpRequestMessage(HttpMethod.Post, completeUrl) { Content = content };
+        req.Headers.TryAddWithoutValidation("X-Gua-Token", config.NormalizedAppToken);
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
             throw new StaleMultipartUploadException("合并分片会话已失效 (404)");
@@ -574,41 +523,20 @@ public sealed partial class OssUploader : IDisposable
         }
     }
 
-    private async Task AbortMultipartAsync(CloudConfig config, string objectKey, string uploadId)
+    private async Task AbortMultipartAsync(CloudConfig config, string storagePath, string uploadId)
     {
         try
         {
             using var abortCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            var (signedUrl, _) = BuildPresignedUrl(
-                "DELETE", config.OssEndpoint, config.OssBucket, objectKey, string.Empty,
-                config.OssAccessKeyId, config.OssAccessKeySecret, subResource: $"uploadId={uploadId}");
-            using var _ = await _http.DeleteAsync(signedUrl, abortCts.Token).ConfigureAwait(false);
+            var abortUrl = $"{config.NormalizedBaseUrl}/storage/{storagePath}?uploadId={Uri.EscapeDataString(uploadId)}";
+            using var req = new HttpRequestMessage(HttpMethod.Delete, abortUrl);
+            req.Headers.TryAddWithoutValidation("X-Gua-Token", config.NormalizedAppToken);
+            using var _ = await _http.SendAsync(req, abortCts.Token).ConfigureAwait(false);
         }
         catch
         {
             // ignore cleanup error or timeout
         }
-    }
-
-    private (string ObjectKey, string BaseUrl)? ExtractObjectTarget(CloudConfig config, string rawUrl)
-    {
-        var publicBase = config.OssPublicBaseUrl.TrimEnd('/');
-        if (!string.IsNullOrEmpty(publicBase) && rawUrl.StartsWith($"{publicBase}/", StringComparison.OrdinalIgnoreCase))
-        {
-            var rest = rawUrl[(publicBase.Length + 1)..].Split(['?', '#'])[0];
-            if (!string.IsNullOrEmpty(rest)) return (rest, publicBase);
-        }
-
-        if (Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri))
-        {
-            var bucketHost = $"{config.OssBucket}.{StripHttpScheme(config.OssEndpoint)}";
-            if (uri.Host.Equals(bucketHost, StringComparison.OrdinalIgnoreCase))
-            {
-                var key = uri.AbsolutePath.TrimStart('/');
-                if (!string.IsNullOrEmpty(key)) return (key, $"{uri.Scheme}://{uri.Authority}");
-            }
-        }
-        return null;
     }
 
     private Dictionary<string, UploadCheckpoint> LoadAllCheckpointsLocked()
@@ -706,20 +634,6 @@ public sealed partial class OssUploader : IDisposable
         MediaTypeHeaderValue.TryParse(contentType, out var parsed)
             ? parsed
             : new MediaTypeHeaderValue("application/octet-stream");
-
-    private static string StripHttpScheme(string endpoint)
-    {
-        var s = endpoint.Trim();
-        if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) s = s[8..];
-        else if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) s = s[7..];
-        return s.TrimEnd('/');
-    }
-
-    private static string HmacSha1Base64(string secret, string message)
-    {
-        var hash = HMACSHA1.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(message));
-        return Convert.ToBase64String(hash);
-    }
 
     private static string RandomHex12() =>
         Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();

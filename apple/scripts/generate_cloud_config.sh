@@ -54,17 +54,8 @@ swift_escape() {
   printf '%s' "$s"
 }
 
-ARTC_APP_ID="$(swift_escape "$(resolve_val GUA_ARTC_APP_ID)")"
-ARTC_APP_KEY="$(swift_escape "$(resolve_val GUA_ARTC_APP_KEY)")"
-LIVE_PUSH_DOMAIN="$(swift_escape "$(resolve_val GUA_LIVE_PUSH_DOMAIN)")"
-LIVE_PLAY_DOMAIN="$(swift_escape "$(resolve_val GUA_LIVE_PLAY_DOMAIN)")"
-LIVE_APP_NAME="$(swift_escape "$(resolve_val GUA_LIVE_APP_NAME gua)")"
-LIVE_AUTH_KEY="$(swift_escape "$(resolve_val GUA_LIVE_AUTH_KEY)")"
-OSS_ENDPOINT="$(swift_escape "$(resolve_val GUA_OSS_ENDPOINT)")"
-OSS_BUCKET="$(swift_escape "$(resolve_val GUA_OSS_BUCKET)")"
-OSS_ACCESS_KEY_ID="$(swift_escape "$(resolve_val GUA_OSS_ACCESS_KEY_ID)")"
-OSS_ACCESS_KEY_SECRET="$(swift_escape "$(resolve_val GUA_OSS_ACCESS_KEY_SECRET)")"
-OSS_PUBLIC_BASE_URL="$(swift_escape "$(resolve_val GUA_OSS_PUBLIC_BASE_URL)")"
+API_BASE_URL="$(swift_escape "$(resolve_val GUA_API_BASE_URL)")"
+APP_TOKEN="$(swift_escape "$(resolve_val GUA_APP_TOKEN)")"
 
 cat > "$OUT_FILE" <<EOF
 // Auto-generated at build time by apple/scripts/generate_cloud_config.sh. DO NOT COMMIT.
@@ -72,17 +63,8 @@ import GuaCore
 
 enum GeneratedCloudConfig {
     static let current = CloudConfig(
-        artcAppId: "${ARTC_APP_ID}",
-        artcAppKey: "${ARTC_APP_KEY}",
-        livePushDomain: "${LIVE_PUSH_DOMAIN}",
-        livePlayDomain: "${LIVE_PLAY_DOMAIN}",
-        liveAppName: "${LIVE_APP_NAME}",
-        liveAuthKey: "${LIVE_AUTH_KEY}",
-        ossEndpoint: "${OSS_ENDPOINT}",
-        ossBucket: "${OSS_BUCKET}",
-        ossAccessKeyId: "${OSS_ACCESS_KEY_ID}",
-        ossAccessKeySecret: "${OSS_ACCESS_KEY_SECRET}",
-        ossPublicBaseUrl: "${OSS_PUBLIC_BASE_URL}"
+        apiBaseUrl: "${API_BASE_URL}",
+        appToken: "${APP_TOKEN}"
     )
 }
 EOF

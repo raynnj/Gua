@@ -1,13 +1,11 @@
 package com.gua.app.core.media
 
+import com.gua.app.config.CloudConfig
 import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.charset.StandardCharsets
-import java.util.Base64
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 
 class OssUploaderTest {
 
@@ -26,30 +24,6 @@ class OssUploaderTest {
         assertTrue(chunk > OssUploader.DEFAULT_CHUNK_SIZE_BYTES)
         val partCount = (size80Gb + chunk - 1) / chunk
         assertTrue(partCount <= 10_000L)
-    }
-
-    @Test
-    fun `buildOssV1Authorization signs multipart subResource accurately`() {
-        val gmtDate = "Thu, 17 Dec 2026 02:30:00 GMT"
-        val auth = OssUploader.buildOssV1Authorization(
-            accessKeyId = "AK_TEST",
-            accessKeySecret = "SK_SECRET_123",
-            method = "PUT",
-            contentType = "application/octet-stream",
-            gmtDate = gmtDate,
-            bucket = "my-bucket",
-            objectKey = "gua/20261217/clip.mp4",
-            subResource = "partNumber=2&uploadId=UID_999"
-        )
-
-        val expectedStringToSign =
-            "PUT\n\napplication/octet-stream\n$gmtDate\n/my-bucket/gua/20261217/clip.mp4?partNumber=2&uploadId=UID_999"
-        val mac = Mac.getInstance("HmacSHA1")
-        mac.init(SecretKeySpec("SK_SECRET_123".toByteArray(StandardCharsets.UTF_8), "HmacSHA1"))
-        val expectedSig = Base64.getEncoder()
-            .encodeToString(mac.doFinal(expectedStringToSign.toByteArray(StandardCharsets.UTF_8)))
-
-        assertEquals("OSS AK_TEST:$expectedSig", auth)
     }
 
     @Test
@@ -72,48 +46,23 @@ class OssUploaderTest {
     }
 
     @Test
-    fun `resolveSignedGetUrl signs private bucket URLs with 30-min quantized expiry and ignores external URLs`() {
-        val cfg = com.gua.app.config.CloudConfig(
-            artcAppId = "",
-            artcAppKey = "",
-            livePushDomain = "",
-            livePlayDomain = "",
-            liveAppName = "gua",
-            liveAuthKey = "",
-            ossEndpoint = "https://oss-cn-shanghai.aliyuncs.com",
-            ossBucket = "misc-raynnj",
-            ossAccessKeyId = "AK_TEST",
-            ossAccessKeySecret = "SK_SECRET_123",
-            ossPublicBaseUrl = "https://files.raynnj.top"
+    fun `resolveSignedGetUrl signs ESA storage URLs with 30-min quantized expiry and ignores external URLs`() {
+        val cfg = CloudConfig(
+            apiBaseUrl = "https://app.example.com/gua",
+            appToken = "test-app-token"
         )
         val uploader = OssUploader(cfg)
-        val nowSec = 1765980000L
-        val expectedExpires = ((nowSec / 1800L) + 2L) * 1800L
-
-        val rawDefault = "https://misc-raynnj.oss-cn-shanghai.aliyuncs.com/gua/20261217/pic.png"
-        val signedDefault = uploader.resolveSignedGetUrl(rawDefault, nowSec)
-        val mac = Mac.getInstance("HmacSHA1")
-        mac.init(SecretKeySpec("SK_SECRET_123".toByteArray(StandardCharsets.UTF_8), "HmacSHA1"))
-        val expectedSig = Base64.getEncoder()
-            .encodeToString(
-                mac.doFinal("GET\n\n\n$expectedExpires\n/misc-raynnj/gua/20261217/pic.png".toByteArray(StandardCharsets.UTF_8))
-            )
-        val encSig = java.net.URLEncoder.encode(expectedSig, "UTF-8").replace("+", "%20")
-
+        val rawUrl = "https://app.example.com/gua/storage/20261226/a1b2c3d4e5f6.webp"
+        val signed = uploader.resolveSignedGetUrl(rawUrl, nowSec = 1766705400L)
         assertEquals(
-            "$rawDefault?OSSAccessKeyId=AK_TEST&Expires=$expectedExpires&Signature=$encSig",
-            signedDefault
+            "$rawUrl?exp=1766709000&sig=a7a99eb36e81a4308403d1bb974c9fe698b4deca392cc3633153c61abda01670",
+            signed
         )
-        // Custom public base domain preserves host while signing canonical bucket/objectKey
-        val rawCustom = "https://files.raynnj.top/gua/20261217/pic.png"
-        val signedCustom = uploader.resolveSignedGetUrl(rawCustom, nowSec)
+        assertEquals(signed, uploader.resolveSignedGetUrl(signed, nowSec = 1766705400L))
         assertEquals(
-            "$rawCustom?OSSAccessKeyId=AK_TEST&Expires=$expectedExpires&Signature=$encSig",
-            signedCustom
+            "https://example.com/other.png",
+            uploader.resolveSignedGetUrl("https://example.com/other.png", nowSec = 1766705400L)
         )
-        // Already signed or external URLs stay untouched
-        assertEquals(signedDefault, uploader.resolveSignedGetUrl(signedDefault, nowSec))
-        assertEquals("https://example.com/other.png", uploader.resolveSignedGetUrl("https://example.com/other.png", nowSec))
     }
 
     @Test
@@ -150,7 +99,7 @@ class OssUploaderTest {
     }
 
     @Test
-    fun `completeMultipart sends exact application-xml Content-Type without charset and matching OSS V1 signature`() =
+    fun `completeMultipart sends exact application-xml Content-Type and X-Gua-Token to storage proxy`() =
         kotlinx.coroutines.test.runTest {
             var capturedRequestLine: String? = null
             val capturedHeaders = mutableMapOf<String, String>()
@@ -215,58 +164,32 @@ class OssUploaderTest {
             }.apply { start() }
 
             try {
-                val cfg = com.gua.app.config.CloudConfig(
-                    artcAppId = "",
-                    artcAppKey = "",
-                    livePushDomain = "",
-                    livePlayDomain = "",
-                    liveAppName = "gua",
-                    liveAuthKey = "",
-                    ossEndpoint = "  https://oss-cn-shanghai.aliyuncs.com/  ",
-                    ossBucket = "my-bucket",
-                    ossAccessKeyId = "AK_MOCK",
-                    ossAccessKeySecret = "SK_MOCK_SECRET",
-                    ossPublicBaseUrl = ""
+                val cfg = CloudConfig(
+                    apiBaseUrl = "  https://app.example.com/gua/  ",
+                    appToken = "token-mock-123"
                 )
                 val uploader = OssUploader(
                     config = cfg,
-                    baseUrlOverride = "http://127.0.0.1:${serverSocket.localPort}"
+                    baseUrlOverride = "http://127.0.0.1:${serverSocket.localPort}/gua"
                 )
 
-                val objectKey = "gua/20261221/video.mp4"
+                val storagePath = "20261221/video.mp4"
                 val uploadId = "UP_12345"
                 uploader.completeMultipart(
-                    objectKey = objectKey,
+                    storagePath = storagePath,
                     uploadId = uploadId,
                     completedParts = mapOf(2 to "ETAG2", 1 to "\"ETAG1\"")
                 )
                 serverThread.join(3_000L)
 
-                assertEquals("POST /$objectKey?uploadId=$uploadId HTTP/1.1", capturedRequestLine)
+                assertEquals("POST /gua/storage/$storagePath?uploadId=$uploadId HTTP/1.1", capturedRequestLine)
                 // 关键断言：OkHttp 4 不得自动追加 "; charset=utf-8"
-                val wireContentType = capturedHeaders["content-type"]
-                assertEquals("application/xml", wireContentType)
-
-                val expectedAuth = OssUploader.buildOssV1Authorization(
-                    accessKeyId = "AK_MOCK",
-                    accessKeySecret = "SK_MOCK_SECRET",
-                    method = "POST",
-                    contentType = wireContentType!!,
-                    gmtDate = capturedHeaders["date"]!!,
-                    bucket = "my-bucket",
-                    objectKey = objectKey,
-                    subResource = "uploadId=$uploadId"
-                )
-                assertEquals(expectedAuth, capturedHeaders["authorization"])
+                assertEquals("application/xml", capturedHeaders["content-type"])
+                assertEquals("token-mock-123", capturedHeaders["x-gua-token"])
                 assertEquals(
                     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"ETAG1\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"ETAG2\"</ETag></Part></CompleteMultipartUpload>",
                     capturedBody
                 )
-
-                // Verify trimmed ossEndpoint also signs private URLs accurately
-                val rawUrl = "https://my-bucket.oss-cn-shanghai.aliyuncs.com/$objectKey"
-                val signed = uploader.resolveSignedGetUrl(rawUrl, nowSec = 1765980000L)
-                assertTrue(signed.contains("Signature="))
             } finally {
                 runCatching { serverSocket.close() }
                 serverThread.join(1_000L)
@@ -289,28 +212,19 @@ class OssUploaderTest {
             }.apply { start() }
 
             try {
-                val cfg = com.gua.app.config.CloudConfig(
-                    artcAppId = "",
-                    artcAppKey = "",
-                    livePushDomain = "",
-                    livePlayDomain = "",
-                    liveAppName = "gua",
-                    liveAuthKey = "",
-                    ossEndpoint = "https://oss-cn-shanghai.aliyuncs.com",
-                    ossBucket = "my-bucket",
-                    ossAccessKeyId = "AK_MOCK",
-                    ossAccessKeySecret = "SK_MOCK_SECRET",
-                    ossPublicBaseUrl = ""
+                val cfg = CloudConfig(
+                    apiBaseUrl = "https://app.example.com/gua",
+                    appToken = "token-mock-123"
                 )
                 val uploader = OssUploader(
                     config = cfg,
-                    baseUrlOverride = "http://127.0.0.1:${serverSocket.localPort}"
+                    baseUrlOverride = "http://127.0.0.1:${serverSocket.localPort}/gua"
                 )
 
                 var caughtError: Throwable? = null
                 val job = launch(kotlinx.coroutines.Dispatchers.IO) {
                     try {
-                        uploader.initiateMultipart("gua/20261221/cancel.bin", "application/octet-stream")
+                        uploader.initiateMultipart("20261221/cancel.bin", "application/octet-stream")
                     } catch (t: Throwable) {
                         caughtError = t
                         throw t

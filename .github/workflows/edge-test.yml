@@ -1,0 +1,31 @@
+name: ESA Edge Routine Tests
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'edge/**'
+      - 'specs/**'
+      - '.github/workflows/edge-test.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'edge/**'
+      - 'specs/**'
+  workflow_dispatch:
+
+jobs:
+  test-edge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run ESA Edge Routine Unit Tests
+        working-directory: edge
+        run: npm test

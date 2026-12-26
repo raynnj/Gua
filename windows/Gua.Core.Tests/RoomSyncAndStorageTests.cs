@@ -536,12 +536,12 @@ public sealed class RoomSyncAndStorageTests
             "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"etag1\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"etag2\"</ETag></Part></CompleteMultipartUpload>",
             xml);
 
-        var config = new CloudConfig("", "", "", "", "gua", "", "https://oss-cn-hangzhou.aliyuncs.com", "mybucket", "ak123", "sk456", "");
+        var config = new CloudConfig("https://app.example.com/gua", "test-app-token");
         var uploader = new OssUploader();
-        var signed = uploader.ResolveSignedGetUrl(config, "https://mybucket.oss-cn-hangzhou.aliyuncs.com/gua/20261219/test.webp", nowSec: 1_765_800_000L);
-        Assert.Contains("OSSAccessKeyId=ak123", signed);
-        Assert.Contains("Signature=", signed);
-        Assert.Equal(signed, uploader.ResolveSignedGetUrl(config, "https://mybucket.oss-cn-hangzhou.aliyuncs.com/gua/20261219/test.webp", nowSec: 1_765_800_010L));
+        var signed = uploader.ResolveSignedGetUrl(config, "https://app.example.com/gua/storage/20261226/a1b2c3d4e5f6.webp", nowSec: 1_766_705_400L);
+        Assert.Contains("exp=1766709000", signed);
+        Assert.Contains("sig=a7a99eb36e81a4308403d1bb974c9fe698b4deca392cc3633153c61abda01670", signed);
+        Assert.Equal(signed, uploader.ResolveSignedGetUrl(config, "https://app.example.com/gua/storage/20261226/a1b2c3d4e5f6.webp", nowSec: 1_766_705_410L));
     }
 
     [Fact]

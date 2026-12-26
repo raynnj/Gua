@@ -134,7 +134,7 @@ fun RoomScreen(
     onPickFile: (android.net.Uri) -> Unit,
     onCancelUpload: () -> Unit,
     onToggleBroadcast: () -> Unit,
-    getFreshCredentials: () -> BroadcastCredentials? = { null },
+    getFreshCredentials: suspend () -> BroadcastCredentials? = { null },
     resolveMediaUrl: (String) -> String = { it }
 ) {
     val isLeaving = state.lifecycleState == RoomLifecycleState.LEAVING

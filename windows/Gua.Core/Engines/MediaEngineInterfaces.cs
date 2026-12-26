@@ -28,7 +28,7 @@ public interface IVoiceEngine : IDisposable
     bool IsNativeAvailable { get; }
 
     Task EnsureInitializedAsync() => Task.CompletedTask;
-    Task JoinRoomAsync(string appId, string appKey, string roomId, string userId, string userName, bool micEnabled, bool initialDeafened = false);
+    Task JoinRoomAsync(string base64Token, string roomId, string userId, string userName, bool micEnabled, bool initialDeafened = false);
     Task LeaveRoomAsync();
 
     void SetMicMuted(bool muted);

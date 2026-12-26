@@ -67,6 +67,7 @@ public final class RoomViewModel {
     // MARK: - Internal dependencies & non-UI state
     @ObservationIgnored private let config: CloudConfig
     @ObservationIgnored private let prefs: UserPrefsStore
+    @ObservationIgnored private let edgeApiClient: EdgeApiClient
     @ObservationIgnored private let ossUploader: OssUploader
     @ObservationIgnored private let codec = JsonPacketCodec()
     @ObservationIgnored private let rtcEngine: any RtcVoiceEngine
@@ -83,6 +84,7 @@ public final class RoomViewModel {
 
     @ObservationIgnored private var enterTask: Task<Void, Never>?
     @ObservationIgnored private var leaveTask: Task<Void, Never>?
+    @ObservationIgnored private var livePlayTask: Task<Void, Never>?
     @ObservationIgnored private var connectTask: Task<Void, Never>?
     @ObservationIgnored private var voiceRetryTask: Task<Void, Never>?
     @ObservationIgnored private var rtcEventTask: Task<Void, Never>?
@@ -97,6 +99,7 @@ public final class RoomViewModel {
     @ObservationIgnored private weak var currentLiveView: PlatformView?
     @ObservationIgnored public private(set) var roomSessionSeq: Int = 0
     @ObservationIgnored private var voiceSessionSeq: Int = 0
+    @ObservationIgnored private var liveAttemptSeq: Int = 0
     @ObservationIgnored private var uploadSeq: Int = 0
 
     public init(
@@ -105,11 +108,12 @@ public final class RoomViewModel {
     ) {
         self.config = config
         self.prefs = prefs
+        self.edgeApiClient = EdgeApiClient(config: config)
         self.ossUploader = OssUploader(
             config: config,
             checkpointStore: UserDefaultsCheckpointStore()
         )
-        self.rtcEngine = config.isArtcConfigured
+        self.rtcEngine = config.isConfigured
             ? AliRtcVoiceEngine()
             : NoOpRtcVoiceEngine()
         let loaded = prefs.loadProfile()
@@ -140,24 +144,14 @@ public final class RoomViewModel {
         toastMessage = nil
     }
 
-    public func buildFreshBroadcastCredentials() -> BroadcastCredentials? {
-        guard config.isLiveConfigured, !profile.uid.isEmpty else { return nil }
-        let expireAt = Int64(Date().timeIntervalSince1970) + 3600
-        let ertmp = AliyunSigner.buildErtmpPushTarget(
-            pushDomain: config.livePushDomain,
-            appName: config.liveAppName,
-            streamName: profile.uid,
-            authKey: config.liveAuthKey,
-            expireAtSeconds: expireAt
-        )
-        let whipUrl = AliyunSigner.buildWhipPushUrl(
-            pushDomain: config.livePushDomain,
-            appName: config.liveAppName,
-            streamName: profile.uid,
-            authKey: config.liveAuthKey,
-            expireAtSeconds: expireAt
-        )
-        return BroadcastCredentials(ertmp: ertmp, whipUrl: whipUrl)
+    public func fetchFreshBroadcastCredentials() async -> BroadcastCredentials? {
+        guard config.isConfigured, !profile.uid.isEmpty else { return nil }
+        do {
+            let resp = try await edgeApiClient.fetchLivePushCredentials(streamName: profile.uid)
+            return BroadcastCredentials(ertmp: resp.ertmp, whipUrl: resp.whipUrl)
+        } catch {
+            return nil
+        }
     }
 
     public func enterRoom(_ roomCode: String) {
@@ -433,6 +427,9 @@ public final class RoomViewModel {
     }
 
     public func stopWatchingLive() {
+        liveAttemptSeq += 1
+        livePlayTask?.cancel()
+        livePlayTask = nil
         livePlayer?.stop()
         watchingStream = nil
         watchingHostName = ""
@@ -630,7 +627,7 @@ public final class RoomViewModel {
             cleanupTempIfNeeded()
             return
         }
-        guard config.isOssConfigured else {
+        guard config.isConfigured else {
             toastMessage = "暂未启用图片与文件上传"
             cleanupTempIfNeeded()
             return
@@ -830,14 +827,39 @@ public final class RoomViewModel {
         )
         syncEngine = sync
 
-        let base64Token: String = config.isArtcConfigured
-            ? AliyunSigner.createArtcBase64Token(
-                appId: config.artcAppId,
-                appKey: config.artcAppKey,
-                channelId: roomCode,
-                userId: uid
-            )
-            : ""
+        let base64Token: String
+        if config.isConfigured {
+            do {
+                base64Token = try await edgeApiClient.fetchArtcToken(
+                    channelId: roomCode,
+                    userId: uid
+                )
+            } catch {
+                guard !Task.isCancelled,
+                      roomSessionSeq == sessionSeq,
+                      voiceSessionSeq == voiceSeq,
+                      currentRoomCode == roomCode,
+                      lifecycleState == .inRoom else {
+                    return
+                }
+                scheduleVoiceJoinFailure(
+                    roomCode: roomCode,
+                    sessionSeq: sessionSeq,
+                    voiceSeq: voiceSeq,
+                    failedAttempt: attempt
+                )
+                return
+            }
+            guard !Task.isCancelled,
+                  roomSessionSeq == sessionSeq,
+                  voiceSessionSeq == voiceSeq,
+                  currentRoomCode == roomCode,
+                  lifecycleState == .inRoom else {
+                return
+            }
+        } else {
+            base64Token = ""
+        }
 
         let (eventStream, eventContinuation) = AsyncStream<RtcEvent>.makeStream()
         let bridge = RtcListenerBridge(continuation: eventContinuation)
@@ -1127,10 +1149,15 @@ public final class RoomViewModel {
     }
 
     private func startLivePlayback(streamName: String) {
-        guard config.isLiveConfigured else {
+        guard config.isConfigured else {
             toastMessage = "暂未启用直播观看功能"
             return
         }
+        let sessionSeq = roomSessionSeq
+        liveAttemptSeq += 1
+        let attemptSeq = liveAttemptSeq
+        livePlayTask?.cancel()
+
         let player: any LiveStreamPlayer
         if let existing = livePlayer {
             player = existing
@@ -1144,13 +1171,30 @@ public final class RoomViewModel {
             livePlayer = created
             player = created
         }
-        let playUrl = AliyunSigner.buildRtsPlayUrl(
-            playDomain: config.livePlayDomain,
-            appName: config.liveAppName,
-            streamName: streamName,
-            authKey: config.liveAuthKey
-        )
-        player.start(url: playUrl, volume: profile.liveVolume, muted: liveMuted)
+
+        livePlayTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let playUrl = try await self.edgeApiClient.fetchLivePlayUrl(streamName: streamName)
+                guard !Task.isCancelled,
+                      self.roomSessionSeq == sessionSeq,
+                      self.liveAttemptSeq == attemptSeq,
+                      self.watchingStream == streamName,
+                      self.lifecycleState == .inRoom else {
+                    return
+                }
+                player.start(url: playUrl, volume: self.profile.liveVolume, muted: self.liveMuted)
+            } catch {
+                guard !Task.isCancelled,
+                      self.roomSessionSeq == sessionSeq,
+                      self.liveAttemptSeq == attemptSeq,
+                      self.watchingStream == streamName,
+                      self.lifecycleState == .inRoom else {
+                    return
+                }
+                self.toastMessage = "获取直播画面失败，请稍后重试"
+            }
+        }
     }
 
     private func reconcileWatchingHost() {

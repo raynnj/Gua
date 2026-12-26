@@ -94,17 +94,8 @@ jobs:
         id: build_apk
         working-directory: android
         env:
-          GUA_ARTC_APP_ID: ${{ secrets.GUA_ARTC_APP_ID }}
-          GUA_ARTC_APP_KEY: ${{ secrets.GUA_ARTC_APP_KEY }}
-          GUA_LIVE_PUSH_DOMAIN: ${{ secrets.GUA_LIVE_PUSH_DOMAIN }}
-          GUA_LIVE_PLAY_DOMAIN: ${{ secrets.GUA_LIVE_PLAY_DOMAIN }}
-          GUA_LIVE_APP_NAME: ${{ secrets.GUA_LIVE_APP_NAME }}
-          GUA_LIVE_AUTH_KEY: ${{ secrets.GUA_LIVE_AUTH_KEY }}
-          GUA_OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
-          GUA_OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
-          GUA_OSS_ACCESS_KEY_ID: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
-          GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
-          GUA_OSS_PUBLIC_BASE_URL: ${{ secrets.GUA_OSS_PUBLIC_BASE_URL }}
+          GUA_API_BASE_URL: ${{ secrets.GUA_API_BASE_URL }}
+          GUA_APP_TOKEN: ${{ secrets.GUA_APP_TOKEN }}
           GUA_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
           GUA_KEYSTORE_PASSWORD: ${{ secrets.GUA_KEYSTORE_PASSWORD }}
           GUA_KEY_ALIAS: ${{ secrets.GUA_KEY_ALIAS }}
@@ -131,9 +122,11 @@ jobs:
       - name: Check secret safety & resolve release target
         id: safety
         env:
-          K_ARTC: ${{ secrets.GUA_ARTC_APP_KEY }}
-          K_LIVE: ${{ secrets.GUA_LIVE_AUTH_KEY }}
-          K_OSS: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
+          K_APP_TOKEN: ${{ secrets.GUA_APP_TOKEN }}
+          OSS_ENDPOINT: ${{ secrets.GUA_OSS_ENDPOINT }}
+          OSS_BUCKET: ${{ secrets.GUA_OSS_BUCKET }}
+          OSS_AK: ${{ secrets.GUA_OSS_ACCESS_KEY_ID }}
+          OSS_SK: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
           IS_PRIVATE: ${{ github.event.repository.private }}
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_PUBLISH: ${{ inputs.publish_prerelease }}
@@ -142,8 +135,8 @@ jobs:
           CALL_TAG: ${{ inputs.release_tag }}
           CALL_PRERELEASE: ${{ inputs.is_prerelease }}
         run: |
-          if [ "$IS_PRIVATE" != "true" ] && [ -n "${K_ARTC}${K_LIVE}${K_OSS}" ]; then
-            echo "::warning::仓库当前为 Public，已自动阻止上传/发布含真实阿里云密钥的 APK。请先将仓库改为 Private 后再自动出包！"
+          if [ "$IS_PRIVATE" != "true" ] && [ -n "$K_APP_TOKEN" ]; then
+            echo "::notice::仓库当前为 Public，已跳过公开 GitHub Release 发布以保护 GUA_APP_TOKEN；成品安装包仍可正常上传至私有 OSS。"
             ALLOW_PUBLISH="false"
           else
             ALLOW_PUBLISH="true"
@@ -157,17 +150,22 @@ jobs:
             IS_PRERELEASE="true"
           fi
 
-          if [ "$ALLOW_PUBLISH" = "true" ] && { \
-            [ "$EVENT_NAME" = "push" ] || \
-            { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_PUBLISH" = "true" ]; } || \
-            { [ "$EVENT_NAME" = "workflow_call" ] && [ "$CALL_PUBLISH" = "true" ]; }; \
-          }; then
+          IS_RELEASE_TRIGGER="false"
+          if [ "$EVENT_NAME" = "push" ] || \
+             { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_PUBLISH" = "true" ]; } || \
+             { [ "$EVENT_NAME" = "workflow_call" ] && [ "$CALL_PUBLISH" = "true" ]; }; then
+            IS_RELEASE_TRIGGER="true"
+          fi
+
+          if [ "$ALLOW_PUBLISH" = "true" ] && [ "$IS_RELEASE_TRIGGER" = "true" ]; then
             SHOULD_PUBLISH="true"
           else
             SHOULD_PUBLISH="false"
           fi
 
-          if [ "$SHOULD_PUBLISH" = "true" ] && { [ "$EVENT_NAME" != "workflow_call" ] || [ "$CALL_UPLOAD_OSS" = "true" ]; }; then
+          if [ "$IS_RELEASE_TRIGGER" = "true" ] && \
+             [ -n "$OSS_ENDPOINT" ] && [ -n "$OSS_BUCKET" ] && [ -n "$OSS_AK" ] && [ -n "$OSS_SK" ] && \
+             { [ "$EVENT_NAME" != "workflow_call" ] || [ "$CALL_UPLOAD_OSS" = "true" ]; }; then
             SHOULD_UPLOAD_OSS="true"
           else
             SHOULD_UPLOAD_OSS="false"

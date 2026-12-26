@@ -1,0 +1,5 @@
+{
+  // 阿里云 ESA 函数项目配置（零敏感信息，密钥统一配置在 ESA 控制台加密函数变量）
+  "name": "gua-edge",
+  "entry": "./src/index.js"
+}

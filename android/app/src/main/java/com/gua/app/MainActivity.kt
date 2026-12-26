@@ -124,7 +124,7 @@ class MainActivity : ComponentActivity() {
                         onPickFile = viewModel::sendFileFromUri,
                         onCancelUpload = viewModel::cancelUpload,
                         onToggleBroadcast = viewModel::toggleMyLiveBroadcast,
-                        getFreshCredentials = viewModel::buildFreshBroadcastCredentials,
+                        getFreshCredentials = viewModel::fetchFreshBroadcastCredentials,
                         resolveMediaUrl = viewModel::resolveMediaUrl
                     )
                 }

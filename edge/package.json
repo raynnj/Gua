@@ -1,0 +1,10 @@
+{
+  "name": "gua-edge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Alibaba Cloud ESA Edge Routine backend for Gua (ARTC/RTS signing + OSS edge proxy & bypass auth)",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

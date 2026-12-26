@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import XCTest
 @testable import GuaCore
@@ -20,29 +19,6 @@ final class OssUploaderTests: XCTestCase {
         XCTAssertLessThanOrEqual(partCount, 10_000)
     }
 
-    func testBuildOssV1AuthorizationSignsMultipartSubResourceAccurately() {
-        let gmtDate = "Thu, 17 Dec 2026 02:30:00 GMT"
-        let auth = OssUploader.buildOssV1Authorization(
-            accessKeyId: "AK_TEST",
-            accessKeySecret: "SK_SECRET_123",
-            method: "PUT",
-            contentType: "application/octet-stream",
-            gmtDate: gmtDate,
-            bucket: "my-bucket",
-            objectKey: "gua/20261217/clip.mp4",
-            subResource: "partNumber=2&uploadId=UID_999"
-        )
-
-        let expectedStringToSign =
-            "PUT\n\napplication/octet-stream\n\(gmtDate)\n/my-bucket/gua/20261217/clip.mp4?partNumber=2&uploadId=UID_999"
-        let mac = HMAC<Insecure.SHA1>.authenticationCode(
-            for: Data(expectedStringToSign.utf8),
-            using: SymmetricKey(data: Data("SK_SECRET_123".utf8))
-        )
-        let expectedSig = Data(mac).base64EncodedString()
-        XCTAssertEqual(auth, "OSS AK_TEST:\(expectedSig)")
-    }
-
     func testExtractUploadIdAndBuildCompleteMultipartXmlSortPartsCleanly() {
         let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><UploadId>0004B9894A22E5B1</UploadId></InitiateMultipartUploadResult>"
         XCTAssertEqual(OssUploader.extractUploadIdFromXml(xml), "0004B9894A22E5B1")
@@ -58,45 +34,24 @@ final class OssUploaderTests: XCTestCase {
         )
     }
 
-    func testResolveSignedGetUrlSignsPrivateBucketUrlsWithQuantizedExpiryAndIgnoresExternalUrls() {
+    func testResolveSignedGetUrlSignsEsaStorageUrlsWithQuantizedExpiryAndIgnoresExternalUrls() {
         let cfg = CloudConfig(
-            liveAppName: "gua",
-            ossEndpoint: "https://oss-cn-shanghai.aliyuncs.com",
-            ossBucket: "misc-raynnj",
-            ossAccessKeyId: "AK_TEST",
-            ossAccessKeySecret: "SK_SECRET_123",
-            ossPublicBaseUrl: "https://files.raynnj.top"
+            apiBaseUrl: "https://app.example.com/gua",
+            appToken: "test-app-token"
         )
         let uploader = OssUploader(config: cfg)
-        let nowSec: Int64 = 1765980000
-        let expectedExpires: Int64 = ((nowSec / 1800) + 2) * 1800
-
-        let rawDefault = "https://misc-raynnj.oss-cn-shanghai.aliyuncs.com/gua/20261217/pic.png"
-        let signedDefault = uploader.resolveSignedGetUrl(rawDefault, nowSec: nowSec)
-
-        let expectedStringToSign = "GET\n\n\n\(expectedExpires)\n/misc-raynnj/gua/20261217/pic.png"
-        let mac = HMAC<Insecure.SHA1>.authenticationCode(
-            for: Data(expectedStringToSign.utf8),
-            using: SymmetricKey(data: Data("SK_SECRET_123".utf8))
-        )
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-_.~")
-        let encSig = Data(mac).base64EncodedString().addingPercentEncoding(withAllowedCharacters: allowed)!
+        let rawUrl = "https://app.example.com/gua/storage/20261226/a1b2c3d4e5f6.webp"
+        let signed = uploader.resolveSignedGetUrl(rawUrl, nowSec: 1766705400)
 
         XCTAssertEqual(
-            signedDefault,
-            "\(rawDefault)?OSSAccessKeyId=AK_TEST&Expires=\(expectedExpires)&Signature=\(encSig)"
+            signed,
+            "\(rawUrl)?exp=1766709000&sig=a7a99eb36e81a4308403d1bb974c9fe698b4deca392cc3633153c61abda01670"
         )
-
-        let rawCustom = "https://files.raynnj.top/gua/20261217/pic.png"
-        let signedCustom = uploader.resolveSignedGetUrl(rawCustom, nowSec: nowSec)
+        XCTAssertEqual(uploader.resolveSignedGetUrl(signed, nowSec: 1766705400), signed)
         XCTAssertEqual(
-            signedCustom,
-            "\(rawCustom)?OSSAccessKeyId=AK_TEST&Expires=\(expectedExpires)&Signature=\(encSig)"
+            uploader.resolveSignedGetUrl("https://example.com/other.png", nowSec: 1766705400),
+            "https://example.com/other.png"
         )
-
-        XCTAssertEqual(uploader.resolveSignedGetUrl(signedDefault, nowSec: nowSec), signedDefault)
-        XCTAssertEqual(uploader.resolveSignedGetUrl("https://example.com/other.png", nowSec: nowSec), "https://example.com/other.png")
     }
 
     func testSanitizeFileExtensionAndXmlEscaping() {
@@ -136,6 +91,7 @@ final class OssUploaderTests: XCTestCase {
 
         let state = OssTestState()
         MockOssURLProtocol.setHandler { request, complete in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Gua-Token"), "test-app-token")
             let method = request.httpMethod ?? "GET"
             let query = request.url?.query ?? ""
             if method == "POST" && query == "uploads" {
@@ -145,7 +101,6 @@ final class OssUploaderTests: XCTestCase {
             }
             if method == "PUT" && query.contains("partNumber=") {
                 state.markPartStarted()
-                // Hold the in-flight request open until cancelled by URLSession
                 let work = CancellableWork {
                     complete(.success((statusCode: 200, headers: ["ETag": "\"ETAG_SLOW\""], data: Data())))
                 }
@@ -181,7 +136,6 @@ final class OssUploaderTests: XCTestCase {
             )
         }
 
-        // Wait until at least one part PUT is in flight
         for _ in 0..<100 {
             if state.hasPartStarted { break }
             try? await Task.sleep(for: .milliseconds(20))
@@ -203,7 +157,7 @@ final class OssUploaderTests: XCTestCase {
             try? await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(state.abortDeleteCalled, "AbortMultipartUpload HTTP DELETE must fire even when parent task is cancelled")
-        let fingerprint = "test-bucket|big_clip.mp4|\(Int(OssUploader.multipartThresholdBytes) + 512 * 1024)|fp_cancel_1"
+        let fingerprint = "https://app.example.com/gua|big_clip.mp4|\(Int(OssUploader.multipartThresholdBytes) + 512 * 1024)|fp_cancel_1"
         XCTAssertNil(checkpointStore.get(fingerprint), "Checkpoint must be removed on upload cancellation")
     }
 
@@ -270,12 +224,8 @@ final class OssUploaderTests: XCTestCase {
 
     private func makeTestCloudConfig() -> CloudConfig {
         CloudConfig(
-            liveAppName: "gua",
-            ossEndpoint: "https://oss-cn-shanghai.aliyuncs.com",
-            ossBucket: "test-bucket",
-            ossAccessKeyId: "AK_TEST",
-            ossAccessKeySecret: "SK_SECRET_123",
-            ossPublicBaseUrl: ""
+            apiBaseUrl: "https://app.example.com/gua",
+            appToken: "test-app-token"
         )
     }
 

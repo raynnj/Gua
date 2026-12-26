@@ -86,8 +86,13 @@ public final class UserDefaultsCheckpointStore: UploadCheckpointStore, @unchecke
         self.defaults = defaults
     }
 
+    private static func hashKey(_ key: String) -> String {
+        let digest = SHA256.hash(data: Data(key.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
     public func get(_ key: String) -> UploadCheckpoint? {
-        let storageKey = Self.keyPrefix + AliyunSigner.md5Hex(key)
+        let storageKey = Self.keyPrefix + Self.hashKey(key)
         guard let data = defaults.data(forKey: storageKey),
               let cp = try? JSONDecoder().decode(UploadCheckpoint.self, from: data) else {
             return nil
@@ -101,14 +106,14 @@ public final class UserDefaultsCheckpointStore: UploadCheckpointStore, @unchecke
     }
 
     public func put(_ key: String, checkpoint: UploadCheckpoint) {
-        let storageKey = Self.keyPrefix + AliyunSigner.md5Hex(key)
+        let storageKey = Self.keyPrefix + Self.hashKey(key)
         if let data = try? JSONEncoder().encode(checkpoint) {
             defaults.set(data, forKey: storageKey)
         }
     }
 
     public func remove(_ key: String) {
-        let storageKey = Self.keyPrefix + AliyunSigner.md5Hex(key)
+        let storageKey = Self.keyPrefix + Self.hashKey(key)
         defaults.removeObject(forKey: storageKey)
     }
 }
@@ -135,13 +140,13 @@ public enum OssUploadError: LocalizedError, Sendable {
     }
 }
 
-/// 阿里云 OSS 直传封装（零后端）：
-/// - < 10 MB：单次 PUT Object
-/// - >= 10 MB：自动切换 OSS 分片并发上传（默认 5 MB/片、3 并发、单片重试、24h 断点续传、支持取消与碎片清理）
+/// 基于阿里云 ESA 边缘代理的流式文件上传与加速读取封装（客户端零阿里云永久密钥）：
+/// - < 10 MB：单次 PUT 到 `{apiBaseUrl}/storage/<yyyyMMdd>/<uuid>[.<ext>]`
+/// - >= 10 MB：自动切换 5 MB 分片并发上传（3 并发、单片重试、24h 断点续传、支持取消与碎片清理）
+/// - 读取附件时同步计算 30 分钟窗口稳定的 HMAC-SHA256 签名，命中 ESA 边缘缓存加速
 public final class OssUploader: Sendable {
     public static let multipartThresholdBytes: Int64 = 10 * 1024 * 1024
     public static let defaultChunkSizeBytes: Int64 = 5 * 1024 * 1024
-    private static let signedGetWindowSec: Int64 = 1800
     private static let maxOssParts: Int64 = 10_000
     private static let uploadConcurrency = 3
     private static let partMaxRetries = 3
@@ -171,12 +176,6 @@ public final class OssUploader: Sendable {
         "mpeg": "video/mpeg",
         "mpg": "video/mpeg"
     ]
-
-    private static let rfc3986QueryAllowed: CharacterSet = {
-        var set = CharacterSet.alphanumerics
-        set.insert(charactersIn: "-_.~")
-        return set
-    }()
 
     public let config: CloudConfig
     private let session: URLSession
@@ -211,25 +210,15 @@ public final class OssUploader: Sendable {
         durationMs: Int64? = nil,
         onProgress: @escaping @Sendable (UploadProgress) -> Void = { _ in }
     ) async throws -> FileBody {
-        guard config.isOssConfigured else {
+        guard config.isConfigured else {
             throw OssUploadError.notConfigured
         }
 
         let ext = Self.sanitizeFileExtension(fileName)
         let resolvedMime = Self.inferMimeType(rawMime: mimeType, fileName: fileName)
-        let objectKey = generateObjectKey(ext: ext)
-        let gmtDate = Self.formatRfc1123Date(Date())
-        let authHeader = Self.buildOssV1Authorization(
-            accessKeyId: config.ossAccessKeyId,
-            accessKeySecret: config.ossAccessKeySecret,
-            method: "PUT",
-            contentType: resolvedMime,
-            gmtDate: gmtDate,
-            bucket: config.ossBucket,
-            objectKey: objectKey
-        )
+        let storagePath = generateStoragePath(ext: ext)
 
-        guard let url = URL(string: buildObjectUrl(objectKey)) else {
+        guard let url = URL(string: buildStorageUrl(storagePath)) else {
             throw OssUploadError.invalidUrl
         }
 
@@ -243,9 +232,8 @@ public final class OssUploader: Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
-        request.setValue(gmtDate, forHTTPHeaderField: "Date")
         request.setValue(resolvedMime, forHTTPHeaderField: "Content-Type")
-        request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        request.setValue(config.normalizedAppToken, forHTTPHeaderField: "X-Gua-Token")
 
         let (_, response): (Data, URLResponse)
         do {
@@ -271,7 +259,7 @@ public final class OssUploader: Sendable {
 
         return FileBody(
             kind: Self.resolveFileKind(mime: resolvedMime, ext: ext),
-            url: buildPublicUrl(objectKey),
+            url: buildStorageUrl(storagePath),
             fileName: fileName,
             mime: resolvedMime,
             size: Int64(data.count),
@@ -292,7 +280,7 @@ public final class OssUploader: Sendable {
         durationMs: Int64? = nil,
         onProgress: @escaping @Sendable (UploadProgress) -> Void = { _ in }
     ) async throws -> FileBody {
-        guard config.isOssConfigured else {
+        guard config.isConfigured else {
             throw OssUploadError.notConfigured
         }
 
@@ -301,9 +289,9 @@ public final class OssUploader: Sendable {
         let ext = Self.sanitizeFileExtension(fileName)
         let resolvedMime = Self.inferMimeType(rawMime: mimeType, fileName: fileName)
 
-        let finalKey: String
+        let finalPath: String
         if fileSize < Self.multipartThresholdBytes {
-            finalKey = try await uploadSingleFile(
+            finalPath = try await uploadSingleFile(
                 fileUrl: fileUrl,
                 fileName: fileName,
                 mime: resolvedMime,
@@ -312,8 +300,8 @@ public final class OssUploader: Sendable {
                 onProgress: onProgress
             )
         } else {
-            let fingerprint = "\(config.ossBucket)|\(fileName)|\(fileSize)|\(fingerprintToken)"
-            finalKey = try await uploadMultipartFile(
+            let fingerprint = "\(config.normalizedBaseUrl)|\(fileName)|\(fileSize)|\(fingerprintToken)"
+            finalPath = try await uploadMultipartFile(
                 fileUrl: fileUrl,
                 fileName: fileName,
                 mime: resolvedMime,
@@ -326,7 +314,7 @@ public final class OssUploader: Sendable {
 
         return FileBody(
             kind: Self.resolveFileKind(mime: resolvedMime, ext: ext),
-            url: buildPublicUrl(finalKey),
+            url: buildStorageUrl(finalPath),
             fileName: fileName,
             mime: resolvedMime,
             size: fileSize,
@@ -336,29 +324,13 @@ public final class OssUploader: Sendable {
         )
     }
 
-    /// 为私有 Bucket 中的 OSS 文件自动生成带时效签名的 GET 链接（30~60 分钟有效，窗口内稳定以命中缓存）。
-    /// 外部非本 Bucket 链接或已带签名的链接原样返回。
+    /// 为经由 ESA 边缘加速的存储链接同步附加 30 分钟窗口稳定的 `?exp=&sig=` 签名。
+    /// 外部非本端链接或已带签名的链接原样返回。
     public func resolveSignedGetUrl(
         _ rawUrl: String,
         nowSec: Int64 = Int64(Date().timeIntervalSince1970)
     ) -> String {
-        if rawUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-            !config.isOssConfigured ||
-            rawUrl.contains("Signature=") {
-            return rawUrl
-        }
-        guard let (baseUrl, objectKey) = extractOssObjectTarget(rawUrl) else {
-            return rawUrl
-        }
-        let expiresSec = ((nowSec / Self.signedGetWindowSec) + 2) * Self.signedGetWindowSec
-        return Self.buildOssPresignedGetUrl(
-            baseUrl: baseUrl,
-            bucket: config.ossBucket,
-            objectKey: objectKey,
-            accessKeyId: config.ossAccessKeyId,
-            accessKeySecret: config.ossAccessKeySecret,
-            expiresSec: expiresSec
-        )
+        EdgeMediaSigner.resolveSignedMediaUrl(config: config, rawUrl: rawUrl, nowSec: nowSec)
     }
 
     // MARK: - Private upload helpers
@@ -371,18 +343,8 @@ public final class OssUploader: Sendable {
         fileSize: Int64,
         onProgress: @escaping @Sendable (UploadProgress) -> Void
     ) async throws -> String {
-        let objectKey = generateObjectKey(ext: ext)
-        let gmtDate = Self.formatRfc1123Date(Date())
-        let auth = Self.buildOssV1Authorization(
-            accessKeyId: config.ossAccessKeyId,
-            accessKeySecret: config.ossAccessKeySecret,
-            method: "PUT",
-            contentType: mime,
-            gmtDate: gmtDate,
-            bucket: config.ossBucket,
-            objectKey: objectKey
-        )
-        guard let url = URL(string: buildObjectUrl(objectKey)) else {
+        let storagePath = generateStoragePath(ext: ext)
+        guard let url = URL(string: buildStorageUrl(storagePath)) else {
             throw OssUploadError.invalidUrl
         }
 
@@ -396,9 +358,8 @@ public final class OssUploader: Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
-        request.setValue(gmtDate, forHTTPHeaderField: "Date")
         request.setValue(mime, forHTTPHeaderField: "Content-Type")
-        request.setValue(auth, forHTTPHeaderField: "Authorization")
+        request.setValue(config.normalizedAppToken, forHTTPHeaderField: "X-Gua-Token")
 
         let (_, response): (Data, URLResponse)
         do {
@@ -421,7 +382,7 @@ public final class OssUploader: Sendable {
             percent: 100,
             resumed: false
         ))
-        return objectKey
+        return storagePath
     }
 
     private func uploadMultipartFile(
@@ -441,11 +402,11 @@ public final class OssUploader: Sendable {
             checkpoint = existing
         } else {
             resumed = false
-            let objectKey = generateObjectKey(ext: ext)
+            let storagePath = generateStoragePath(ext: ext)
             let chunkSize = Self.computeChunkSize(totalBytes: fileSize)
-            let uploadId = try await initiateMultipart(objectKey: objectKey, mime: mime)
+            let uploadId = try await initiateMultipart(storagePath: storagePath, mime: mime)
             checkpoint = UploadCheckpoint(
-                objectKey: objectKey,
+                objectKey: storagePath,
                 uploadId: uploadId,
                 chunkSize: chunkSize,
                 completedParts: [:],
@@ -466,11 +427,11 @@ public final class OssUploader: Sendable {
             )
         } catch OssUploadError.noSuchUpload {
             checkpointStore.remove(fingerprint)
-            let freshKey = generateObjectKey(ext: ext)
+            let freshPath = generateStoragePath(ext: ext)
             let chunkSize = Self.computeChunkSize(totalBytes: fileSize)
-            let uploadId = try await initiateMultipart(objectKey: freshKey, mime: mime)
+            let uploadId = try await initiateMultipart(storagePath: freshPath, mime: mime)
             let freshCp = UploadCheckpoint(
-                objectKey: freshKey,
+                objectKey: freshPath,
                 uploadId: uploadId,
                 chunkSize: chunkSize,
                 completedParts: [:],
@@ -498,7 +459,7 @@ public final class OssUploader: Sendable {
         resumed: Bool,
         onProgress: @escaping @Sendable (UploadProgress) -> Void
     ) async throws -> String {
-        let objectKey = checkpoint.objectKey
+        let storagePath = checkpoint.objectKey
         let uploadId = checkpoint.uploadId
         let chunkSize = checkpoint.chunkSize
         let totalParts = Int((fileSize + chunkSize - 1) / chunkSize)
@@ -536,7 +497,7 @@ public final class OssUploader: Sendable {
                             try Task.checkCancellation()
                             let chunkData = try Self.readChunk(fileUrl: fileUrl, offset: offset, length: length)
                             let etag = try await self.uploadPartWithRetry(
-                                objectKey: objectKey,
+                                storagePath: storagePath,
                                 uploadId: uploadId,
                                 partNumber: partNumber,
                                 data: chunkData
@@ -551,7 +512,7 @@ public final class OssUploader: Sendable {
                     checkpointStore.put(
                         fingerprint,
                         checkpoint: UploadCheckpoint(
-                            objectKey: objectKey,
+                            objectKey: storagePath,
                             uploadId: uploadId,
                             chunkSize: chunkSize,
                             completedParts: completedParts,
@@ -567,7 +528,7 @@ public final class OssUploader: Sendable {
                             try Task.checkCancellation()
                             let chunkData = try Self.readChunk(fileUrl: fileUrl, offset: offset, length: length)
                             let nextEtag = try await self.uploadPartWithRetry(
-                                objectKey: objectKey,
+                                storagePath: storagePath,
                                 uploadId: uploadId,
                                 partNumber: nextPart,
                                 data: chunkData
@@ -579,7 +540,7 @@ public final class OssUploader: Sendable {
             }
 
             try await completeMultipart(
-                objectKey: objectKey,
+                storagePath: storagePath,
                 uploadId: uploadId,
                 completedParts: completedParts
             )
@@ -591,12 +552,12 @@ public final class OssUploader: Sendable {
                 percent: 100,
                 resumed: resumed
             ))
-            return objectKey
+            return storagePath
         } catch {
             if Self.isCancellationError(error) {
                 checkpointStore.remove(fingerprint)
                 Task.detached(priority: .utility) { [self] in
-                    await self.abortMultipart(objectKey: objectKey, uploadId: uploadId)
+                    await self.abortMultipart(storagePath: storagePath, uploadId: uploadId)
                 }
                 throw CancellationError()
             }
@@ -605,7 +566,7 @@ public final class OssUploader: Sendable {
     }
 
     private func uploadPartWithRetry(
-        objectKey: String,
+        storagePath: String,
         uploadId: String,
         partNumber: Int,
         data: Data
@@ -615,26 +576,14 @@ public final class OssUploader: Sendable {
             try Task.checkCancellation()
             do {
                 let subResource = "partNumber=\(partNumber)&uploadId=\(uploadId)"
-                let gmtDate = Self.formatRfc1123Date(Date())
                 let contentType = "application/octet-stream"
-                let auth = Self.buildOssV1Authorization(
-                    accessKeyId: config.ossAccessKeyId,
-                    accessKeySecret: config.ossAccessKeySecret,
-                    method: "PUT",
-                    contentType: contentType,
-                    gmtDate: gmtDate,
-                    bucket: config.ossBucket,
-                    objectKey: objectKey,
-                    subResource: subResource
-                )
-                guard let url = URL(string: "\(buildObjectUrl(objectKey))?\(subResource)") else {
+                guard let url = URL(string: "\(buildStorageUrl(storagePath))?\(subResource)") else {
                     throw OssUploadError.invalidUrl
                 }
                 var request = URLRequest(url: url)
                 request.httpMethod = "PUT"
-                request.setValue(gmtDate, forHTTPHeaderField: "Date")
                 request.setValue(contentType, forHTTPHeaderField: "Content-Type")
-                request.setValue(auth, forHTTPHeaderField: "Authorization")
+                request.setValue(config.normalizedAppToken, forHTTPHeaderField: "X-Gua-Token")
 
                 let (respData, response) = try await session.upload(for: request, from: data)
                 guard let httpResp = response as? HTTPURLResponse else {
@@ -670,27 +619,14 @@ public final class OssUploader: Sendable {
         throw lastError ?? OssUploadError.httpFailure("分片 #\(partNumber) 上传失败")
     }
 
-    private func initiateMultipart(objectKey: String, mime: String) async throws -> String {
-        let subResource = "uploads"
-        let gmtDate = Self.formatRfc1123Date(Date())
-        let auth = Self.buildOssV1Authorization(
-            accessKeyId: config.ossAccessKeyId,
-            accessKeySecret: config.ossAccessKeySecret,
-            method: "POST",
-            contentType: mime,
-            gmtDate: gmtDate,
-            bucket: config.ossBucket,
-            objectKey: objectKey,
-            subResource: subResource
-        )
-        guard let url = URL(string: "\(buildObjectUrl(objectKey))?\(subResource)") else {
+    private func initiateMultipart(storagePath: String, mime: String) async throws -> String {
+        guard let url = URL(string: "\(buildStorageUrl(storagePath))?uploads") else {
             throw OssUploadError.invalidUrl
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue(gmtDate, forHTTPHeaderField: "Date")
         request.setValue(mime, forHTTPHeaderField: "Content-Type")
-        request.setValue(auth, forHTTPHeaderField: "Authorization")
+        request.setValue(config.normalizedAppToken, forHTTPHeaderField: "X-Gua-Token")
 
         let (respData, response): (Data, URLResponse)
         do {
@@ -713,32 +649,19 @@ public final class OssUploader: Sendable {
     }
 
     private func completeMultipart(
-        objectKey: String,
+        storagePath: String,
         uploadId: String,
         completedParts: [Int: String]
     ) async throws {
-        let subResource = "uploadId=\(uploadId)"
         let xmlBody = Self.buildCompleteMultipartXml(completedParts)
         let contentType = "application/xml"
-        let gmtDate = Self.formatRfc1123Date(Date())
-        let auth = Self.buildOssV1Authorization(
-            accessKeyId: config.ossAccessKeyId,
-            accessKeySecret: config.ossAccessKeySecret,
-            method: "POST",
-            contentType: contentType,
-            gmtDate: gmtDate,
-            bucket: config.ossBucket,
-            objectKey: objectKey,
-            subResource: subResource
-        )
-        guard let url = URL(string: "\(buildObjectUrl(objectKey))?\(subResource)") else {
+        guard let url = URL(string: "\(buildStorageUrl(storagePath))?uploadId=\(uploadId)") else {
             throw OssUploadError.invalidUrl
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue(gmtDate, forHTTPHeaderField: "Date")
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        request.setValue(auth, forHTTPHeaderField: "Authorization")
+        request.setValue(config.normalizedAppToken, forHTTPHeaderField: "X-Gua-Token")
 
         let (respData, response): (Data, URLResponse)
         do {
@@ -761,29 +684,16 @@ public final class OssUploader: Sendable {
         }
     }
 
-    private func abortMultipart(objectKey: String, uploadId: String) async {
-        let subResource = "uploadId=\(uploadId)"
-        let gmtDate = Self.formatRfc1123Date(Date())
-        let auth = Self.buildOssV1Authorization(
-            accessKeyId: config.ossAccessKeyId,
-            accessKeySecret: config.ossAccessKeySecret,
-            method: "DELETE",
-            contentType: "",
-            gmtDate: gmtDate,
-            bucket: config.ossBucket,
-            objectKey: objectKey,
-            subResource: subResource
-        )
-        guard let url = URL(string: "\(buildObjectUrl(objectKey))?\(subResource)") else { return }
+    private func abortMultipart(storagePath: String, uploadId: String) async {
+        guard let url = URL(string: "\(buildStorageUrl(storagePath))?uploadId=\(uploadId)") else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "DELETE"
         request.timeoutInterval = 5
-        request.setValue(gmtDate, forHTTPHeaderField: "Date")
-        request.setValue(auth, forHTTPHeaderField: "Authorization")
+        request.setValue(config.normalizedAppToken, forHTTPHeaderField: "X-Gua-Token")
         _ = try? await session.data(for: request)
     }
 
-    private func generateObjectKey(ext: String) -> String {
+    private func generateStoragePath(ext: String) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
@@ -792,61 +702,13 @@ public final class OssUploader: Sendable {
         let rand = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12)
         let cleanExt = Self.isValidExtension(ext) ? ext : ""
         if cleanExt.isEmpty {
-            return "gua/\(dayPrefix)/\(rand)"
+            return "\(dayPrefix)/\(rand)"
         }
-        return "gua/\(dayPrefix)/\(rand).\(cleanExt)"
+        return "\(dayPrefix)/\(rand).\(cleanExt)"
     }
 
-    private func buildObjectUrl(_ objectKey: String) -> String {
-        let host = stripSchemeAndTrailingSlash(config.ossEndpoint)
-        return "https://\(config.ossBucket).\(host)/\(objectKey)"
-    }
-
-    private func buildPublicUrl(_ objectKey: String) -> String {
-        let base = config.ossPublicBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !base.isEmpty {
-            return "\(base.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/\(objectKey)"
-        }
-        return buildObjectUrl(objectKey)
-    }
-
-    private func extractOssObjectTarget(_ rawUrl: String) -> (baseUrl: String, objectKey: String)? {
-        let publicBase = config.ossPublicBaseUrl
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if !publicBase.isEmpty && rawUrl.hasPrefix("\(publicBase)/") {
-            let afterBase = String(rawUrl.dropFirst(publicBase.count + 1))
-            let key = afterBase.split(separator: "?", maxSplits: 1).first
-                .flatMap { $0.split(separator: "#", maxSplits: 1).first }
-                .map(String.init) ?? ""
-            if !key.isEmpty {
-                return (publicBase, key)
-            }
-        }
-        let endpointHost = stripSchemeAndTrailingSlash(config.ossEndpoint)
-        let bucketHost = "\(config.ossBucket).\(endpointHost)".lowercased()
-        guard let components = URLComponents(string: rawUrl),
-              let host = components.host,
-              host.lowercased() == bucketHost else {
-            return nil
-        }
-        let key = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !key.isEmpty else { return nil }
-        let scheme = components.scheme ?? "https"
-        return ("\(scheme)://\(host)", key)
-    }
-
-    private func stripSchemeAndTrailingSlash(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.lowercased().hasPrefix("https://") {
-            s = String(s.dropFirst(8))
-        } else if s.lowercased().hasPrefix("http://") {
-            s = String(s.dropFirst(7))
-        }
-        while s.hasSuffix("/") {
-            s.removeLast()
-        }
-        return s
+    private func buildStorageUrl(_ storagePath: String) -> String {
+        "\(config.normalizedBaseUrl)/storage/\(storagePath)"
     }
 
     private static func readChunk(fileUrl: URL, offset: UInt64, length: Int) throws -> Data {
@@ -935,60 +797,5 @@ public final class OssUploader: Sendable {
             return FileKinds.video
         }
         return FileKinds.file
-    }
-
-    public static func buildOssV1Authorization(
-        accessKeyId: String,
-        accessKeySecret: String,
-        method: String,
-        contentType: String,
-        gmtDate: String,
-        bucket: String,
-        objectKey: String,
-        subResource: String? = nil
-    ) -> String {
-        let suffix: String
-        if let subResource, !subResource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            suffix = "?\(subResource)"
-        } else {
-            suffix = ""
-        }
-        let stringToSign = "\(method)\n\n\(contentType)\n\(gmtDate)\n/\(bucket)/\(objectKey)\(suffix)"
-        let signature = hmacSha1Base64(key: accessKeySecret, message: stringToSign)
-        return "OSS \(accessKeyId):\(signature)"
-    }
-
-    public static func buildOssPresignedGetUrl(
-        baseUrl: String,
-        bucket: String,
-        objectKey: String,
-        accessKeyId: String,
-        accessKeySecret: String,
-        expiresSec: Int64
-    ) -> String {
-        let stringToSign = "GET\n\n\n\(expiresSec)\n/\(bucket)/\(objectKey)"
-        let signature = hmacSha1Base64(key: accessKeySecret, message: stringToSign)
-        let cleanBase = baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let encAk = percentEncodeQueryComponent(accessKeyId)
-        let encSig = percentEncodeQueryComponent(signature)
-        return "\(cleanBase)/\(objectKey)?OSSAccessKeyId=\(encAk)&Expires=\(expiresSec)&Signature=\(encSig)"
-    }
-
-    private static func hmacSha1Base64(key: String, message: String) -> String {
-        let symmetricKey = SymmetricKey(data: Data(key.utf8))
-        let mac = HMAC<Insecure.SHA1>.authenticationCode(for: Data(message.utf8), using: symmetricKey)
-        return Data(mac).base64EncodedString()
-    }
-
-    private static func percentEncodeQueryComponent(_ value: String) -> String {
-        value.addingPercentEncoding(withAllowedCharacters: rfc3986QueryAllowed) ?? value
-    }
-
-    private static func formatRfc1123Date(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(abbreviation: "GMT")
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
-        return formatter.string(from: date)
     }
 }

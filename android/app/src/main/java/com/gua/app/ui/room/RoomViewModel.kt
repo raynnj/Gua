@@ -28,8 +28,8 @@ import com.gua.app.core.protocol.RoomSyncEngine
 import com.gua.app.core.protocol.SendPriority
 import com.gua.app.core.protocol.TextBody
 import com.gua.app.core.protocol.toJsonObject
-import com.gua.app.core.signing.AliyunSigner
-import com.gua.app.core.signing.ErtmpPushTarget
+import com.gua.app.core.network.EdgeApiClient
+import com.gua.app.core.network.ErtmpPushTarget
 import com.gua.app.core.storage.UserProfile
 import com.gua.app.live.AliRtsLivePlayer
 import com.gua.app.live.LiveStreamListener
@@ -148,6 +148,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as GuaApplication
     private val config = app.cloudConfig
     private val prefs = app.userPrefs
+    private val edgeApiClient: EdgeApiClient by lazy { app.edgeApiClient }
     private val ossUploader: OssUploader by lazy { app.ossUploader }
     private val rtcEngine: RtcVoiceEngine by lazy { app.rtcVoiceEngine }
     private val codec = JsonPacketCodec()
@@ -165,6 +166,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     private var enterRoomJob: Job? = null
     private var leaveRoomJob: Job? = null
+    private var livePlayJob: Job? = null
     private var voiceConnectJob: Job? = null
     private var voiceRetryJob: Job? = null
     private var reconcileGraceJob: Job? = null
@@ -301,25 +303,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(toastMessage = null) }
     }
 
-    fun buildFreshBroadcastCredentials(): BroadcastCredentials? {
+    suspend fun fetchFreshBroadcastCredentials(): BroadcastCredentials? {
         val uid = _uiState.value.profile.uid
-        if (!config.isLiveConfigured || uid.isBlank()) return null
-        val expireAt = (System.currentTimeMillis() / 1000L) + 3600L
-        val ertmp = AliyunSigner.buildErtmpPushTarget(
-            pushDomain = config.livePushDomain,
-            appName = config.liveAppName,
-            streamName = uid,
-            authKey = config.liveAuthKey,
-            expireAtSeconds = expireAt
-        )
-        val whip = AliyunSigner.buildWhipPushUrl(
-            pushDomain = config.livePushDomain,
-            appName = config.liveAppName,
-            streamName = uid,
-            authKey = config.liveAuthKey,
-            expireAtSeconds = expireAt
-        )
-        return BroadcastCredentials(ertmp = ertmp, whipUrl = whip)
+        if (!config.isConfigured || uid.isBlank()) return null
+        return edgeApiClient.fetchLivePushCredentials(uid).getOrNull()?.let { resp ->
+            BroadcastCredentials(ertmp = resp.ertmp, whipUrl = resp.whipUrl)
+        }
     }
 
     fun enterRoom(roomCode: String) {
@@ -498,13 +487,21 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            val base64Token = if (config.isArtcConfigured) {
-                AliyunSigner.createArtcBase64Token(
-                    appId = config.artcAppId,
-                    appKey = config.artcAppKey,
+            val base64Token = if (config.isConfigured) {
+                val tokenResult = edgeApiClient.fetchArtcToken(
                     channelId = roomCode,
                     userId = profile.uid
                 )
+                if (roomSessionSeq != sessionSeq ||
+                    voiceSessionSeq != voiceSeq ||
+                    _uiState.value.lifecycleState != RoomLifecycleState.IN_ROOM
+                ) {
+                    return@launch
+                }
+                tokenResult.getOrElse {
+                    handleVoiceJoinFailure(roomCode, sessionSeq, voiceSeq)
+                    return@launch
+                }
             } else {
                 ""
             }
@@ -830,6 +827,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopWatchingLive() {
         liveAttemptSeq++
+        livePlayJob?.cancel()
+        livePlayJob = null
         watchingHostConfirmedInSession = false
         reconcileGraceJob?.cancel()
         reconcileGraceJob = null
@@ -1015,7 +1014,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val activeRoomScope = roomScope ?: return
         if (state.lifecycleState != RoomLifecycleState.IN_ROOM) return
         val roomCode = state.currentRoomCode ?: return
-        if (!config.isOssConfigured) {
+        if (!config.isConfigured) {
             _uiState.update { it.copy(toastMessage = "暂未启用图片与文件上传") }
             return
         }
@@ -1171,12 +1170,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startLivePlayback(streamName: String) {
         val activeRoomScope = roomScope ?: return
-        if (!config.isLiveConfigured) {
+        if (!config.isConfigured) {
             _uiState.update { it.copy(toastMessage = "暂未启用直播观看功能") }
             return
         }
         val sessionSeq = roomSessionSeq
         val attemptSeq = ++liveAttemptSeq
+        livePlayJob?.cancel()
         val player = livePlayer ?: AliRtsLivePlayer(app).also {
             livePlayer = it
             it.attachSurface(currentSurface)
@@ -1200,17 +1200,28 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         })
-        val playUrl = AliyunSigner.buildRtsPlayUrl(
-            playDomain = config.livePlayDomain,
-            appName = config.liveAppName,
-            streamName = streamName,
-            authKey = config.liveAuthKey
-        )
-        player.start(
-            url = playUrl,
-            volume = _uiState.value.profile.liveVolume,
-            muted = _uiState.value.liveMuted
-        )
+        livePlayJob = viewModelScope.launch {
+            val playUrl = edgeApiClient.fetchLivePlayUrl(streamName).getOrElse {
+                if (roomSessionSeq == sessionSeq &&
+                    liveAttemptSeq == attemptSeq &&
+                    _uiState.value.watchingStream == streamName
+                ) {
+                    _uiState.update { it.copy(livePlaybackError = true) }
+                }
+                return@launch
+            }
+            if (roomSessionSeq != sessionSeq ||
+                liveAttemptSeq != attemptSeq ||
+                _uiState.value.watchingStream != streamName
+            ) {
+                return@launch
+            }
+            player.start(
+                url = playUrl,
+                volume = _uiState.value.profile.liveVolume,
+                muted = _uiState.value.liveMuted
+            )
+        }
     }
 
     private fun observePeers(scope: CoroutineScope, sync: RoomSyncEngine, sessionSeq: Int, voiceSeq: Int) {

@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import com.gua.app.config.CloudConfig
+import com.gua.app.core.network.EdgeMediaSigner
 import com.gua.app.core.protocol.FileBody
 import com.gua.app.core.protocol.FileKinds
 import kotlinx.coroutines.CancellationException
@@ -36,15 +37,12 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
-import java.util.Base64
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.coroutineContext
 import kotlin.math.ceil
 import kotlin.math.min
@@ -117,9 +115,10 @@ class SharedPrefsCheckpointStore(context: Context) : UploadCheckpointStore {
 }
 
 /**
- * 阿里云 OSS 直传封装（零后端）：
- * - < 10 MB：单次流式 PUT Object（不整块加载进内存）
- * - >= 10 MB：自动切换 OSS 分片并发上传（默认 5 MB/片、3 并发、单片重试、24h 本地断点续传、支持取消与云端碎片清理）
+ * 基于阿里云 ESA 边缘代理的流式文件上传封装（客户端零阿里云永久密钥）：
+ * - < 10 MB：单次流式 PUT 到 `{apiBaseUrl}/storage/<yyyyMMdd>/<uuid>[.<ext>]`
+ * - >= 10 MB：自动切换 5 MB 分片并发上传（3 并发、单片重试、24h 本地断点续传、支持取消与碎片清理）
+ * - 读取附件时同步计算 30 分钟窗口稳定的 HMAC-SHA256 边缘签名 URL，命中 ESA 边缘缓存加速
  */
 class OssUploader(
     private val config: CloudConfig,
@@ -146,7 +145,7 @@ class OssUploader(
         durationMs: Long? = null,
         onProgress: (UploadProgress) -> Unit = {}
     ): Result<FileBody> = withContext(Dispatchers.IO) {
-        if (!config.isOssConfigured) {
+        if (!config.isConfigured) {
             return@withContext Result.failure(IllegalStateException("暂未启用文件上传功能"))
         }
 
@@ -172,11 +171,10 @@ class OssUploader(
                     mime = resolvedMime,
                     ext = ext,
                     fileSize = fileSize,
-                    fingerprint = "${config.ossBucket.trim()}|$fileName|$fileSize|$fingerprintToken",
+                    fingerprint = "${config.normalizedBaseUrl}|$fileName|$fileSize|$fingerprintToken",
                     onProgress = onProgress
                 ) to fileSize
             } else {
-                // 极少数 ContentProvider 未返回文件大小时按固定 5MB 缓冲区流式分片上传，避免整文件读入内存 OOM
                 uploadUnknownSizeStream(
                     contentResolver = contentResolver,
                     uri = uri,
@@ -217,27 +215,16 @@ class OssUploader(
         val input = contentResolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
         val chunkLimit = DEFAULT_CHUNK_SIZE_BYTES.toInt()
         input.use { stream ->
-            val objectKey = generateObjectKey(ext)
+            val storagePath = generateStoragePath(ext)
             val firstChunk = readUpTo(stream, chunkLimit)
             if (firstChunk.size < chunkLimit) {
                 val totalLen = firstChunk.size.toLong()
                 onProgress(UploadProgress(fileName, 0L, totalLen, 0, resumed = false))
-                val gmtDate = formatRfc1123Date(Date())
-                val authHeader = buildOssV1Authorization(
-                    accessKeyId = config.ossAccessKeyId,
-                    accessKeySecret = config.ossAccessKeySecret,
-                    method = "PUT",
-                    contentType = mime,
-                    gmtDate = gmtDate,
-                    bucket = config.ossBucket,
-                    objectKey = objectKey
-                )
                 val req = Request.Builder()
-                    .url(buildObjectUrl(objectKey))
+                    .url(buildStorageUrl(storagePath))
                     .put(firstChunk.toRequestBody(mime.toMediaTypeOrNull()))
-                    .header("Date", gmtDate)
                     .header("Content-Type", mime)
-                    .header("Authorization", authHeader)
+                    .header("X-Gua-Token", config.normalizedAppToken)
                     .build()
                 executeCancellable(req) { resp ->
                     if (!resp.isSuccessful) {
@@ -245,10 +232,10 @@ class OssUploader(
                     }
                 }
                 onProgress(UploadProgress(fileName, totalLen, totalLen, 100, resumed = false))
-                return objectKey to totalLen
+                return storagePath to totalLen
             }
 
-            val uploadId = initiateMultipart(objectKey, mime)
+            val uploadId = initiateMultipart(storagePath, mime)
             val completedParts = mutableMapOf<Int, String>()
             var partNumber = 1
             var totalRead = 0L
@@ -259,7 +246,7 @@ class OssUploader(
                     coroutineContext.ensureActive()
                     val knownTotal = totalRead + currentChunk.size
                     val etag = uploadPartWithRetry(
-                        objectKey = objectKey,
+                        storagePath = storagePath,
                         uploadId = uploadId,
                         partNumber = partNumber,
                         bytes = currentChunk,
@@ -277,14 +264,14 @@ class OssUploader(
                     partNumber++
                     currentChunk = readUpTo(stream, chunkLimit)
                 }
-                completeMultipart(objectKey, uploadId, completedParts)
+                completeMultipart(storagePath, uploadId, completedParts)
                 onProgress(UploadProgress(fileName, totalRead, totalRead, 100, resumed = false))
-                return objectKey to totalRead
+                return storagePath to totalRead
             } catch (ce: CancellationException) {
-                abortMultipartInBackground(objectKey, uploadId)
+                abortMultipartInBackground(storagePath, uploadId)
                 throw ce
             } catch (t: Throwable) {
-                abortMultipartInBackground(objectKey, uploadId)
+                abortMultipartInBackground(storagePath, uploadId)
                 throw t
             }
         }
@@ -299,18 +286,7 @@ class OssUploader(
         fileSize: Long,
         onProgress: (UploadProgress) -> Unit
     ): String {
-        val objectKey = generateObjectKey(ext)
-        val gmtDate = formatRfc1123Date(Date())
-        val auth = buildOssV1Authorization(
-            accessKeyId = config.ossAccessKeyId,
-            accessKeySecret = config.ossAccessKeySecret,
-            method = "PUT",
-            contentType = mime,
-            gmtDate = gmtDate,
-            bucket = config.ossBucket,
-            objectKey = objectKey
-        )
-
+        val storagePath = generateStoragePath(ext)
         onProgress(UploadProgress(fileName, 0L, fileSize, 0, resumed = false))
 
         val body = object : RequestBody() {
@@ -340,11 +316,10 @@ class OssUploader(
         }
 
         val req = Request.Builder()
-            .url(buildObjectUrl(objectKey))
+            .url(buildStorageUrl(storagePath))
             .put(body)
-            .header("Date", gmtDate)
             .header("Content-Type", mime)
-            .header("Authorization", auth)
+            .header("X-Gua-Token", config.normalizedAppToken)
             .build()
 
         executeCancellable(req) { resp ->
@@ -353,7 +328,7 @@ class OssUploader(
             }
         }
         onProgress(UploadProgress(fileName, fileSize, fileSize, 100, resumed = false))
-        return objectKey
+        return storagePath
     }
 
     private suspend fun uploadMultipartUri(
@@ -372,11 +347,11 @@ class OssUploader(
             resumed = existing.completedParts.isNotEmpty()
             existing
         } else {
-            val objectKey = generateObjectKey(ext)
+            val storagePath = generateStoragePath(ext)
             val chunkSize = computeChunkSize(fileSize)
-            val uploadId = initiateMultipart(objectKey, mime)
+            val uploadId = initiateMultipart(storagePath, mime)
             UploadCheckpoint(
-                objectKey = objectKey,
+                objectKey = storagePath,
                 uploadId = uploadId,
                 chunkSize = chunkSize,
                 completedParts = emptyMap(),
@@ -388,11 +363,11 @@ class OssUploader(
             runMultipartUpload(contentResolver, uri, fileName, fileSize, fingerprint, checkpoint, resumed, onProgress)
         } catch (stale: NoSuchUploadException) {
             checkpointStore.remove(fingerprint)
-            val freshKey = generateObjectKey(ext)
+            val freshPath = generateStoragePath(ext)
             val chunkSize = computeChunkSize(fileSize)
-            val uploadId = initiateMultipart(freshKey, mime)
+            val uploadId = initiateMultipart(freshPath, mime)
             checkpoint = UploadCheckpoint(
-                objectKey = freshKey,
+                objectKey = freshPath,
                 uploadId = uploadId,
                 chunkSize = chunkSize,
                 completedParts = emptyMap(),
@@ -412,7 +387,7 @@ class OssUploader(
         resumed: Boolean,
         onProgress: (UploadProgress) -> Unit
     ): String {
-        val objectKey = initialCheckpoint.objectKey
+        val storagePath = initialCheckpoint.objectKey
         val uploadId = initialCheckpoint.uploadId
         val chunkSize = initialCheckpoint.chunkSize
         val totalParts = ceil(fileSize.toDouble() / chunkSize.toDouble()).toInt()
@@ -445,7 +420,7 @@ class OssUploader(
                 checkpointStore.put(
                     fingerprint,
                     UploadCheckpoint(
-                        objectKey = objectKey,
+                        objectKey = storagePath,
                         uploadId = uploadId,
                         chunkSize = chunkSize,
                         completedParts = completedParts.toMap(),
@@ -483,7 +458,7 @@ class OssUploader(
                                                 readFullyAt(channel, offset, chunkBytes)
 
                                                 val etag = uploadPartWithRetry(
-                                                    objectKey = objectKey,
+                                                    storagePath = storagePath,
                                                     uploadId = uploadId,
                                                     partNumber = partNumber,
                                                     bytes = chunkBytes,
@@ -508,7 +483,6 @@ class OssUploader(
             }
 
             if (!uploadedViaRandomAccess) {
-                // 回退：顺序流式分片读取（适用于不支持随机定位的 SAF 管道型文档提供方）
                 val input = contentResolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
                 input.use { stream ->
                     for (partNumber in 1..totalParts) {
@@ -520,7 +494,7 @@ class OssUploader(
                         }
                         val chunkBytes = readStreamExact(stream, len)
                         val etag = uploadPartWithRetry(
-                            objectKey = objectKey,
+                            storagePath = storagePath,
                             uploadId = uploadId,
                             partNumber = partNumber,
                             bytes = chunkBytes,
@@ -537,20 +511,19 @@ class OssUploader(
                 }
             }
 
-            completeMultipart(objectKey, uploadId, completedParts.toMap())
+            completeMultipart(storagePath, uploadId, completedParts.toMap())
             checkpointStore.remove(fingerprint)
             onProgress(UploadProgress(fileName, fileSize, fileSize, 100, resumed = resumed))
-            return objectKey
+            return storagePath
         } catch (ce: CancellationException) {
-            // 主动取消上传时清理本地断点并在后台短超时中止云端碎片，绝不阻塞新上传
             checkpointStore.remove(fingerprint)
-            abortMultipartInBackground(objectKey, uploadId)
+            abortMultipartInBackground(storagePath, uploadId)
             throw ce
         }
     }
 
     internal suspend fun uploadPartWithRetry(
-        objectKey: String,
+        storagePath: String,
         uploadId: String,
         partNumber: Int,
         bytes: ByteArray,
@@ -561,18 +534,7 @@ class OssUploader(
             coroutineContext.ensureActive()
             try {
                 val subResource = "partNumber=$partNumber&uploadId=$uploadId"
-                val gmtDate = formatRfc1123Date(Date())
                 val contentType = "application/octet-stream"
-                val auth = buildOssV1Authorization(
-                    accessKeyId = config.ossAccessKeyId,
-                    accessKeySecret = config.ossAccessKeySecret,
-                    method = "PUT",
-                    contentType = contentType,
-                    gmtDate = gmtDate,
-                    bucket = config.ossBucket,
-                    objectKey = objectKey,
-                    subResource = subResource
-                )
 
                 val body = object : RequestBody() {
                     override fun contentType(): MediaType? = contentType.toMediaTypeOrNull()
@@ -595,11 +557,10 @@ class OssUploader(
                 }
 
                 val req = Request.Builder()
-                    .url("${buildObjectUrl(objectKey)}?$subResource")
+                    .url("${buildStorageUrl(storagePath)}?$subResource")
                     .put(body)
-                    .header("Date", gmtDate)
                     .header("Content-Type", contentType)
-                    .header("Authorization", auth)
+                    .header("X-Gua-Token", config.normalizedAppToken)
                     .build()
 
                 return executeCancellable(req) { resp ->
@@ -626,25 +587,12 @@ class OssUploader(
         throw lastError ?: IOException("分片 #$partNumber 上传失败")
     }
 
-    internal suspend fun initiateMultipart(objectKey: String, mime: String): String {
-        val subResource = "uploads"
-        val gmtDate = formatRfc1123Date(Date())
-        val auth = buildOssV1Authorization(
-            accessKeyId = config.ossAccessKeyId,
-            accessKeySecret = config.ossAccessKeySecret,
-            method = "POST",
-            contentType = mime,
-            gmtDate = gmtDate,
-            bucket = config.ossBucket,
-            objectKey = objectKey,
-            subResource = subResource
-        )
+    internal suspend fun initiateMultipart(storagePath: String, mime: String): String {
         val req = Request.Builder()
-            .url("${buildObjectUrl(objectKey)}?$subResource")
+            .url("${buildStorageUrl(storagePath)}?uploads")
             .post(ByteArray(0).toRequestBody(mime.toMediaTypeOrNull()))
-            .header("Date", gmtDate)
             .header("Content-Type", mime)
-            .header("Authorization", auth)
+            .header("X-Gua-Token", config.normalizedAppToken)
             .build()
 
         return executeCancellable(req) { resp ->
@@ -657,31 +605,18 @@ class OssUploader(
     }
 
     internal suspend fun completeMultipart(
-        objectKey: String,
+        storagePath: String,
         uploadId: String,
         completedParts: Map<Int, String>
     ) {
-        val subResource = "uploadId=$uploadId"
         val xmlBody = buildCompleteMultipartXml(completedParts)
         val contentType = "application/xml"
-        val gmtDate = formatRfc1123Date(Date())
-        val auth = buildOssV1Authorization(
-            accessKeyId = config.ossAccessKeyId,
-            accessKeySecret = config.ossAccessKeySecret,
-            method = "POST",
-            contentType = contentType,
-            gmtDate = gmtDate,
-            bucket = config.ossBucket,
-            objectKey = objectKey,
-            subResource = subResource
-        )
-        // 使用 ByteArray.toRequestBody 避免 OkHttp 4 自动追加 "; charset=utf-8" 导致 OSS V1 签名 403 不匹配
+        // 使用 ByteArray.toRequestBody 避免 OkHttp 4 自动追加 "; charset=utf-8" 导致上游 OSS V1 签名不匹配
         val req = Request.Builder()
-            .url("${buildObjectUrl(objectKey)}?$subResource")
+            .url("${buildStorageUrl(storagePath)}?uploadId=$uploadId")
             .post(xmlBody.toByteArray(StandardCharsets.UTF_8).toRequestBody(contentType.toMediaTypeOrNull()))
-            .header("Date", gmtDate)
             .header("Content-Type", contentType)
-            .header("Authorization", auth)
+            .header("X-Gua-Token", config.normalizedAppToken)
             .build()
 
         executeCancellable(req) { resp ->
@@ -704,30 +639,17 @@ class OssUploader(
             .build()
     }
 
-    private fun abortMultipartInBackground(objectKey: String, uploadId: String) {
+    private fun abortMultipartInBackground(storagePath: String, uploadId: String) {
         abortCleanupScope.launch {
-            runCatching { abortMultipart(objectKey, uploadId) }
+            runCatching { abortMultipart(storagePath, uploadId) }
         }
     }
 
-    internal fun abortMultipart(objectKey: String, uploadId: String) {
-        val subResource = "uploadId=$uploadId"
-        val gmtDate = formatRfc1123Date(Date())
-        val auth = buildOssV1Authorization(
-            accessKeyId = config.ossAccessKeyId,
-            accessKeySecret = config.ossAccessKeySecret,
-            method = "DELETE",
-            contentType = "",
-            gmtDate = gmtDate,
-            bucket = config.ossBucket,
-            objectKey = objectKey,
-            subResource = subResource
-        )
+    internal fun abortMultipart(storagePath: String, uploadId: String) {
         val req = Request.Builder()
-            .url("${buildObjectUrl(objectKey)}?$subResource")
+            .url("${buildStorageUrl(storagePath)}?uploadId=$uploadId")
             .delete()
-            .header("Date", gmtDate)
-            .header("Authorization", auth)
+            .header("X-Gua-Token", config.normalizedAppToken)
             .build()
         abortHttpClient.newCall(req).execute().close()
     }
@@ -752,13 +674,12 @@ class OssUploader(
         }
     }
 
-    private fun generateObjectKey(ext: String): String {
+    internal fun generateStoragePath(ext: String): String {
         val dayPrefix = SimpleDateFormat("yyyyMMdd", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
         }.format(Date())
         val cleanExt = if (EXT_REGEX.matches(ext)) ext else ""
         return buildString {
-            append("gua/")
             append(dayPrefix)
             append("/")
             append(UUID.randomUUID().toString().replace("-", "").take(12))
@@ -769,78 +690,28 @@ class OssUploader(
         }
     }
 
-    private fun buildObjectUrl(objectKey: String): String {
-        val override = baseUrlOverride?.trim()?.trimEnd('/')
-        if (!override.isNullOrEmpty()) {
-            return "$override/$objectKey"
-        }
-        val endpointHost = config.ossEndpoint.trim()
-            .removePrefix("https://")
-            .removePrefix("http://")
-            .trimEnd('/')
-        return "https://${config.ossBucket.trim()}.$endpointHost/$objectKey"
+    private fun buildStorageUrl(storagePath: String): String {
+        val base = baseUrlOverride?.trim()?.trimEnd('/') ?: config.normalizedBaseUrl
+        return "$base/storage/$storagePath"
     }
 
-    private fun buildPublicUrl(objectKey: String): String {
-        val publicBase = config.ossPublicBaseUrl.trim().trimEnd('/')
-        return if (publicBase.isNotBlank()) {
-            "$publicBase/$objectKey"
-        } else {
-            buildObjectUrl(objectKey)
-        }
-    }
+    private fun buildPublicUrl(storagePath: String): String =
+        "${config.normalizedBaseUrl}/storage/$storagePath"
 
     /**
-     * 为私有 Bucket 中的 OSS 文件自动生成带时效签名的 GET 链接（30~60 分钟有效，窗口内稳定以命中 Coil 缓存）。
-     * 外部非本 Bucket 链接或已带签名的链接原样返回。
+     * 为经由 ESA 边缘加速的存储链接同步附加 30 分钟窗口稳定的 `?exp=&sig=` 签名。
+     * 外部非本端链接或已带签名的链接原样返回。
      */
     fun resolveSignedGetUrl(
         rawUrl: String,
         nowSec: Long = System.currentTimeMillis() / 1000L
-    ): String {
-        if (rawUrl.isBlank() || !config.isOssConfigured || rawUrl.contains("Signature=")) {
-            return rawUrl
-        }
-        val target = extractOssObjectTarget(rawUrl) ?: return rawUrl
-        val expiresSec = ((nowSec / SIGNED_GET_WINDOW_SEC) + 2L) * SIGNED_GET_WINDOW_SEC
-        return buildOssPresignedGetUrl(
-            baseUrl = target.first,
-            bucket = config.ossBucket.trim(),
-            objectKey = target.second,
-            accessKeyId = config.ossAccessKeyId,
-            accessKeySecret = config.ossAccessKeySecret,
-            expiresSec = expiresSec
-        )
-    }
-
-    private fun extractOssObjectTarget(rawUrl: String): Pair<String, String>? {
-        val publicBase = config.ossPublicBaseUrl.trim().trimEnd('/')
-        if (publicBase.isNotBlank() && rawUrl.startsWith("$publicBase/")) {
-            val key = rawUrl.removePrefix("$publicBase/").substringBefore('?').substringBefore('#')
-            if (key.isNotBlank()) return publicBase to key
-        }
-        val endpointHost = config.ossEndpoint.trim()
-            .removePrefix("https://")
-            .removePrefix("http://")
-            .trimEnd('/')
-        val bucketHost = "${config.ossBucket.trim()}.$endpointHost".lowercase(Locale.US)
-        val parsed = runCatching { java.net.URI(rawUrl) }.getOrNull() ?: return null
-        if (parsed.host?.lowercase(Locale.US) == bucketHost) {
-            val key = parsed.rawPath?.trimStart('/').orEmpty()
-            if (key.isNotBlank()) {
-                val scheme = parsed.scheme ?: "https"
-                return "$scheme://${parsed.host}" to key
-            }
-        }
-        return null
-    }
+    ): String = EdgeMediaSigner.resolveSignedMediaUrl(config, rawUrl, nowSec)
 
     internal class NoSuchUploadException : IOException("NoSuchUpload")
 
     companion object {
         const val MULTIPART_THRESHOLD_BYTES: Long = 10L * 1024L * 1024L
         const val DEFAULT_CHUNK_SIZE_BYTES: Long = 5L * 1024L * 1024L
-        private const val SIGNED_GET_WINDOW_SEC: Long = 1800L
         private const val MAX_OSS_PARTS: Long = 10_000L
         private const val UPLOAD_CONCURRENCY: Int = 3
         private const val PART_MAX_RETRIES: Int = 3
@@ -928,49 +799,6 @@ class OssUploader(
                 else -> FileKinds.FILE
             }
         }
-
-        internal fun buildOssV1Authorization(
-            accessKeyId: String,
-            accessKeySecret: String,
-            method: String,
-            contentType: String,
-            gmtDate: String,
-            bucket: String,
-            objectKey: String,
-            subResource: String? = null
-        ): String {
-            val suffix = if (subResource.isNullOrBlank()) "" else "?$subResource"
-            val stringToSign = "$method\n\n$contentType\n$gmtDate\n/$bucket/$objectKey$suffix"
-            val mac = Mac.getInstance("HmacSHA1")
-            mac.init(SecretKeySpec(accessKeySecret.toByteArray(StandardCharsets.UTF_8), "HmacSHA1"))
-            val signature = Base64.getEncoder()
-                .encodeToString(mac.doFinal(stringToSign.toByteArray(StandardCharsets.UTF_8)))
-            return "OSS $accessKeyId:$signature"
-        }
-
-        internal fun buildOssPresignedGetUrl(
-            baseUrl: String,
-            bucket: String,
-            objectKey: String,
-            accessKeyId: String,
-            accessKeySecret: String,
-            expiresSec: Long
-        ): String {
-            val stringToSign = "GET\n\n\n$expiresSec\n/$bucket/$objectKey"
-            val mac = Mac.getInstance("HmacSHA1")
-            mac.init(SecretKeySpec(accessKeySecret.toByteArray(StandardCharsets.UTF_8), "HmacSHA1"))
-            val signature = Base64.getEncoder()
-                .encodeToString(mac.doFinal(stringToSign.toByteArray(StandardCharsets.UTF_8)))
-            val cleanBase = baseUrl.trimEnd('/')
-            val encAk = java.net.URLEncoder.encode(accessKeyId, "UTF-8").replace("+", "%20")
-            val encSig = java.net.URLEncoder.encode(signature, "UTF-8").replace("+", "%20")
-            return "$cleanBase/$objectKey?OSSAccessKeyId=$encAk&Expires=$expiresSec&Signature=$encSig"
-        }
-
-        private fun formatRfc1123Date(date: Date): String =
-            SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("GMT")
-            }.format(date)
 
         private fun readFullyAt(
             channel: java.nio.channels.FileChannel,

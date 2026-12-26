@@ -8,29 +8,31 @@
 
 - **用户规模**：4～5 名完全受信任的好友，打开即进房语音与看游戏直播，不用于日常全天挂机文字聊天。
 - **可信环境假设**：本应用仅为熟人小圈子自用，默认房间内所有成员与所发内容完全可信，**故意不做复杂的安全性验证**（如好友消息防篡改/签名校验、附件 URL/协议强风控、反恶意构造报文加固、ATS/SRI 严格锁定等）；除非明确要求，不要擅自引入面向不可信公网用户的复杂安全防御逻辑，仅需守住下方「密钥管理」红线即可。
-- **彻底零自建后端**：严禁引入任何自建业务服务器、数据库服务、商业 IM SDK 或 Webhook 回调服务。
+- **无自建有状态业务服务器**：严禁引入有状态业务服务器、数据库服务、商业 IM SDK 或 Webhook 回调服务；仅允许使用无状态的**阿里云 ESA 边缘函数（`edge/`）** 负责云凭证签发、可选 EdgeKV 配置读取与 OSS 边缘加速代理。
 - **免登录 / 端侧身份**：无账号、无密码、无登录注册流程。身份信息仅存于端侧本地（本地生成的短 `uid`、昵称、预设头像编号 `0..35`）。
 - **消息纯内存实时收发**：聊天消息仅存于当前房间会话内存，退房即清空，不做本地聊天数据库持久化也不做端对端历史消息同步；端侧本地仅轻量保存用户配置（`uid`、昵称、头像、音量、默认开麦：Android 用 DataStore，Windows 用 JSON 配置文件，Apple 用 UserDefaults）。
-- **密钥管理**：阿里云 ARTC / RTS / OSS 密钥**必须通过本地未追踪配置文件（如 `android/local.properties`、`windows/local.secrets.props`、`apple/Config/LocalSecrets.xcconfig`）在构建期注入**，严禁硬编码到源码、严禁提交真实密钥到 Git、严禁在面向用户的 App 界面中提供云配置页面。
+- **密钥管理**：阿里云 ARTC / RTS / OSS 永久密钥**统一托管在 ESA 控制台加密函数变量中**，严禁写入客户端二进制或提交到 Git；客户端仅通过本地未追踪配置文件（`android/local.properties`、`windows/local.secrets.props`、`apple/Config/LocalSecrets.xcconfig`）在构建期注入 `GUA_API_BASE_URL` 与 `GUA_APP_TOKEN`，严禁硬编码到源码，也严禁在面向用户的 App 界面中提供云配置页面。
 
 ---
 
 ## 2. 多端 Monorepo 目录边界与演进原则
 
-项目采用多端 Monorepo 结构，**活跃维护四大原生客户端**：`android/`、`windows/`、`apple/`（同时构建 iOS 26.0+ 与 macOS 26.0+），各端在同一房间内**必须 100% 协议互通**；`electron/`（Electron 桌面端）已作为**预期废弃方案**冻结，不再作为新特性开发目标：
+项目采用多端 Monorepo 结构，包含 **ESA 边缘函数后端**（`edge/`）与**四大活跃原生客户端**：`android/`、`windows/`、`apple/`（同时构建 iOS 26.0+ 与 macOS 26.0+），各端在同一房间内**必须 100% 协议互通**；`electron/`（Electron 桌面端）已作为**预期废弃方案**冻结，不再作为新特性开发目标：
 
 ```text
 Gua/
 ├── README.md                 # 面向人类的项目简介（禁止写入给 AI 的规则）
 ├── AGENTS.md                 # 本文件：AI 协作规范与项目硬约束
-├── specs/                    # 跨端唯一真理源（协议、签名算法、UI 规范）
+├── specs/                    # 跨端唯一真理源（协议、签名算法、边缘 API、UI 规范）
 │   ├── protocol.md           # ARTC DataChannel 通信协议契约
-│   ├── signing.md            # ARTC Token & 直播 URL A 类鉴权算法与测试向量
+│   ├── signing.md            # ARTC Token、直播 A 类鉴权与边缘媒体签名算法及测试向量
+│   ├── edge-api.md           # ESA 边缘函数 HTTP 接口与 OSS 边缘加速代理契约
 │   └── design.md             # 跨端界面交互与视觉规范
 ├── shared/                   # 跨端共享静态资源与协议测试样例
 │   ├── avatars/              # 36 套多元预设头像 SVG 源与 manifest.json (id: 0..35)
 │   ├── emojis/               # 68 套自定义动图 WebP 行内表情资源与 manifest.json (::code::)
 │   └── protocol-fixtures/    # 合法/边界报文 JSON 测试样例（各端单测共用）
+├── edge/                     # 阿里云 ESA 边缘函数（零依赖 ESM：凭证签发 + OSS 边缘代理/旁路鉴权 + 可选 EdgeKV）
 ├── android/                  # Android 原生客户端 (Kotlin + Jetpack Compose + DataStore)
 ├── windows/                  # Windows 原生客户端 (C# WinUI 3 + C++ NativeBridge: ARTC + 内置 WebView2 RTS WebSDK)
 ├── apple/                    # Apple 原生客户端 (Swift + SwiftUI，同时构建 iOS 26.0+ 与 macOS 26.0+)

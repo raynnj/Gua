@@ -1353,13 +1353,13 @@ public sealed partial class RoomView : UserControl
     {
         try
         {
-            var creds = _controller.BuildFreshBroadcastCredentials();
+            var creds = await _controller.FetchFreshBroadcastCredentialsAsync();
             if (creds is null)
             {
                 var unconfigured = new ContentDialog
                 {
                     Title = "电脑开播",
-                    Content = "当前版本暂未开启直播功能。",
+                    Content = "暂未获取推流地址，请稍后重试。",
                     CloseButtonText = "关闭",
                 };
                 await ShowDialogSafeAsync(unconfigured);

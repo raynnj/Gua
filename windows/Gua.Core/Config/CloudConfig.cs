@@ -1,69 +1,29 @@
 namespace Gua.Core.Config;
 
 /// <summary>
-/// 阿里云服务构建期配置（严禁在面向用户的 UI 中暴露配置页面，密钥仅通过构建期 props / 环境变量注入）。
+/// ESA 边缘函数后端构建期配置（所有阿里云永久密钥均托管于 ESA 加密函数变量，严禁在 UI 中暴露配置页面）。
 /// </summary>
 public sealed record CloudConfig(
-    string ArtcAppId,
-    string ArtcAppKey,
-    string LivePushDomain,
-    string LivePlayDomain,
-    string LiveAppName,
-    string LiveAuthKey,
-    string OssEndpoint,
-    string OssBucket,
-    string OssAccessKeyId,
-    string OssAccessKeySecret,
-    string OssPublicBaseUrl)
+    string ApiBaseUrl,
+    string AppToken)
 {
-    public static CloudConfig Empty => new(
-        string.Empty,
-        string.Empty,
-        string.Empty,
-        string.Empty,
-        "gua",
-        string.Empty,
-        string.Empty,
-        string.Empty,
-        string.Empty,
-        string.Empty,
-        string.Empty);
+    public static CloudConfig Empty => new(string.Empty, string.Empty);
 
-    public bool IsArtcConfigured =>
-        !string.IsNullOrWhiteSpace(ArtcAppId) && !string.IsNullOrWhiteSpace(ArtcAppKey);
+    public string NormalizedBaseUrl => (ApiBaseUrl ?? string.Empty).Trim().TrimEnd('/');
 
-    public bool IsLiveConfigured =>
-        !string.IsNullOrWhiteSpace(LivePushDomain) &&
-        !string.IsNullOrWhiteSpace(LivePlayDomain) &&
-        !string.IsNullOrWhiteSpace(LiveAppName) &&
-        !string.IsNullOrWhiteSpace(LiveAuthKey);
+    public string NormalizedAppToken => (AppToken ?? string.Empty).Trim();
 
-    public bool IsOssConfigured =>
-        !string.IsNullOrWhiteSpace(OssEndpoint) &&
-        !string.IsNullOrWhiteSpace(OssBucket) &&
-        !string.IsNullOrWhiteSpace(OssAccessKeyId) &&
-        !string.IsNullOrWhiteSpace(OssAccessKeySecret);
+    public bool IsConfigured =>
+        !string.IsNullOrWhiteSpace(NormalizedBaseUrl) &&
+        !string.IsNullOrWhiteSpace(NormalizedAppToken);
 
     public static CloudConfig FromEnvironment(Func<string, string?>? getter = null)
     {
         getter ??= Environment.GetEnvironmentVariable;
-        static string Read(Func<string, string?> g, string key, string fallback = "") =>
-            (g(key) ?? fallback).Trim();
-
-        var appName = Read(getter, "GUA_LIVE_APP_NAME", "gua");
-        if (string.IsNullOrWhiteSpace(appName)) appName = "gua";
+        static string Read(Func<string, string?> g, string key) => (g(key) ?? string.Empty).Trim();
 
         return new CloudConfig(
-            ArtcAppId: Read(getter, "GUA_ARTC_APP_ID"),
-            ArtcAppKey: Read(getter, "GUA_ARTC_APP_KEY"),
-            LivePushDomain: Read(getter, "GUA_LIVE_PUSH_DOMAIN"),
-            LivePlayDomain: Read(getter, "GUA_LIVE_PLAY_DOMAIN"),
-            LiveAppName: appName,
-            LiveAuthKey: Read(getter, "GUA_LIVE_AUTH_KEY"),
-            OssEndpoint: Read(getter, "GUA_OSS_ENDPOINT"),
-            OssBucket: Read(getter, "GUA_OSS_BUCKET"),
-            OssAccessKeyId: Read(getter, "GUA_OSS_ACCESS_KEY_ID"),
-            OssAccessKeySecret: Read(getter, "GUA_OSS_ACCESS_KEY_SECRET"),
-            OssPublicBaseUrl: Read(getter, "GUA_OSS_PUBLIC_BASE_URL"));
+            ApiBaseUrl: Read(getter, "GUA_API_BASE_URL"),
+            AppToken: Read(getter, "GUA_APP_TOKEN"));
     }
 }

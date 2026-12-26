@@ -3,8 +3,8 @@ using Gua.Core.Assets;
 using Gua.Core.Config;
 using Gua.Core.Engines;
 using Gua.Core.Media;
+using Gua.Core.Network;
 using Gua.Core.Protocol;
-using Gua.Core.Signing;
 using Gua.Core.Storage;
 using Microsoft.UI.Dispatching;
 
@@ -48,6 +48,7 @@ public sealed class RoomSessionController : IDisposable
     private readonly IVoiceEngine _voice;
     private readonly ILiveStreamPlayer _livePlayer;
     private readonly OssUploader _oss;
+    private readonly EdgeApiClient _edgeApi;
     private readonly JsonPacketCodec _codec = new();
 
     private readonly object _profileWriteGate = new();
@@ -102,8 +103,8 @@ public sealed class RoomSessionController : IDisposable
     public float VoiceVolume => _profile.VoiceVolume;
     public float LiveVolume => _profile.LiveVolume;
     public bool LiveMuted => _liveMuted;
-    public bool IsLiveConfigured => _config.IsLiveConfigured;
-    public bool IsOssConfigured => _config.IsOssConfigured;
+    public bool IsLiveConfigured => _config.IsConfigured;
+    public bool IsOssConfigured => _config.IsConfigured;
     public VoiceConnectionState ConnectionState { get; private set; } = VoiceConnectionState.Disconnected;
     public LivePlayerState LiveState { get; private set; } = LivePlayerState.Idle;
     public string? LiveErrorMessage { get; private set; }
@@ -145,7 +146,8 @@ public sealed class RoomSessionController : IDisposable
         SharedAssetsCatalog assets,
         IVoiceEngine voice,
         ILiveStreamPlayer livePlayer,
-        OssUploader oss)
+        OssUploader oss,
+        EdgeApiClient? edgeApi = null)
     {
         _dispatcher = dispatcher;
         _config = config;
@@ -154,6 +156,7 @@ public sealed class RoomSessionController : IDisposable
         _voice = voice;
         _livePlayer = livePlayer;
         _oss = oss;
+        _edgeApi = edgeApi ?? new EdgeApiClient(config);
         _profile = _store.LoadOrCreateProfile();
         _liveMuted = _profile.LiveMuted || _profile.LiveVolume <= 0f;
 
@@ -443,7 +446,7 @@ public sealed class RoomSessionController : IDisposable
             return;
         }
 
-        if (!_config.IsArtcConfigured)
+        if (!_config.IsConfigured)
         {
             await TeardownVoiceSessionOnlyAsync(sessionSeq, voiceSeq, "当前版本暂未开启语音服务");
             return;
@@ -460,10 +463,28 @@ public sealed class RoomSessionController : IDisposable
         StateChanged?.Invoke();
 
         var profile = _profile;
+        string base64Token;
+        try
+        {
+            base64Token = await _edgeApi.FetchArtcTokenAsync(_roomId, profile.Uid);
+        }
+        catch
+        {
+            await HandleVoiceFailureAsync(sessionSeq, voiceSeq, "语音连接失败，请检查网络后重试");
+            return;
+        }
+
+        if (_disposed ||
+            Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+            Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
+            LifecycleState != RoomLifecycleState.InRoom)
+        {
+            return;
+        }
+
         _voice.SetPlayoutVolume(profile.VoiceVolume);
         await _voice.JoinRoomAsync(
-            _config.ArtcAppId,
-            _config.ArtcAppKey,
+            base64Token,
             _roomId,
             profile.Uid,
             profile.Nickname,
@@ -491,7 +512,7 @@ public sealed class RoomSessionController : IDisposable
             CancelVoiceRetryTimer();
 
             // 若底层语音引擎不可用，无需无意义退避重试，直接彻底释放并进入 Failed 状态
-            if (!_voice.IsNativeAvailable || !_config.IsArtcConfigured)
+            if (!_voice.IsNativeAvailable || !_config.IsConfigured)
             {
                 await TeardownVoiceSessionOnlyAsync(sessionSeq, teardownVoiceSeq, hint);
                 return;
@@ -679,27 +700,20 @@ public sealed class RoomSessionController : IDisposable
         StateChanged?.Invoke();
     }
 
-    public BroadcastCredentials? BuildFreshBroadcastCredentials()
+    public async Task<BroadcastCredentials?> FetchFreshBroadcastCredentialsAsync(CancellationToken ct = default)
     {
         var profile = _profile;
-        if (!_config.IsLiveConfigured || string.IsNullOrWhiteSpace(profile.Uid)) return null;
-        var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 3600;
-        var ertmp = AliyunSigner.BuildErtmpPushTarget(
-            _config.LivePushDomain,
-            _config.LiveAppName,
-            profile.Uid,
-            _config.LiveAuthKey,
-            ts);
-        var whip = AliyunSigner.BuildWhipPushUrl(
-            _config.LivePushDomain,
-            _config.LiveAppName,
-            profile.Uid,
-            _config.LiveAuthKey,
-            ts);
-        return new BroadcastCredentials(ertmp, whip);
+        if (!_config.IsConfigured || string.IsNullOrWhiteSpace(profile.Uid)) return null;
+        try
+        {
+            var resp = await _edgeApi.FetchLivePushCredentialsAsync(profile.Uid, ct);
+            return new BroadcastCredentials(resp.Ertmp, resp.WhipUrl);
+        }
+        catch
+        {
+            return null;
+        }
     }
-
-    public BroadcastCredentials? GetOrCreateBroadcastCredentials() => BuildFreshBroadcastCredentials();
 
     public void ToggleBroadcastLive()
     {
@@ -735,7 +749,7 @@ public sealed class RoomSessionController : IDisposable
 
     private void StartWatchingStream(string streamName)
     {
-        if (!_config.IsLiveConfigured)
+        if (!_config.IsConfigured)
         {
             LiveErrorMessage = "当前版本暂未开启直播功能";
             LiveState = LivePlayerState.Error;
@@ -743,19 +757,60 @@ public sealed class RoomSessionController : IDisposable
             return;
         }
 
+        var sessionSeq = Volatile.Read(ref _roomSessionSeq);
         var liveSeq = Interlocked.Increment(ref _liveSessionSeq);
-        Volatile.Write(ref _runningLiveSeq, liveSeq);
+        Volatile.Write(ref _runningLiveSeq, 0);
+        _livePlayer.Stop();
         _watchingStream = streamName;
         LiveErrorMessage = null;
         LiveState = LivePlayerState.Connecting;
-
-        var playUrl = AliyunSigner.BuildRtsPlayUrl(
-            _config.LivePlayDomain,
-            _config.LiveAppName,
-            streamName,
-            _config.LiveAuthKey);
-        _livePlayer.Start(playUrl, _profile.LiveVolume, _liveMuted);
+        var volume = _profile.LiveVolume;
+        var muted = _liveMuted;
         StateChanged?.Invoke();
+
+        _ = StartLivePlaybackWithFetchedUrlAsync(sessionSeq, liveSeq, streamName, volume, muted);
+    }
+
+    private async Task StartLivePlaybackWithFetchedUrlAsync(
+        int sessionSeq,
+        int liveSeq,
+        string streamName,
+        float volume,
+        bool muted)
+    {
+        string playUrl;
+        try
+        {
+            playUrl = await _edgeApi.FetchLivePlayUrlAsync(streamName);
+        }
+        catch
+        {
+            PostToUi(() =>
+            {
+                if (_disposed ||
+                    Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+                    Volatile.Read(ref _liveSessionSeq) != liveSeq)
+                {
+                    return;
+                }
+                LiveState = LivePlayerState.Error;
+                LiveErrorMessage = "获取直播画面失败，请稍后重试";
+                StateChanged?.Invoke();
+            });
+            return;
+        }
+
+        PostToUi(() =>
+        {
+            if (_disposed ||
+                Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+                Volatile.Read(ref _liveSessionSeq) != liveSeq)
+            {
+                return;
+            }
+            Volatile.Write(ref _runningLiveSeq, liveSeq);
+            _livePlayer.Start(playUrl, volume, muted);
+        });
     }
 
     public void StopWatchingLive()
@@ -1341,5 +1396,6 @@ public sealed class RoomSessionController : IDisposable
         }
 
         _store.Dispose();
+        _edgeApi.Dispose();
     }
 }

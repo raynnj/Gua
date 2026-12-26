@@ -10,13 +10,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,14 +44,21 @@ import com.gua.app.ui.theme.GuaColors
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ObsStreamSheet(
-    getFreshCredentials: () -> BroadcastCredentials?,
+    getFreshCredentials: suspend () -> BroadcastCredentials?,
     isBroadcasting: Boolean,
     onToggleBroadcast: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
-    val credentials = remember { getFreshCredentials() }
+    var loading by remember { mutableStateOf(true) }
+    var credentials by remember { mutableStateOf<BroadcastCredentials?>(null) }
     var copiedKey by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        loading = true
+        credentials = getFreshCredentials()
+        loading = false
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -70,13 +80,30 @@ fun ObsStreamSheet(
                 color = GuaColors.TextPrimary
             )
 
-            if (credentials == null) {
+            if (loading) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = GuaColors.Accent
+                    )
+                    Text(
+                        text = "正在获取推流地址…",
+                        fontSize = 13.sp,
+                        color = GuaColors.TextSecondary
+                    )
+                }
+            } else if (credentials == null) {
                 Text(
-                    text = "当前版本暂未开启直播功能",
+                    text = "暂未获取推流地址，请稍后重试",
                     fontSize = 13.sp,
                     color = GuaColors.TextSecondary
                 )
             } else {
+                val activeCreds = credentials!!
                 Text(
                     text = "方式一：自定义推流（eRTMP 推荐，OBS 服务选「自定义...」）",
                     fontSize = 12.sp,
@@ -85,19 +112,19 @@ fun ObsStreamSheet(
                 )
                 CopyableFieldRow(
                     label = "服务器",
-                    value = credentials.ertmp.server,
+                    value = activeCreds.ertmp.server,
                     copied = copiedKey == "server",
                     onCopy = {
-                        clipboard.setText(AnnotatedString(credentials.ertmp.server))
+                        clipboard.setText(AnnotatedString(activeCreds.ertmp.server))
                         copiedKey = "server"
                     }
                 )
                 CopyableFieldRow(
                     label = "推流码",
-                    value = credentials.ertmp.streamKey,
+                    value = activeCreds.ertmp.streamKey,
                     copied = copiedKey == "key",
                     onCopy = {
-                        clipboard.setText(AnnotatedString(credentials.ertmp.streamKey))
+                        clipboard.setText(AnnotatedString(activeCreds.ertmp.streamKey))
                         copiedKey = "key"
                     }
                 )
@@ -110,10 +137,10 @@ fun ObsStreamSheet(
                 )
                 CopyableFieldRow(
                     label = "推流地址",
-                    value = credentials.whipUrl,
+                    value = activeCreds.whipUrl,
                     copied = copiedKey == "whip",
                     onCopy = {
-                        clipboard.setText(AnnotatedString(credentials.whipUrl))
+                        clipboard.setText(AnnotatedString(activeCreds.whipUrl))
                         copiedKey = "whip"
                     }
                 )

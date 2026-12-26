@@ -2,16 +2,17 @@ import SwiftUI
 
 /// 房内开播弹窗（无直播标题输入，提供 eRTMP 推荐推流参数与 WHIP 备选地址复制及开播状态切换）。
 public struct ObsStreamSheetView: View {
-    public let getFreshCredentials: () -> BroadcastCredentials?
+    public let getFreshCredentials: () async -> BroadcastCredentials?
     public let isBroadcasting: Bool
     public let onToggleBroadcast: () -> Void
     public let onDismiss: () -> Void
 
     @State private var credentials: BroadcastCredentials?
+    @State private var isLoading: Bool = true
     @State private var copiedField: String?
 
     public init(
-        getFreshCredentials: @escaping () -> BroadcastCredentials?,
+        getFreshCredentials: @escaping () async -> BroadcastCredentials?,
         isBroadcasting: Bool,
         onToggleBroadcast: @escaping () -> Void,
         onDismiss: @escaping () -> Void
@@ -20,8 +21,6 @@ public struct ObsStreamSheetView: View {
         self.isBroadcasting = isBroadcasting
         self.onToggleBroadcast = onToggleBroadcast
         self.onDismiss = onDismiss
-        // 必须在 init 阶段同步计算首帧凭据，避免 macOS .sheet 首次测量高度时误按空态锁定过小高度
-        self._credentials = State(initialValue: getFreshCredentials())
     }
 
     public var body: some View {
@@ -29,20 +28,26 @@ public struct ObsStreamSheetView: View {
         sheetContent
             .fixedSize(horizontal: false, vertical: true)
             .background(GuaColors.surface)
-            .onAppear {
-                credentials = getFreshCredentials()
-                copiedField = nil
+            .task {
+                await reloadCredentials()
             }
         #else
         ScrollView(.vertical, showsIndicators: false) {
             sheetContent
         }
         .background(GuaColors.surface)
-        .onAppear {
-            credentials = getFreshCredentials()
-            copiedField = nil
+        .task {
+            await reloadCredentials()
         }
         #endif
+    }
+
+    @MainActor
+    private func reloadCredentials() async {
+        isLoading = true
+        copiedField = nil
+        credentials = await getFreshCredentials()
+        isLoading = false
     }
 
     private var sheetContent: some View {
@@ -66,7 +71,20 @@ public struct ObsStreamSheetView: View {
                 #endif
             }
 
-            if let creds = credentials {
+            if isLoading {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在获取推流地址…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(GuaColors.textSecondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+                .background(GuaColors.inputBg)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if let creds = credentials {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("方式一：OBS 自定义推流（eRTMP 推荐）")
                         .font(.system(size: 13, weight: .semibold))
@@ -100,7 +118,7 @@ public struct ObsStreamSheetView: View {
                     )
                 }
             } else {
-                Text("当前版本暂未开启直播功能")
+                Text("暂未获取推流地址，请稍后重试")
                     .font(.system(size: 13))
                     .foregroundStyle(GuaColors.textSecondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -160,13 +178,11 @@ public struct ObsStreamSheetView: View {
                     )
 
                 Button {
-                    let fresh = getFreshCredentials() ?? credentials
-                    credentials = fresh
                     let toCopy: String?
                     switch fieldId {
-                    case "ertmp_server": toCopy = fresh?.ertmp.server
-                    case "ertmp_key": toCopy = fresh?.ertmp.streamKey
-                    default: toCopy = fresh?.whipUrl
+                    case "ertmp_server": toCopy = credentials?.ertmp.server
+                    case "ertmp_key": toCopy = credentials?.ertmp.streamKey
+                    default: toCopy = credentials?.whipUrl
                     }
                     if let target = toCopy {
                         PlatformUtils.copyToClipboard(target)
