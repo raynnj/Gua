@@ -350,7 +350,7 @@ jobs:
             "$OUT_DIR"/*.ipa \
             "$OUT_DIR"/*.dmg
 
-      - name: Upload iOS IPA & macOS SwiftUI DMG to Aliyun OSS (downloads/)
+      - name: Upload iOS IPA & macOS SwiftUI DMG to Aliyun OSS (bucket root)
         if: steps.safety.outputs.should_upload_oss == 'true'
         env:
           OUT_DIR: ${{ steps.build_apple.outputs.out_dir }}
@@ -361,9 +361,9 @@ jobs:
           GUA_OSS_ACCESS_KEY_SECRET: ${{ secrets.GUA_OSS_ACCESS_KEY_SECRET }}
         run: |
           if [ "$RELEASE_TAG" = "nightly" ]; then
-            node .github/scripts/upload-to-oss.mjs --prune-platform apple downloads \
+            node .github/scripts/upload-to-oss.mjs --prune-platform apple . \
               "$OUT_DIR"/*.ipa "$OUT_DIR"/*.dmg
           else
-            node .github/scripts/upload-to-oss.mjs "downloads/${RELEASE_TAG}" \
+            node .github/scripts/upload-to-oss.mjs "${RELEASE_TAG}" \
               "$OUT_DIR"/*.ipa "$OUT_DIR"/*.dmg
           fi

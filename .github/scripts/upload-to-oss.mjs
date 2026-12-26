@@ -160,21 +160,30 @@ function ossRequest({ method, endpointHost, bucket, accessKeyId, accessKeySecret
   });
 }
 
-async function listObjects({ endpointHost, bucket, accessKeyId, accessKeySecret, prefix }) {
+async function listObjects({ endpointHost, bucket, accessKeyId, accessKeySecret, prefix, delimiter = '' }) {
   const normalizedPrefix = prefix.replace(/^\/+/, '');
-  const prefixWithSlash = normalizedPrefix.endsWith('/') ? normalizedPrefix : `${normalizedPrefix}/`;
+  const prefixWithSlash = normalizedPrefix
+    ? normalizedPrefix.endsWith('/')
+      ? normalizedPrefix
+      : `${normalizedPrefix}/`
+    : '';
   const allKeys = [];
   let marker = '';
 
   while (true) {
     const params = new URLSearchParams({
-      prefix: prefixWithSlash,
       'max-keys': '1000',
     });
+    if (prefixWithSlash) {
+      params.set('prefix', prefixWithSlash);
+    }
+    if (delimiter) {
+      params.set('delimiter', delimiter);
+    }
     if (marker) {
       params.set('marker', marker);
     }
-    const res = await withRetry(`list ${prefixWithSlash}`, () =>
+    const res = await withRetry(`list ${prefixWithSlash || '/'}`, () =>
       ossRequest({
         method: 'GET',
         endpointHost,
@@ -356,14 +365,15 @@ async function main() {
   }
 
   const [rawPrefix, ...files] = opts.positional;
-  if (!rawPrefix || files.length === 0) {
+  if (rawPrefix === undefined || files.length === 0) {
     console.error(
-      'Usage: node upload-to-oss.mjs [--prune-platform <android|apple|windows>] <prefix> <file1> [file2 ...]',
+      'Usage: node upload-to-oss.mjs [--prune-platform <android|apple|windows>] <prefix|.> <file1> [file2 ...]',
     );
     process.exit(1);
   }
 
-  const prefix = rawPrefix.replace(/^\/+|\/+$/g, '');
+  const trimmedPrefix = rawPrefix.trim();
+  const prefix = trimmedPrefix === '.' || trimmedPrefix === '/' ? '' : trimmedPrefix.replace(/^\/+|\/+$/g, '');
   const newNames = new Set(files.map((f) => path.basename(f)));
 
   for (const filePath of files) {
@@ -387,19 +397,20 @@ async function main() {
     console.log(`Uploaded oss://${bucket}/${objectKey} (HTTP ${result.statusCode}, ETag ${result.etag})`);
   }
 
-  if (opts.prunePlatform && prefix) {
+  if (opts.prunePlatform) {
     const existingKeys = await listObjects({
       endpointHost,
       bucket,
       accessKeyId,
       accessKeySecret,
       prefix,
+      delimiter: '/',
     });
-    const prefixSlash = `${prefix}/`;
+    const prefixSlash = prefix ? `${prefix}/` : '';
     const staleKeys = existingKeys.filter((key) => {
-      if (!key.startsWith(prefixSlash)) return false;
-      const relative = key.slice(prefixSlash.length);
-      // Only prune direct children under prefix/, preserving versioned subdirectories (e.g. downloads/v0.2.0/).
+      if (prefixSlash && !key.startsWith(prefixSlash)) return false;
+      const relative = prefixSlash ? key.slice(prefixSlash.length) : key;
+      // Only prune direct children under prefix (or bucket root), preserving versioned subdirectories (e.g. v0.2.0/).
       if (!relative || relative.includes('/')) return false;
       return matchesOssPlatformFile(opts.prunePlatform, relative) && !newNames.has(relative);
     });

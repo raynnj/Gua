@@ -192,7 +192,7 @@ jobs:
             --sha "$GITHUB_SHA" \
             "$OUT_DIR"/*.apk
 
-      - name: Upload Android APK to Aliyun OSS (downloads/ as .zip)
+      - name: Upload Android APK to Aliyun OSS (bucket root as .zip)
         if: steps.safety.outputs.should_upload_oss == 'true'
         env:
           OUT_DIR: ${{ steps.build_apk.outputs.out_dir }}
@@ -209,9 +209,9 @@ jobs:
             cp "$apk" "$OSS_STAGE/${base}.zip"
           done
           if [ "$RELEASE_TAG" = "nightly" ]; then
-            node .github/scripts/upload-to-oss.mjs --prune-platform android downloads \
+            node .github/scripts/upload-to-oss.mjs --prune-platform android . \
               "$OSS_STAGE"/*.zip
           else
-            node .github/scripts/upload-to-oss.mjs "downloads/${RELEASE_TAG}" \
+            node .github/scripts/upload-to-oss.mjs "${RELEASE_TAG}" \
               "$OSS_STAGE"/*.zip
           fi

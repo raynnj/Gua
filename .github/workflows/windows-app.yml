@@ -306,7 +306,7 @@ jobs:
             --sha "$GITHUB_SHA" \
             "${FILES[@]}"
 
-      - name: Upload Windows Installer to Aliyun OSS (downloads/)
+      - name: Upload Windows Installer to Aliyun OSS (bucket root)
         if: ${{ needs.prepare-release.outputs.should_upload_oss == 'true' }}
         shell: bash
         working-directory: windows
@@ -324,9 +324,9 @@ jobs:
             exit 1
           fi
           if [ "$TAG" = "nightly" ]; then
-            node ../.github/scripts/upload-to-oss.mjs --prune-platform windows downloads \
+            node ../.github/scripts/upload-to-oss.mjs --prune-platform windows . \
               "${FILES[@]}"
           else
-            node ../.github/scripts/upload-to-oss.mjs "downloads/${TAG}" \
+            node ../.github/scripts/upload-to-oss.mjs "${TAG}" \
               "${FILES[@]}"
           fi
