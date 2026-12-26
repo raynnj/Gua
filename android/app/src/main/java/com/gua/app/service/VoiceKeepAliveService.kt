@@ -8,17 +8,18 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.gua.app.GuaApplication
 import com.gua.app.MainActivity
+import kotlinx.coroutines.launch
 
 /**
- * 房间语音后台保活前台服务：
- * - 进房时启动，退房时立即停止，防止后台空跑
- * - 通知栏提供一键闭麦/开麦与退房操作
- * - 运行中更新通知直接调用 NotificationManager.notify()，避免 Android 12-15 后台二次调 startForegroundService/startForeground(MICROPHONE) 触发系统限制
+ * 房间语音后台保活前台服务（纯保活壳，服从 L3 房间会话状态机驱动）：
+ * - minSdk = 33 (Android 13+)，固定声明 microphone|mediaPlayback 前台服务类型
+ * - 点击通知栏「退房」仅通知会话层发起退房，等待 leaveRoom() 清理完毕后再由会话层统一 stop()，避免后台提前杀服务导致 leaveChannel 中断
+ * - 运行中更新通知直接走 NotificationManager.notify()，并缓存最新期望状态消除 start() 与 updateNotification() 之间的启动竞态
  */
 class VoiceKeepAliveService : Service() {
 
@@ -31,41 +32,59 @@ class VoiceKeepAliveService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_LEAVE_ROOM -> {
-                isServiceRunning = false
-                onLeaveRoomAction?.invoke()
-                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-                stopSelf()
+                val leaveCb = onLeaveRoomAction
+                if (leaveCb != null) {
+                    // 交由 RoomViewModel.leaveRoom() 在完成 leaveChannel() 后统一调用 VoiceKeepAliveService.stop()
+                    leaveCb.invoke()
+                } else {
+                    // 孤儿态兜底：ViewModel 已不存在时由进程级 appCleanupScope 离房后再停服务
+                    fallbackLeaveAndStop()
+                }
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
-                isServiceRunning = false
+                markStopped()
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                 stopSelf()
                 return START_NOT_STICKY
             }
             else -> {
-                val roomCode = intent?.getStringExtra(EXTRA_ROOM_CODE).orEmpty()
-                val micMuted = intent?.getBooleanExtra(EXTRA_MIC_MUTED, false) ?: false
+                val (shouldRun, roomCode, micMuted) = synchronized(stateLock) {
+                    val fallbackRoom = intent?.getStringExtra(EXTRA_ROOM_CODE).orEmpty()
+                    val fallbackMuted = intent?.getBooleanExtra(EXTRA_MIC_MUTED, false) ?: false
+                    Triple(
+                        desiredRunning,
+                        desiredRoomCode.ifEmpty { fallbackRoom },
+                        if (desiredRoomCode.isNotEmpty()) desiredMicMuted else fallbackMuted
+                    )
+                }
                 ensureChannel(this)
                 val notification = buildNotification(this, roomCode, micMuted)
                 try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startForeground(
-                            NOTIFICATION_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                        )
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                    if (!shouldRun) {
+                        // 若在 startForegroundService 异步派发期间已调用 stop()，满足系统前台契约后立刻退出
+                        markStopped()
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                        stopSelf()
                     } else {
-                        startForeground(NOTIFICATION_ID, notification)
+                        synchronized(stateLock) {
+                            isServiceForeground = true
+                        }
                     }
-                    isServiceRunning = true
                 } catch (_: SecurityException) {
-                    isServiceRunning = false
+                    markStopped()
                     stopSelf()
                 } catch (_: IllegalStateException) {
-                    // Android 12+ ForegroundServiceStartNotAllowedException 继承自 IllegalStateException
-                    isServiceRunning = false
+                    markStopped()
+                    stopSelf()
+                } catch (_: IllegalArgumentException) {
+                    markStopped()
                     stopSelf()
                 }
             }
@@ -74,16 +93,33 @@ class VoiceKeepAliveService : Service() {
     }
 
     override fun onDestroy() {
-        isServiceRunning = false
+        markStopped()
         super.onDestroy()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        isServiceRunning = false
-        onLeaveRoomAction?.invoke()
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        stopSelf()
+        val leaveCb = onLeaveRoomAction
+        if (leaveCb != null) {
+            leaveCb.invoke()
+        } else {
+            fallbackLeaveAndStop()
+        }
         super.onTaskRemoved(rootIntent)
+    }
+
+    private fun fallbackLeaveAndStop() {
+        markStopped()
+        val guaApp = application as? GuaApplication
+        if (guaApp != null) {
+            guaApp.appCleanupScope.launch {
+                runCatching { guaApp.rtcVoiceEngine.leaveRoom() }
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                stopSelf()
+            }
+        } else {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+        }
     }
 
     companion object {
@@ -100,7 +136,21 @@ class VoiceKeepAliveService : Service() {
         private var callbackOwner: Any? = null
         @Volatile var onToggleMicAction: (() -> Unit)? = null
         @Volatile var onLeaveRoomAction: (() -> Unit)? = null
-        @Volatile private var isServiceRunning: Boolean = false
+
+        private val stateLock = Any()
+        private var desiredRunning: Boolean = false
+        private var startRequested: Boolean = false
+        private var isServiceForeground: Boolean = false
+        private var desiredRoomCode: String = ""
+        private var desiredMicMuted: Boolean = false
+
+        private fun markStopped() {
+            synchronized(stateLock) {
+                desiredRunning = false
+                startRequested = false
+                isServiceForeground = false
+            }
+        }
 
         fun registerCallbacks(
             owner: Any,
@@ -125,13 +175,33 @@ class VoiceKeepAliveService : Service() {
         }
 
         /**
-         * 进房成功时启动前台服务；若已在运行，仅通过 NotificationManager 刷新通知，绝不再次调用 startForegroundService。
+         * 进房成功时启动前台服务；若已在运行则仅刷新通知，若启动指令已在途中则更新期望状态待 onStartCommand 生效。
          */
         fun start(context: Context, roomCode: String, micMuted: Boolean) {
-            if (isServiceRunning) {
-                updateNotification(context, roomCode, micMuted)
+            val shouldStartForegroundService: Boolean
+            val shouldNotifyNow: Boolean
+            synchronized(stateLock) {
+                desiredRoomCode = roomCode
+                desiredMicMuted = micMuted
+                desiredRunning = true
+                if (isServiceForeground) {
+                    shouldStartForegroundService = false
+                    shouldNotifyNow = true
+                } else if (startRequested) {
+                    shouldStartForegroundService = false
+                    shouldNotifyNow = false
+                } else {
+                    startRequested = true
+                    shouldStartForegroundService = true
+                    shouldNotifyNow = false
+                }
+            }
+            if (shouldNotifyNow) {
+                postNotificationUpdate(context, roomCode, micMuted)
                 return
             }
+            if (!shouldStartForegroundService) return
+
             val intent = Intent(context, VoiceKeepAliveService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_ROOM_CODE, roomCode)
@@ -140,30 +210,41 @@ class VoiceKeepAliveService : Service() {
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (_: SecurityException) {
-                // 缺少前台服务权限时静默降级，不崩溃
+                markStopped()
             } catch (_: IllegalStateException) {
-                // 后台启动受限时静默降级，不崩溃
+                markStopped()
             }
         }
 
         /**
-         * 运行中刷新麦克风状态通知：直接通过 NotificationManager.notify() 更新，
-         * 避免在后台（如点击通知栏闭麦按钮时）调用 startForegroundService/startForeground(MICROPHONE) 触发系统限制。
+         * 运行中刷新麦克风状态通知：直接通过 NotificationManager.notify() 更新；
+         * 若服务尚在启动途中，仅更新期望状态，待 onStartCommand 立即以最新状态展示。
          */
         fun updateNotification(context: Context, roomCode: String, micMuted: Boolean) {
-            if (!isServiceRunning) return
+            val shouldNotifyNow = synchronized(stateLock) {
+                if (!desiredRunning) return
+                desiredRoomCode = roomCode
+                desiredMicMuted = micMuted
+                isServiceForeground
+            }
+            if (shouldNotifyNow) {
+                postNotificationUpdate(context, roomCode, micMuted)
+            }
+        }
+
+        fun stop(context: Context) {
+            markStopped()
+            runCatching {
+                context.stopService(Intent(context, VoiceKeepAliveService::class.java))
+            }
+        }
+
+        private fun postNotificationUpdate(context: Context, roomCode: String, micMuted: Boolean) {
             val appCtx = context.applicationContext
             ensureChannel(appCtx)
             val manager = appCtx.getSystemService(NotificationManager::class.java) ?: return
             runCatching {
                 manager.notify(NOTIFICATION_ID, buildNotification(appCtx, roomCode, micMuted))
-            }
-        }
-
-        fun stop(context: Context) {
-            isServiceRunning = false
-            runCatching {
-                context.stopService(Intent(context, VoiceKeepAliveService::class.java))
             }
         }
 

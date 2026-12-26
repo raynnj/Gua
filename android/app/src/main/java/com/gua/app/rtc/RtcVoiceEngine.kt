@@ -16,6 +16,7 @@ interface RtcVoiceEngine {
         displayName: String,
         initialMicEnabled: Boolean,
         initialVoiceVolume: Int,
+        initialDeafened: Boolean = false,
         listener: RtcVoiceListener
     )
 
@@ -36,6 +37,7 @@ class NoOpRtcVoiceEngine : RtcVoiceEngine {
         displayName: String,
         initialMicEnabled: Boolean,
         initialVoiceVolume: Int,
+        initialDeafened: Boolean,
         listener: RtcVoiceListener
     ) {
         listener.onJoinResult(true, null)

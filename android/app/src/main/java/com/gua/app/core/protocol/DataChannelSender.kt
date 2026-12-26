@@ -18,7 +18,7 @@ enum class SendPriority {
     NORMAL  // presence 心跳
 }
 
-private object MonotonicClock {
+internal object MonotonicClock {
     private val useAndroidClock: Boolean = try {
         SystemClock.elapsedRealtime()
         true

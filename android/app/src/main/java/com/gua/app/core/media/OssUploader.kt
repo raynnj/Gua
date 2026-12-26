@@ -252,6 +252,7 @@ class OssUploader(
             val completedParts = mutableMapOf<Int, String>()
             var partNumber = 1
             var totalRead = 0L
+            var maxPct = 0
             try {
                 var currentChunk = firstChunk
                 while (currentChunk.isNotEmpty()) {
@@ -264,14 +265,15 @@ class OssUploader(
                         bytes = currentChunk,
                         onPartProgress = { loaded ->
                             val uploaded = totalRead + loaded
-                            val pct = if (knownTotal > 0L) min(99, ((uploaded * 100L) / knownTotal).toInt()) else 0
-                            onProgress(UploadProgress(fileName, uploaded, knownTotal, pct, resumed = false))
+                            val rawPct = if (knownTotal > 0L) min(95, ((uploaded * 95L) / knownTotal).toInt()) else 0
+                            maxPct = maxOf(maxPct, rawPct)
+                            onProgress(UploadProgress(fileName, uploaded, knownTotal, maxPct, resumed = false))
                         }
                     )
                     completedParts[partNumber] = etag
                     totalRead += currentChunk.size
-                    val pct = min(99, 50 + partNumber * 5)
-                    onProgress(UploadProgress(fileName, totalRead, totalRead, pct, resumed = false))
+                    maxPct = maxOf(maxPct, min(99, 50 + partNumber * 5))
+                    onProgress(UploadProgress(fileName, totalRead, totalRead, maxPct, resumed = false))
                     partNumber++
                     currentChunk = readUpTo(stream, chunkLimit)
                 }
@@ -428,8 +430,10 @@ class OssUploader(
             for (partNum in completedParts.keys) {
                 uploaded += partLength(partNum)
             }
-            for (loaded in inFlightBytes.values) {
-                uploaded += loaded
+            for ((partNum, loaded) in inFlightBytes) {
+                if (!completedParts.containsKey(partNum)) {
+                    uploaded += loaded
+                }
             }
             val clamped = min(fileSize, uploaded)
             val pct = if (fileSize > 0) min(99, ((clamped * 100) / fileSize).toInt()) else 100
@@ -488,8 +492,8 @@ class OssUploader(
                                                         emitProgress()
                                                     }
                                                 )
-                                                inFlightBytes.remove(partNumber)
                                                 completedParts[partNumber] = etag
+                                                inFlightBytes.remove(partNumber)
                                                 saveCheckpointLocked()
                                                 emitProgress()
                                             }
@@ -525,8 +529,8 @@ class OssUploader(
                                 emitProgress()
                             }
                         )
-                        inFlightBytes.remove(partNumber)
                         completedParts[partNumber] = etag
+                        inFlightBytes.remove(partNumber)
                         saveCheckpointLocked()
                         emitProgress()
                     }

@@ -53,6 +53,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,15 +75,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.gua.app.core.protocol.FileBody
 import com.gua.app.ui.theme.GuaColors
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
-
-private val mediaCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 private object VideoThumbnailCache {
     private val cache = object : LruCache<String, Bitmap>(24) {}
@@ -519,11 +515,34 @@ private fun EmbeddedMediaPlayerBox(
     var isSeeking by remember(videoUrl) { mutableStateOf(false) }
     var seekDraftMs by remember(videoUrl) { mutableFloatStateOf(0f) }
 
+    val currentOnVideoAspectRatio by rememberUpdatedState(onVideoAspectRatio)
+    val currentOnPlaybackError by rememberUpdatedState(onPlaybackError)
+
     val holder = remember(videoUrl) {
         object {
             var player: MediaPlayer? = null
             var surface: Surface? = null
             var released: Boolean = false
+
+            fun releaseSurface() {
+                val surf = surface
+                surface = null
+                runCatching { player?.setSurface(null) }
+                runCatching { surf?.release() }
+            }
+
+            fun releaseAll() {
+                released = true
+                val mp = player
+                val surf = surface
+                player = null
+                surface = null
+                runCatching { mp?.setVolume(0f, 0f) }
+                runCatching { mp?.setSurface(null) }
+                runCatching { mp?.stop() }
+                runCatching { mp?.release() }
+                runCatching { surf?.release() }
+            }
         }
     }
 
@@ -551,21 +570,8 @@ private fun EmbeddedMediaPlayerBox(
 
     DisposableEffect(videoUrl) {
         onDispose {
-            holder.released = true
-            val mp = holder.player
-            val surf = holder.surface
-            holder.player = null
-            holder.surface = null
             mediaPlayer = null
-            if (mp != null || surf != null) {
-                runCatching { mp?.setVolume(0f, 0f) }
-                mediaCleanupScope.launch {
-                    runCatching { mp?.setSurface(null) }
-                    runCatching { mp?.stop() }
-                    runCatching { mp?.release() }
-                    runCatching { surf?.release() }
-                }
-            }
+            holder.releaseAll()
         }
     }
 
@@ -640,6 +646,7 @@ private fun EmbeddedMediaPlayerBox(
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
                                 if (holder.released) return
+                                holder.releaseSurface()
                                 val surface = Surface(st)
                                 holder.surface = surface
                                 val existing = holder.player
@@ -661,7 +668,7 @@ private fun EmbeddedMediaPlayerBox(
                                     mp.setDataSource(context, Uri.parse(videoUrl))
                                     mp.setOnVideoSizeChangedListener { _, w, h ->
                                         if (!holder.released && w > 0 && h > 0) {
-                                            onVideoAspectRatio(w.toFloat() / h.toFloat())
+                                            currentOnVideoAspectRatio(w.toFloat() / h.toFloat())
                                         }
                                     }
                                     mp.setOnInfoListener { _, what, _ ->
@@ -701,15 +708,19 @@ private fun EmbeddedMediaPlayerBox(
                                         if (!holder.released) {
                                             isBuffering = false
                                             isPlaying = false
-                                            onPlaybackError()
+                                            currentOnPlaybackError()
                                         }
                                         true
                                     }
                                     mp.prepareAsync()
                                 } catch (_: Throwable) {
+                                    holder.player = null
+                                    mediaPlayer = null
+                                    runCatching { mp.setSurface(null) }
+                                    runCatching { mp.release() }
                                     if (!holder.released) {
                                         isBuffering = false
-                                        onPlaybackError()
+                                        currentOnPlaybackError()
                                     }
                                 }
                             }
@@ -717,9 +728,7 @@ private fun EmbeddedMediaPlayerBox(
                             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
 
                             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                runCatching { holder.player?.setSurface(null) }
-                                runCatching { holder.surface?.release() }
-                                holder.surface = null
+                                holder.releaseSurface()
                                 return true
                             }
 

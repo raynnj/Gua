@@ -22,15 +22,13 @@ fun rawProp(key: String, default: String = ""): String =
 fun prop(key: String, default: String = ""): String =
     rawProp(key, default).replace("\\", "\\\\").replace("\"", "\\\"")
 
-val enableAliyunSdk = rawProp("GUA_ENABLE_ALIYUN_SDK", "true").toBoolean()
-
 android {
     namespace = "com.gua.app"
     compileSdk = 35
 
     defaultConfig {
         applicationId = "com.gua.app"
-        minSdk = 26
+        minSdk = 33
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
@@ -156,10 +154,8 @@ dependencies {
     implementation("io.coil-kt:coil-svg:2.7.0")
     implementation("io.coil-kt:coil-gif:2.7.0")
 
-    if (enableAliyunSdk) {
-        // 阿里云音视频一体化 SDK（含 ARTC 语音 + DataChannel + AliPlayer RTS 播放）
-        implementation("com.aliyun.aio:AliVCSDK_InteractiveLive:7.11.0")
-    }
+    // 阿里云音视频一体化 SDK（含 ARTC 语音 + DataChannel + AliPlayer RTS 播放）
+    implementation("com.aliyun.aio:AliVCSDK_InteractiveLive:7.11.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")

@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -89,7 +90,7 @@ class AliRtsLivePlayer(
     }
 
     override fun start(url: String, volume: Float, muted: Boolean) {
-        val clampedVol = volume.coerceIn(0f, 1.5f)
+        val clampedVol = volume.coerceIn(0f, 1f)
         controlScope.launch {
             if (released) return@launch
             val surface = attachedSurface
@@ -97,6 +98,7 @@ class AliRtsLivePlayer(
             runCatching {
                 val p = ensurePlayer()
                 p.stop()
+                p.reset()
                 p.volume = clampedVol
                 p.isMute = muted
                 surface?.let { p.setSurface(it) }
@@ -112,12 +114,13 @@ class AliRtsLivePlayer(
 
     override fun stop() {
         controlScope.launch {
+            if (released) return@launch
             runCatching { player?.stop() }
         }
     }
 
     override fun setVolume(volume: Float) {
-        val clampedVol = volume.coerceIn(0f, 1.5f)
+        val clampedVol = volume.coerceIn(0f, 1f)
         controlScope.launch {
             if (released) return@launch
             runCatching { player?.volume = clampedVol }
@@ -126,6 +129,7 @@ class AliRtsLivePlayer(
 
     override fun setMuted(muted: Boolean) {
         controlScope.launch {
+            if (released) return@launch
             runCatching { player?.isMute = muted }
         }
     }
@@ -147,6 +151,7 @@ class AliRtsLivePlayer(
                 runCatching { release() }
             }
         }
+        controlScope.cancel()
     }
 
     private companion object {

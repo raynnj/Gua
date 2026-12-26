@@ -1,6 +1,7 @@
 package com.gua.app.core.protocol
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -27,6 +28,7 @@ class RoomSyncEngineTest {
             sender = sender,
             codec = codec,
             clockMs = { now },
+            monotonicClockMs = { now },
             dispatcher = dispatcher,
             selfPresenceProvider = { PresenceData("阿瓜", 3, joinedAt = 5_000L) },
             onChatMessageReceived = {}
@@ -54,6 +56,65 @@ class RoomSyncEngineTest {
     }
 
     @Test
+    fun presence_wallClockJumpDoesNotExpirePeer_andUnchangedHeartbeatSkipsRedundantEmit() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var wallMs = 1_765_800_000_000L
+        var monoMs = 1_000L
+        val sender = DataChannelSender(codec = codec, clockMs = { monoMs }, dispatcher = dispatcher) {}
+        val engine = RoomSyncEngine(
+            myUid = "u_me",
+            sender = sender,
+            codec = codec,
+            clockMs = { wallMs },
+            monotonicClockMs = { monoMs },
+            dispatcher = dispatcher,
+            selfPresenceProvider = { PresenceData("阿瓜", 3, joinedAt = 5_000L) },
+            onChatMessageReceived = {}
+        )
+
+        val emissions = mutableListOf<Map<String, PeerState>>()
+        val collector = backgroundScope.launch(dispatcher) {
+            engine.peers.collect { emissions += it }
+        }
+        runCurrent()
+        assertEquals(1, emissions.size) // initial emptyMap
+
+        val p1 = DcPacket(
+            v = 1,
+            k = PacketKinds.PRESENCE,
+            uid = "u_wang",
+            ts = wallMs,
+            d = json.toJsonObject(PresenceData("老王", 0, joinedAt = 1_000L, liveStream = null))
+        )
+        engine.handleIncomingBytes(codec.encode(p1))
+        runCurrent()
+        assertEquals(2, emissions.size)
+
+        // 墙钟大幅向前跳变（模拟 NTP 对时），但单调时钟仅过 3 秒：不得误踢在线成员
+        wallMs += 3_600_000L
+        monoMs += 3_000L
+        engine.pruneExpiredPeers()
+        assertEquals(1, engine.peers.value.size)
+
+        // 相同字段的 3 秒续期心跳不应触发额外的 StateFlow 发射
+        engine.handleIncomingBytes(codec.encode(p1.copy(ts = wallMs)))
+        runCurrent()
+        assertEquals(2, emissions.size)
+
+        // 当成员开播（liveStream 变更）时立即触发 StateFlow 发射
+        val p1Live = p1.copy(
+            ts = wallMs + 3_000L,
+            d = json.toJsonObject(PresenceData("老王", 0, joinedAt = 1_000L, liveStream = "u_wang"))
+        )
+        engine.handleIncomingBytes(codec.encode(p1Live))
+        runCurrent()
+        assertEquals(3, emissions.size)
+        assertEquals("u_wang", engine.peers.value["u_wang"]?.liveStream)
+
+        collector.cancel()
+    }
+
+    @Test
     fun heartbeat_broadcastsEvery3SecondsAndPrunesExpiredPeers() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val baseWallMs = 1_765_801_000_000L
@@ -77,6 +138,7 @@ class RoomSyncEngineTest {
             sender = sender,
             codec = codec,
             clockMs = { baseWallMs + testScheduler.currentTime },
+            monotonicClockMs = { testScheduler.currentTime },
             dispatcher = dispatcher,
             selfPresenceProvider = {
                 PresenceData(
@@ -134,6 +196,7 @@ class RoomSyncEngineTest {
             sender = sender,
             codec = codec,
             clockMs = { now },
+            monotonicClockMs = { now },
             dispatcher = dispatcher,
             selfPresenceProvider = { PresenceData("阿瓜", 3, joinedAt = 5_000L) },
             onChatMessageReceived = { receivedChats += it }
@@ -217,6 +280,7 @@ class RoomSyncEngineTest {
             sender = sender,
             codec = codec,
             clockMs = { now },
+            monotonicClockMs = { now },
             dispatcher = dispatcher,
             selfPresenceProvider = { PresenceData("Me", 0, joinedAt = now) },
             onChatMessageReceived = {}

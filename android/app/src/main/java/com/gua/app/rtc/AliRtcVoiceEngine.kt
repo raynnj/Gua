@@ -13,9 +13,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 阿里云 ARTC 原生封装：
- * - App 生命周期内复用进程级 AliRtcEngine 单例，所有原生调用严格在单线程后台调度器上串行执行（绝不阻塞主线程）
- * - 普通退房 / 重试仅调用 leaveRoom()（清 listener、注销音量监听、leaveChannel），仅终态销毁时才调用 release() -> destroy()
+ * 阿里云 ARTC 原生封装（L1 进程级单例，归 GuaApplication 所有）：
+ * - 整个进程生命周期内复用单例，所有原生调用严格在单线程后台调度器上串行执行（绝不阻塞主线程）
+ * - 房间会话仅通过 joinRoom()/leaveRoom() 借用；ViewModel 销毁时仅 leaveRoom()，绝不 destroy() 单例
+ * - 通过单调会话 token 在 leaveRoom() 瞬间屏蔽迟到的原生回调，避免串台到新会话
  * - 固定使用 AliRtcSceneMusicMode（STREAM_MUSIC 媒体通道 + 机身麦 + 软件 3A，蓝牙耳机保持 A2DP 高音质）
  * - 闭麦始终使用 muteLocalMic(true) 推静音帧，确保 DataChannel 不断链
  */
@@ -30,6 +31,8 @@ class AliRtcVoiceEngine(
 
     private var engine: AliRtcEngine? = null
     @Volatile private var listener: RtcVoiceListener? = null
+    @Volatile private var activeSessionToken: Long = 0L
+    private var nextSessionToken: Long = 0L
     @Volatile private var savedVoiceVolume: Int = 100
     @Volatile private var isDeafened: Boolean = false
 
@@ -38,11 +41,14 @@ class AliRtcVoiceEngine(
         displayName: String,
         initialMicEnabled: Boolean,
         initialVoiceVolume: Int,
+        initialDeafened: Boolean,
         listener: RtcVoiceListener
     ) = withContext(rtcDispatcher) {
+        val token = ++nextSessionToken
         this@AliRtcVoiceEngine.listener = listener
+        this@AliRtcVoiceEngine.activeSessionToken = token
         this@AliRtcVoiceEngine.savedVoiceVolume = initialVoiceVolume.coerceIn(0, 200)
-        this@AliRtcVoiceEngine.isDeafened = false
+        this@AliRtcVoiceEngine.isDeafened = initialDeafened
 
         val rtc = ensureEngine()
         // 必须在入会前设置音频模式与场景：固定媒体通道高音质
@@ -65,22 +71,24 @@ class AliRtcVoiceEngine(
         rtc.enableAudioVolumeIndication(400, 3, 1)
         rtc.registerAudioVolumeObserver(volumeObserver)
 
-        // 按进房开关设置初始开/闭麦与音量
+        // 按进房开关与当前闭耳态设置初始开/闭麦与音量，避免重连瞬间短暂漏声
         rtc.muteLocalMic(
             !initialMicEnabled,
             AliRtcEngine.AliRtcMuteLocalAudioMode.AliRtcMuteAllAudioMode
         )
-        rtc.setPlayoutVolume(savedVoiceVolume)
+        rtc.setPlayoutVolume(if (initialDeafened) 0 else savedVoiceVolume)
 
         val code = rtc.joinChannel(base64Token, null, null, displayName)
-        if (code != 0) {
+        if (code != 0 && activeSessionToken == token) {
             listener.onJoinResult(false, "进入语音房间失败，请稍后重试")
         }
     }
 
     override suspend fun leaveRoom() {
+        activeSessionToken = 0L
         listener = null
         withContext(NonCancellable + rtcDispatcher) {
+            activeSessionToken = 0L
             listener = null
             engine?.apply {
                 runCatching { unRegisterAudioVolumeObserver() }
@@ -122,7 +130,7 @@ class AliRtcVoiceEngine(
     override suspend fun sendDataChannelMessage(bytes: ByteArray): Boolean =
         withContext(rtcDispatcher) {
             val rtc = engine ?: return@withContext false
-            if (listener == null) return@withContext false
+            if (activeSessionToken == 0L || listener == null) return@withContext false
             val msg = AliRtcEngine.AliRtcDataChannelMsg().apply {
                 type = AliRtcEngine.AliRtcDataMsgType.AliEngineDataMsgCustom
                 data = bytes
@@ -131,8 +139,10 @@ class AliRtcVoiceEngine(
         }
 
     override suspend fun release() {
+        activeSessionToken = 0L
         listener = null
         withContext(NonCancellable + rtcDispatcher) {
+            activeSessionToken = 0L
             listener = null
             val rtc = engine
             engine = null
@@ -146,6 +156,9 @@ class AliRtcVoiceEngine(
         }
     }
 
+    private fun currentListener(): RtcVoiceListener? =
+        if (activeSessionToken != 0L) listener else null
+
     private fun ensureEngine(): AliRtcEngine {
         engine?.let { return it }
         val created = AliRtcEngine.getInstance(appContext)
@@ -157,7 +170,7 @@ class AliRtcVoiceEngine(
 
     private val eventListener = object : AliRtcEngineEventListener() {
         override fun onJoinChannelResult(result: Int, channel: String?, userId: String?, elapsed: Int) {
-            val cb = listener ?: return
+            val cb = currentListener() ?: return
             cb.onJoinResult(result == 0, if (result == 0) null else "进入语音房间失败，请稍后重试")
         }
 
@@ -165,7 +178,7 @@ class AliRtcVoiceEngine(
             status: AliRtcEngine.AliRtcConnectionStatus?,
             reason: AliRtcEngine.AliRtcConnectionStatusChangeReason?
         ) {
-            val cb = listener ?: return
+            val cb = currentListener() ?: return
             when (status) {
                 AliRtcEngine.AliRtcConnectionStatus.AliRtcConnectionStatusReconnecting -> {
                     cb.onConnectionReconnecting()
@@ -188,25 +201,25 @@ class AliRtcVoiceEngine(
     private val engineNotify = object : AliRtcEngineNotify() {
         override fun onRemoteUserOffLineNotify(uid: String?, reason: AliRtcEngine.AliRtcUserOfflineReason?) {
             if (!uid.isNullOrBlank()) {
-                listener?.onRemoteUserOffline(uid)
+                currentListener()?.onRemoteUserOffline(uid)
             }
         }
 
         override fun onBye(code: Int) {
-            listener?.onConnectionLost()
+            currentListener()?.onConnectionLost()
         }
 
         override fun onDataChannelMessage(uid: String?, msg: AliRtcEngine.AliRtcDataChannelMsg?) {
             val payload = msg?.data ?: return
             if (!uid.isNullOrBlank()) {
-                listener?.onDataChannelMessage(uid, payload)
+                currentListener()?.onDataChannelMessage(uid, payload)
             }
         }
     }
 
     private val volumeObserver = object : AliRtcEngine.AliRtcAudioVolumeObserver() {
         override fun onAudioVolume(speakers: MutableList<AliRtcEngine.AliRtcAudioVolume>?, totalVolume: Int) {
-            val cb = listener ?: return
+            val cb = currentListener() ?: return
             if (speakers.isNullOrEmpty()) {
                 cb.onSpeakingUsersChanged(emptySet(), false)
                 return
