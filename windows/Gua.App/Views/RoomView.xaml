@@ -136,17 +136,13 @@
             Grid.Row="2"
             Visibility="Collapsed"
             Background="#05070B"
-            Height="360"
-            SizeChanged="OnLiveStageSizeChanged">
+            Height="360">
 
-            <SwapChainPanel
-                x:Name="LiveSwapChainPanel"
-                Width="640"
-                Height="360"
-                HorizontalAlignment="Center"
-                VerticalAlignment="Center"
-                SizeChanged="OnLivePanelSizeChanged"
-                CompositionScaleChanged="OnLivePanelCompositionScaleChanged" />
+            <WebView2
+                x:Name="LiveWebView"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Stretch"
+                IsHitTestVisible="False" />
 
             <!-- 弹幕层（仅全屏时启用，严格只消费 type == "text" 纯文字消息） -->
             <Canvas
@@ -154,14 +150,31 @@
                 IsHitTestVisible="False"
                 Visibility="Collapsed" />
 
-            <!-- 播放加载/错误提示 -->
-            <TextBlock
-                x:Name="LiveOverlayMessage"
+            <!-- 播放加载/错误提示与重试入口 -->
+            <StackPanel
+                x:Name="LiveOverlayPanel"
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
-                FontSize="14"
-                Foreground="#CBD5E1"
-                Visibility="Collapsed" />
+                Spacing="10"
+                Visibility="Collapsed">
+                <TextBlock
+                    x:Name="LiveOverlayMessage"
+                    HorizontalAlignment="Center"
+                    FontSize="14"
+                    Foreground="#CBD5E1" />
+                <Button
+                    x:Name="LiveRetryButton"
+                    HorizontalAlignment="Center"
+                    Content="重试"
+                    FontSize="12"
+                    Padding="16,5"
+                    CornerRadius="8"
+                    Background="#33FFFFFF"
+                    Foreground="White"
+                    BorderThickness="0"
+                    Visibility="Collapsed"
+                    Click="OnRetryLiveClick" />
+            </StackPanel>
 
             <!-- 全屏弹幕发送失败轻提示 -->
             <Border

@@ -54,7 +54,7 @@ public sealed record FileBody(
     [property: JsonPropertyName("size")] long Size = 0,
     [property: JsonPropertyName("w")] int? W = null,
     [property: JsonPropertyName("h")] int? H = null,
-    [property: JsonPropertyName("dur")] int? Dur = null);
+    [property: JsonPropertyName("dur")] long? Dur = null);
 
 public sealed record ChatData(
     [property: JsonPropertyName("id")] string Id,

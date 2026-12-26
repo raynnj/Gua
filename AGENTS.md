@@ -32,7 +32,7 @@ Gua/
 │   ├── emojis/               # 68 套自定义动图 WebP 行内表情资源与 manifest.json (::code::)
 │   └── protocol-fixtures/    # 合法/边界报文 JSON 测试样例（各端单测共用）
 ├── android/                  # Android 原生客户端 (Kotlin + Jetpack Compose + DataStore)
-├── windows/                  # Windows 原生客户端 (C# WinUI 3 + C++ NativeBridge: ARTC + Native RTS + FFmpeg D3D11VA)
+├── windows/                  # Windows 原生客户端 (C# WinUI 3 + C++ NativeBridge: ARTC + 内置 WebView2 RTS WebSDK)
 ├── apple/                    # Apple 原生客户端 (Swift + SwiftUI，同时构建 iOS 26.0+ 与 macOS 26.0+)
 └── electron/                 # [预期废弃 / Deprecated] Electron 桌面客户端（仅历史参考，不再跟进新特性）
 ```

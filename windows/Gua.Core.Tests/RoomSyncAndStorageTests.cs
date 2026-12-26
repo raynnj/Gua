@@ -299,7 +299,7 @@ public sealed class RoomSyncAndStorageTests
             return true;
         }, () => now);
         var cb = new FakeCallbacks();
-        using var engine = new RoomSyncEngine("u_self", sender, codec, cb, () => now);
+        using var engine = new RoomSyncEngine("u_self", sender, codec, cb, () => now, () => now);
 
         engine.Start();
         engine.SendPresenceHeartbeat();
@@ -369,6 +369,74 @@ public sealed class RoomSyncAndStorageTests
         {
             Assert.True(cb.PeersRevisions[i] > cb.PeersRevisions[i - 1]);
         }
+    }
+
+    [Fact]
+    public async Task RoomSyncEngine_UsesMonotonicClockForExpiry_AndSkipsRedundantEmitOnUnchangedHeartbeat()
+    {
+        var wallMs = 1_765_800_000_000L;
+        var monoMs = 10_000L;
+        var codec = new JsonPacketCodec();
+        using var sender = new DataChannelSender(codec, _ => true, () => monoMs);
+        var cb = new FakeCallbacks();
+        using var engine = new RoomSyncEngine("u_self", sender, codec, cb, () => wallMs, () => monoMs);
+        engine.Start();
+
+        await engine.OnRawPacketAsync(codec.Encode(1, PacketKinds.Presence, "u_a", wallMs, new PresenceData("Alice", 2, 1000L, null)));
+        Assert.Single(cb.PeersRevisions);
+
+        // 3 秒后续期心跳且字段未变化：不应触发冗余 OnPeersChanged
+        monoMs += 3_000L;
+        wallMs += 3_000L;
+        await engine.OnRawPacketAsync(codec.Encode(1, PacketKinds.Presence, "u_a", wallMs, new PresenceData("Alice", 2, 1000L, null)));
+        Assert.Single(cb.PeersRevisions);
+
+        // 墙钟大幅向前跳变 1 小时，单调时钟未超 10 秒：成员不得误掉线
+        wallMs += 3_600_000L;
+        monoMs += 5_000L;
+        engine.PruneExpiredPeers();
+        Assert.Single(engine.GetPeersSnapshot());
+        Assert.Single(cb.PeersRevisions);
+
+        // 字段变化（开播）时立即触发新一轮刷新
+        await engine.OnRawPacketAsync(codec.Encode(1, PacketKinds.Presence, "u_a", wallMs, new PresenceData("Alice", 2, 1000L, "u_a")));
+        Assert.Equal(2, cb.PeersRevisions.Count);
+        Assert.Equal("u_a", cb.LastPeers[0].LiveStream);
+
+        // 单调时钟超过 10 秒后正常清理
+        monoMs += RoomSyncEngine.PeerTimeoutMs + 1L;
+        engine.PruneExpiredPeers();
+        Assert.Empty(engine.GetPeersSnapshot());
+        Assert.Equal(3, cb.PeersRevisions.Count);
+    }
+
+    [Fact]
+    public void DataChannelSender_DropsFailedPresenceImmediately_AndCapsChatRetries()
+    {
+        var now = 1_000L;
+        var codec = new JsonPacketCodec();
+        var attempts = 0;
+        using var sender = new DataChannelSender(codec, _ =>
+        {
+            attempts++;
+            return false;
+        }, () => now);
+
+        // 1) presence 失败直接丢弃，不重插队首
+        Assert.True(sender.Enqueue(1, PacketKinds.Presence, "u1", now, new PresenceData("A", 0, 100L, null), SendPriority.Normal));
+        Assert.Equal(0, sender.DrainOnce());
+        Assert.Equal(1, attempts);
+        Assert.Equal(0, sender.PendingCount);
+
+        // 2) chat 最多重试 MaxSendRetries 次后放弃，不永久阻塞队头
+        attempts = 0;
+        Assert.True(sender.Enqueue(1, PacketKinds.Chat, "u1", now, new ChatData("m1", "A", 0, ChatTypes.Text, codec.SerializeToElement(new TextBody("hi"))), SendPriority.High));
+        for (var i = 0; i < DataChannelSender.MaxSendRetries; i++)
+        {
+            Assert.Equal(0, sender.DrainOnce());
+        }
+        Assert.Equal(DataChannelSender.MaxSendRetries, attempts);
+        Assert.Equal(0, sender.PendingCount);
     }
 
     [Fact]

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
@@ -16,7 +17,7 @@ public sealed record UploadProgressInfo(
     int Percent,
     bool Resumed);
 
-public sealed record MediaMetadata(int? Width, int? Height, int? DurationMs);
+public sealed record MediaMetadata(int? Width, int? Height, long? DurationMs);
 
 /// <summary>
 /// 阿里云 OSS 客户端直传（与 Android / Desktop 完全对齐）：
@@ -25,7 +26,7 @@ public sealed record MediaMetadata(int? Width, int? Height, int? DurationMs);
 /// - >= 10 MB 自动分片上传（5 MB 切片、3 并发、单片重试、本地 JSON 24h 断点续传）
 /// - 支持私有 Bucket 签名 GET 链接（30 分钟窗口对齐缓存）
 /// </summary>
-public sealed partial class OssUploader
+public sealed partial class OssUploader : IDisposable
 {
     public const long MultipartThresholdBytes = 10L * 1024 * 1024;
     public const int DefaultChunkSizeBytes = 5 * 1024 * 1024;
@@ -79,17 +80,30 @@ public sealed partial class OssUploader
     }
 
     private readonly HttpClient _http;
+    private readonly bool _ownsHttpClient;
     private readonly string _checkpointFilePath;
     private readonly object _checkpointGate = new();
     private readonly ConcurrentDictionary<string, string> _signedGetCache = new(StringComparer.Ordinal);
+    private bool _disposed;
 
     public OssUploader(HttpClient? httpClient = null, string? checkpointFilePath = null)
     {
+        _ownsHttpClient = httpClient is null;
         _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
         _checkpointFilePath = checkpointFilePath ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Gua",
             "oss_upload_checkpoints.json");
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_ownsHttpClient)
+        {
+            _http.Dispose();
+        }
     }
 
     public static string SanitizeFileExtension(string fileName)
@@ -144,7 +158,7 @@ public sealed partial class OssUploader
         {
             var normalized = etag.StartsWith('"') ? etag : $"\"{etag}\"";
             var escaped = normalized.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
-            sb.Append($"<Part><PartNumber>{partNumber}</PartNumber><ETag>{escaped}</ETag></Part>");
+            sb.Append(CultureInfo.InvariantCulture, $"<Part><PartNumber>{partNumber}</PartNumber><ETag>{escaped}</ETag></Part>");
         }
         sb.Append("</CompleteMultipartUpload>");
         return sb.ToString();
@@ -326,15 +340,23 @@ public sealed partial class OssUploader
             void EmitProgress(bool force = false)
             {
                 long uploaded = 0;
+                HashSet<int> completedKeys;
                 lock (_checkpointGate)
                 {
-                    foreach (var p in checkpoint.CompletedParts.Keys)
+                    completedKeys = [.. checkpoint.CompletedParts.Keys];
+                    foreach (var p in completedKeys)
                     {
                         var start = (long)(p - 1) * checkpoint.ChunkSize;
                         uploaded += Math.Min(checkpoint.ChunkSize, fileSize - start);
                     }
                 }
-                foreach (var v in inFlight.Values) uploaded += v;
+                foreach (var kv in inFlight)
+                {
+                    if (!completedKeys.Contains(kv.Key))
+                    {
+                        uploaded += kv.Value;
+                    }
+                }
                 var clamped = Math.Min(fileSize, uploaded);
                 var pct = fileSize > 0 ? Math.Min(99, (int)(clamped * 100 / fileSize)) : 100;
                 if (!force)
@@ -392,10 +414,10 @@ public sealed partial class OssUploader
                             });
 
                             using var resp = await _http.PutAsync(partUrl, partContent, linkedCts.Token).ConfigureAwait(false);
-                            inFlight.TryRemove(partNum, out _);
 
                             if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
                             {
+                                inFlight.TryRemove(partNum, out _);
                                 var stale = new StaleMultipartUploadException($"分片 #{partNum} 上传会话已失效 (404)");
                                 Interlocked.CompareExchange(ref staleEx, stale, null);
                                 linkedCts.Cancel();
@@ -404,12 +426,14 @@ public sealed partial class OssUploader
 
                             if (!resp.IsSuccessStatusCode)
                             {
+                                inFlight.TryRemove(partNum, out _);
                                 throw new InvalidOperationException($"分片 #{partNum} 上传失败 ({(int)resp.StatusCode})");
                             }
 
                             var etag = resp.Headers.ETag?.Tag;
                             if (string.IsNullOrWhiteSpace(etag))
                             {
+                                inFlight.TryRemove(partNum, out _);
                                 throw new InvalidOperationException("上传校验失败，请重试");
                             }
 
@@ -417,6 +441,7 @@ public sealed partial class OssUploader
                             {
                                 checkpoint.CompletedParts[partNum] = etag;
                             }
+                            inFlight.TryRemove(partNum, out _);
                             SaveCheckpoint(fingerprint, checkpoint);
                             EmitProgress();
                             lastErr = null;

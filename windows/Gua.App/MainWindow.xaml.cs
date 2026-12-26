@@ -1,3 +1,4 @@
+using Gua.App.Live;
 using Gua.App.Native;
 using Gua.App.ViewModels;
 using Gua.App.Views;
@@ -38,7 +39,7 @@ public sealed partial class MainWindow : Window
 
         var store = new UserProfileStore(profilePath);
         var voice = new NativeVoiceEngine();
-        var livePlayer = new NativeLiveStreamPlayer();
+        var livePlayer = new WebView2RtsLivePlayer(DispatcherQueue);
         var oss = new OssUploader();
 
         _controller = new RoomSessionController(
@@ -52,6 +53,7 @@ public sealed partial class MainWindow : Window
 
         _lobbyView = new LobbyView(_controller, OnEnterRoomRequested);
         _roomView = new RoomView(_controller, Hwnd, OnLeaveRoomRequested, ToggleFullscreenMode);
+        livePlayer.AttachWebView(_roomView.LiveWebViewControl);
 
         RootHost.Children.Add(_lobbyView);
         Closed += OnMainWindowClosed;

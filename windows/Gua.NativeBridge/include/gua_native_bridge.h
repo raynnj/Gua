@@ -20,8 +20,6 @@ extern "C" {
 
 // Capability bitmask returned by gua_bridge_get_capabilities()
 static const int32_t GUA_CAP_ARTC   = 1 << 0;
-static const int32_t GUA_CAP_RTS    = 1 << 1;
-static const int32_t GUA_CAP_FFMPEG = 1 << 2;
 
 GUA_API int32_t GUA_CALL gua_bridge_get_capabilities(void);
 
@@ -60,7 +58,8 @@ GUA_API int32_t GUA_CALL gua_artc_join_channel(
     const char* channel_id,
     const char* user_id,
     const char* user_name,
-    int32_t mic_enabled);
+    int32_t mic_enabled,
+    int32_t initial_deafened);
 
 GUA_API int32_t GUA_CALL gua_artc_leave_channel(void* handle);
 GUA_API int32_t GUA_CALL gua_artc_mute_local_mic(void* handle, int32_t muted);
@@ -75,26 +74,6 @@ GUA_API int32_t GUA_CALL gua_artc_get_current_recording_device(void* handle, cha
 GUA_API int32_t GUA_CALL gua_artc_get_current_playout_device(void* handle, char* out_buf, int32_t buf_size);
 GUA_API int32_t GUA_CALL gua_artc_set_recording_device(void* handle, const char* device_id);
 GUA_API int32_t GUA_CALL gua_artc_set_playout_device(void* handle, const char* device_id);
-
-// -------------------- RTS 2.0 Sub-Second Live Player --------------------
-
-typedef void (GUA_CALL *gua_rts_state_cb)(void* user_data, int32_t state, const char* message);
-typedef void (GUA_CALL *gua_rts_video_size_cb)(void* user_data, int32_t width, int32_t height);
-
-typedef struct gua_rts_callbacks {
-    void* user_data;
-    gua_rts_state_cb on_state_changed;
-    gua_rts_video_size_cb on_video_size_changed;
-} gua_rts_callbacks;
-
-GUA_API void* GUA_CALL gua_rts_create(const gua_rts_callbacks* callbacks);
-GUA_API void  GUA_CALL gua_rts_destroy(void* handle);
-GUA_API int32_t GUA_CALL gua_rts_attach_swapchain_panel(void* handle, void* swap_chain_panel_unknown);
-GUA_API int32_t GUA_CALL gua_rts_resize(void* handle, int32_t width, int32_t height);
-GUA_API int32_t GUA_CALL gua_rts_start(void* handle, const char* artc_url, float volume, int32_t muted);
-GUA_API int32_t GUA_CALL gua_rts_stop(void* handle);
-GUA_API int32_t GUA_CALL gua_rts_set_volume(void* handle, float volume);
-GUA_API int32_t GUA_CALL gua_rts_set_muted(void* handle, int32_t muted);
 
 #ifdef __cplusplus
 }

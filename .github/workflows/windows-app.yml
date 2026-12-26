@@ -168,12 +168,11 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Fetch Third-Party Shared Libraries (Aliyun ARTC 7.6.0 + Native RTS 2.5.0 + FFmpeg 8.1 DLLs)
+      - name: Fetch Third-Party Libraries (Aliyun ARTC 7.6.0 + Web RTS SDK 2.15.0)
         shell: pwsh
         env:
           GUA_WIN_ARTC_SDK_URL: ${{ secrets.GUA_WIN_ARTC_SDK_URL }}
-          GUA_WIN_RTS_SDK_URL: ${{ secrets.GUA_WIN_RTS_SDK_URL }}
-          GUA_WIN_FFMPEG_SDK_URL: ${{ secrets.GUA_WIN_FFMPEG_SDK_URL }}
+          GUA_WIN_RTS_WEB_SDK_URL: ${{ secrets.GUA_WIN_RTS_WEB_SDK_URL }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -221,11 +220,18 @@ jobs:
           Get-ChildItem -Path $publishDir -Recurse -Filter "*.pdb" | Remove-Item -Force -ErrorAction SilentlyContinue
           .\windows\scripts\copy-vc-redist.ps1 -TargetDir $publishDir
 
-          # 强制校验关键可执行文件、WinUI 3 资源索引（PRI / XBF）与原生运行库均已落盘，防止产出无法启动的空包
-          $required = @("Gua.exe", "Gua.NativeBridge.dll", "AliRTCSdk.dll", "RtsSDK.dll", "vcruntime140.dll")
+          # 强制校验关键可执行文件、WinUI 3 资源索引（PRI / XBF）、原生语音库与直播 Web SDK 均已落盘
+          $required = @(
+            "Gua.exe",
+            "Gua.NativeBridge.dll",
+            "AliRTCSdk.dll",
+            "vcruntime140.dll",
+            "Assets\live\rts-player.html",
+            "Assets\live\aliyun-rts-sdk.js"
+          )
           foreach ($f in $required) {
             if (-not (Test-Path (Join-Path $publishDir $f))) {
-              throw "Missing required binary in publish directory: $f"
+              throw "Missing required file in publish directory: $f"
             }
           }
           $appPri = @("Gua.pri", "resources.pri") |
@@ -240,11 +246,6 @@ jobs:
             throw "WinUI 3 application PRI file looks unexpectedly small ($priSize bytes): $appPri"
           }
           Write-Host "Verified WinUI 3 PRI file: $(Split-Path $appPri -Leaf) ($priSize bytes, embeds compiled XBF resources)"
-          foreach ($prefix in @("avcodec-*.dll", "avutil-*.dll", "swscale-*.dll", "swresample-*.dll")) {
-            if (-not (Get-ChildItem -Path $publishDir -Filter $prefix)) {
-              throw "Missing required FFmpeg shared library in publish directory: $prefix"
-            }
-          }
 
       - name: Build Windows Installer (Inno Setup .exe)
         shell: pwsh

@@ -13,8 +13,6 @@ internal static class NativeBridgeDll
     private const string DllName = "Gua.NativeBridge.dll";
 
     public const int CapArtc = 1 << 0;
-    public const int CapRts = 1 << 1;
-    public const int CapFfmpeg = 1 << 2;
 
     public const int ArtcConnDisconnected = 0;
     public const int ArtcConnConnecting = 1;
@@ -52,20 +50,6 @@ internal static class NativeBridgeDll
         public ArtcConnStatusCb? OnConnectionStatus;
     }
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    public delegate void RtsStateCb(nint userData, int state, [MarshalAs(UnmanagedType.LPUTF8Str)] string message);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    public delegate void RtsVideoSizeCb(nint userData, int width, int height);
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct RtsCallbacks
-    {
-        public nint UserData;
-        public RtsStateCb? OnStateChanged;
-        public RtsVideoSizeCb? OnVideoSizeChanged;
-    }
-
     [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
     public static extern int gua_bridge_get_capabilities();
 
@@ -82,7 +66,8 @@ internal static class NativeBridgeDll
         [MarshalAs(UnmanagedType.LPUTF8Str)] string channelId,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string userId,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string userName,
-        int micEnabled);
+        int micEnabled,
+        int initialDeafened);
 
     [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
     public static extern int gua_artc_leave_channel(nint handle);
@@ -116,30 +101,6 @@ internal static class NativeBridgeDll
 
     [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
     public static extern int gua_artc_set_playout_device(nint handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string deviceId);
-
-    [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
-    public static extern nint gua_rts_create(ref RtsCallbacks callbacks);
-
-    [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
-    public static extern void gua_rts_destroy(nint handle);
-
-    [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
-    public static extern int gua_rts_attach_swapchain_panel(nint handle, nint swapChainPanelUnknown);
-
-    [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
-    public static extern int gua_rts_resize(nint handle, int width, int height);
-
-    [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
-    public static extern int gua_rts_start(nint handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string artcUrl, float volume, int muted);
-
-    [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
-    public static extern int gua_rts_stop(nint handle);
-
-    [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
-    public static extern int gua_rts_set_volume(nint handle, float volume);
-
-    [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
-    public static extern int gua_rts_set_muted(nint handle, int muted);
 
     public static int TryGetCapabilities()
     {
@@ -216,16 +177,23 @@ public sealed class NativeVoiceEngine : IVoiceEngine
 
     private void RunVoiceWorker()
     {
-        foreach (var work in _voiceQueue.GetConsumingEnumerable())
+        try
         {
-            try
+            foreach (var work in _voiceQueue.GetConsumingEnumerable())
             {
-                work();
+                try
+                {
+                    work();
+                }
+                catch
+                {
+                    // isolated per-work-item failure
+                }
             }
-            catch
-            {
-                // isolated per-work-item failure
-            }
+        }
+        finally
+        {
+            _voiceQueue.Dispose();
         }
     }
 
@@ -293,9 +261,20 @@ public sealed class NativeVoiceEngine : IVoiceEngine
         {
             // queue already completed during Dispose
         }
+        catch (ObjectDisposedException)
+        {
+            // queue already disposed after worker exit
+        }
     }
 
-    public Task JoinRoomAsync(string appId, string appKey, string roomId, string userId, string userName, bool micEnabled)
+    public Task JoinRoomAsync(
+        string appId,
+        string appKey,
+        string roomId,
+        string userId,
+        string userName,
+        bool micEnabled,
+        bool initialDeafened = false)
     {
         if (_disposed)
         {
@@ -333,7 +312,14 @@ public sealed class NativeVoiceEngine : IVoiceEngine
                         Volatile.Write(ref _nativeActiveJoinGen, joinGen);
 
                         var token = AliyunSigner.BuildArtcBase64Token(appId, appKey, roomId, userId);
-                        rc = NativeBridgeDll.gua_artc_join_channel(_handle, token, roomId, userId, userName, micEnabled ? 1 : 0);
+                        rc = NativeBridgeDll.gua_artc_join_channel(
+                            _handle,
+                            token,
+                            roomId,
+                            userId,
+                            userName,
+                            micEnabled ? 1 : 0,
+                            initialDeafened ? 1 : 0);
                     }
                 }
                 finally
@@ -722,264 +708,6 @@ public sealed class NativeVoiceEngine : IVoiceEngine
             var h = _handle;
             _handle = nint.Zero;
             try { NativeBridgeDll.gua_artc_destroy(h); } catch { /* ignore */ }
-        }
-    }
-}
-
-public sealed class NativeLiveStreamPlayer : ILiveStreamPlayer
-{
-    public event Action<LivePlayerState, string?>? StateChanged;
-    public event Action<int, int>? VideoSizeChanged;
-
-    private readonly ReaderWriterLockSlim _handleLock = new();
-    private readonly TaskCompletionSource _initTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly NativeBridgeDll.RtsStateCb _stateCb;
-    private readonly NativeBridgeDll.RtsVideoSizeCb _sizeCb;
-    private nint _handle;
-    private bool _isNativeAvailable;
-    private volatile bool _disposed;
-
-    public bool IsNativeAvailable => Volatile.Read(ref _isNativeAvailable);
-
-    public NativeLiveStreamPlayer()
-    {
-        _stateCb = (_, state, msg) =>
-        {
-            if (_disposed) return;
-            StateChanged?.Invoke((LivePlayerState)Math.Clamp(state, 0, 4), string.IsNullOrEmpty(msg) ? null : msg);
-        };
-        _sizeCb = (_, w, h) =>
-        {
-            if (_disposed) return;
-            VideoSizeChanged?.Invoke(w, h);
-        };
-
-        // 后台异步创建 D3D11/RTS 原生上下文，避免启动期阻塞 UI 线程
-        _ = Task.Run(InitializeNativeAsync);
-    }
-
-    public Task EnsureInitializedAsync() => _initTcs.Task;
-
-    private void InitializeNativeAsync()
-    {
-        try
-        {
-            if (_disposed) return;
-            var caps = NativeBridgeDll.TryGetCapabilities();
-            var available = (caps & NativeBridgeDll.CapRts) != 0 && (caps & NativeBridgeDll.CapFfmpeg) != 0;
-            Volatile.Write(ref _isNativeAvailable, available);
-
-            if (File.Exists(Path.Combine(AppContext.BaseDirectory, "Gua.NativeBridge.dll")))
-            {
-                var cbs = new NativeBridgeDll.RtsCallbacks
-                {
-                    UserData = nint.Zero,
-                    OnStateChanged = _stateCb,
-                    OnVideoSizeChanged = _sizeCb,
-                };
-                var created = NativeBridgeDll.gua_rts_create(ref cbs);
-                _handleLock.EnterWriteLock();
-                try
-                {
-                    if (_disposed)
-                    {
-                        if (created != nint.Zero)
-                        {
-                            try { NativeBridgeDll.gua_rts_destroy(created); } catch { /* ignore */ }
-                        }
-                    }
-                    else
-                    {
-                        _handle = created;
-                    }
-                }
-                finally
-                {
-                    _handleLock.ExitWriteLock();
-                }
-            }
-        }
-        catch
-        {
-            Volatile.Write(ref _isNativeAvailable, false);
-        }
-        finally
-        {
-            _initTcs.TrySetResult();
-        }
-    }
-
-    public void AttachSwapChainPanel(nint swapChainPanelUnknown)
-    {
-        _handleLock.EnterReadLock();
-        try
-        {
-            if (!_disposed && _handle != nint.Zero)
-            {
-                NativeBridgeDll.gua_rts_attach_swapchain_panel(_handle, swapChainPanelUnknown);
-            }
-        }
-        finally
-        {
-            _handleLock.ExitReadLock();
-        }
-    }
-
-    public void ResizeSurface(int width, int height)
-    {
-        _handleLock.EnterReadLock();
-        try
-        {
-            if (!_disposed && _handle != nint.Zero)
-            {
-                NativeBridgeDll.gua_rts_resize(_handle, width, height);
-            }
-        }
-        finally
-        {
-            _handleLock.ExitReadLock();
-        }
-    }
-
-    public void Start(string artcUrl, float volume, bool muted)
-    {
-        var unavailable = false;
-        _handleLock.EnterReadLock();
-        try
-        {
-            if (_disposed || _handle == nint.Zero)
-            {
-                unavailable = true;
-            }
-            else
-            {
-                NativeBridgeDll.gua_rts_start(_handle, artcUrl, volume, muted ? 1 : 0);
-            }
-        }
-        finally
-        {
-            _handleLock.ExitReadLock();
-        }
-
-        if (unavailable && !_disposed)
-        {
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                if (!_disposed)
-                {
-                    StateChanged?.Invoke(LivePlayerState.Error, "播放引擎尚未就绪");
-                }
-            });
-        }
-    }
-
-    public void Stop()
-    {
-        _handleLock.EnterReadLock();
-        try
-        {
-            if (!_disposed && _handle != nint.Zero)
-            {
-                NativeBridgeDll.gua_rts_stop(_handle);
-            }
-        }
-        finally
-        {
-            _handleLock.ExitReadLock();
-        }
-    }
-
-    public void SetVolume(float volume)
-    {
-        _handleLock.EnterReadLock();
-        try
-        {
-            if (!_disposed && _handle != nint.Zero)
-            {
-                NativeBridgeDll.gua_rts_set_volume(_handle, volume);
-            }
-        }
-        finally
-        {
-            _handleLock.ExitReadLock();
-        }
-    }
-
-    public void SetMuted(bool muted)
-    {
-        _handleLock.EnterReadLock();
-        try
-        {
-            if (!_disposed && _handle != nint.Zero)
-            {
-                NativeBridgeDll.gua_rts_set_muted(_handle, muted ? 1 : 0);
-            }
-        }
-        finally
-        {
-            _handleLock.ExitReadLock();
-        }
-    }
-
-    public void Dispose()
-    {
-        if (_disposed) return;
-        _disposed = true;
-        _initTcs.TrySetResult();
-
-        // 在 UI 线程先解绑 SwapChainPanel 并静音，不等待可能阻塞在 rts->open/read 的后台操作
-        if (_handleLock.TryEnterReadLock(TimeSpan.FromMilliseconds(50)))
-        {
-            try
-            {
-                if (_handle != nint.Zero)
-                {
-                    try { NativeBridgeDll.gua_rts_set_muted(_handle, 1); } catch { /* ignore */ }
-                    try { NativeBridgeDll.gua_rts_attach_swapchain_panel(_handle, nint.Zero); } catch { /* ignore */ }
-                }
-            }
-            finally
-            {
-                _handleLock.ExitReadLock();
-            }
-        }
-
-        // 有界等待写锁：若后台正卡在 rts->open/read 中，转交后台线程释放，避免关窗无限挂起 UI 线程
-        if (_handleLock.TryEnterWriteLock(TimeSpan.FromMilliseconds(250)))
-        {
-            try
-            {
-                DestroyHandleLocked();
-            }
-            finally
-            {
-                _handleLock.ExitWriteLock();
-            }
-        }
-        else
-        {
-            _ = Task.Run(() =>
-            {
-                _handleLock.EnterWriteLock();
-                try
-                {
-                    DestroyHandleLocked();
-                }
-                finally
-                {
-                    _handleLock.ExitWriteLock();
-                }
-            });
-        }
-    }
-
-    private void DestroyHandleLocked()
-    {
-        if (_handle != nint.Zero)
-        {
-            var h = _handle;
-            _handle = nint.Zero;
-            try { NativeBridgeDll.gua_rts_destroy(h); } catch { /* ignore */ }
         }
     }
 }

@@ -41,7 +41,6 @@ public sealed class RoomSessionController : IDisposable
     private const float DefaultUnmuteLiveVolume = 0.05f;
     private const int ProfileSaveDebounceMs = 300;
     private static readonly TimeSpan LeaveVoiceCleanupTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan LeaveLiveCleanupTimeout = TimeSpan.FromSeconds(3);
 
     private readonly DispatcherQueue _dispatcher;
     private readonly CloudConfig _config;
@@ -57,8 +56,6 @@ public sealed class RoomSessionController : IDisposable
     private Timer? _profileSaveDebounceTimer;
     private bool _hasPendingDebouncedProfileSave;
 
-    private readonly object _liveQueueGate = new();
-    private Task _liveOpTail = Task.CompletedTask;
     private int _liveSessionSeq;
     private int _runningLiveSeq;
 
@@ -301,7 +298,7 @@ public sealed class RoomSessionController : IDisposable
         _voiceFailureHandlingInProgress = false;
         _lastAppliedPeersRevision = 0;
         // 重连期间给予在线心跳恢复宽限期，不因初始空 peers 误关正在观看的直播
-        _liveReconcileGraceUntilMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + RoomSyncEngine.PeerTimeoutMs;
+        _liveReconcileGraceUntilMs = Environment.TickCount64 + RoomSyncEngine.PeerTimeoutMs;
 
         DisposeVoiceSyncComponents();
 
@@ -350,15 +347,15 @@ public sealed class RoomSessionController : IDisposable
         _voiceFailureHandlingInProgress = false;
         CancelUpload();
 
-        // 退房瞬间立刻静音直播并投递停播，避免退房期间继续出声
+        // 退房瞬间立刻静音并停播（WebView2 播放器为非阻塞指令，不会阻塞 UI 线程）
         _livePlayer.SetMuted(true);
         Volatile.Write(ref _runningLiveSeq, 0);
         _watchingStream = null;
         LiveErrorMessage = null;
         LiveState = LivePlayerState.Idle;
-        var liveStopTask = EnqueueLiveOpAsync(() => _livePlayer.Stop());
+        _livePlayer.Stop();
 
-        // 严格按序清理：sync.Stop() -> sender.Stop() -> voice.LeaveRoomAsync() -> livePlayer.Stop()
+        // 严格按序清理：sync.Stop() -> sender.Stop() -> voice.LeaveRoomAsync()
         DisposeVoiceSyncComponents();
 
         _voiceTeardownInProgress = true;
@@ -374,8 +371,6 @@ public sealed class RoomSessionController : IDisposable
         {
             _voiceTeardownInProgress = false;
         }
-
-        await WithTimeoutAsync(liveStopTask, LeaveLiveCleanupTimeout);
 
         _roomId = string.Empty;
         _isBroadcastingLive = false;
@@ -472,7 +467,8 @@ public sealed class RoomSessionController : IDisposable
             _roomId,
             profile.Uid,
             profile.Nickname,
-            !_micMuted);
+            !_micMuted,
+            initialDeafened: _deafened);
     }
 
     private async Task HandleVoiceFailureAsync(int sessionSeq, int voiceSeq, string? hint)
@@ -506,7 +502,7 @@ public sealed class RoomSessionController : IDisposable
                 var delayMs = VoiceRetryDelaysMs[_voiceRetryAttempt];
                 _voiceRetryAttempt++;
                 _lastAppliedPeersRevision = 0;
-                _liveReconcileGraceUntilMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + delayMs + RoomSyncEngine.PeerTimeoutMs;
+                _liveReconcileGraceUntilMs = Environment.TickCount64 + delayMs + RoomSyncEngine.PeerTimeoutMs;
 
                 // 清理本次失败的底层会话（不清空房间与消息，也不误关正在观看的直播）
                 DisposeVoiceSyncComponents();
@@ -559,7 +555,7 @@ public sealed class RoomSessionController : IDisposable
 
                 var retryVoiceSeq = Interlocked.Increment(ref _voiceSessionSeq);
                 _lastAppliedPeersRevision = 0;
-                _liveReconcileGraceUntilMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + RoomSyncEngine.PeerTimeoutMs;
+                _liveReconcileGraceUntilMs = Environment.TickCount64 + RoomSyncEngine.PeerTimeoutMs;
                 CreateVoiceSyncComponents(sessionSeq, retryVoiceSeq, _roomId);
 
                 // 在发起新一轮重连前解除重入锁，允许新会话（新 retryVoiceSeq）若失败能进入下一轮重试
@@ -683,12 +679,6 @@ public sealed class RoomSessionController : IDisposable
         StateChanged?.Invoke();
     }
 
-    public void AttachLiveSurface(nint swapChainPanelUnknown) =>
-        _livePlayer.AttachSwapChainPanel(swapChainPanelUnknown);
-
-    public void ResizeLiveSurface(int width, int height) =>
-        _livePlayer.ResizeSurface(width, height);
-
     public BroadcastCredentials? BuildFreshBroadcastCredentials()
     {
         var profile = _profile;
@@ -729,39 +719,42 @@ public sealed class RoomSessionController : IDisposable
         if (LifecycleState != RoomLifecycleState.InRoom) return;
         if (string.IsNullOrWhiteSpace(member.LiveStream)) return;
         if (string.Equals(_watchingStream, member.LiveStream, StringComparison.Ordinal) &&
-            LiveState is LivePlayerState.Playing or LivePlayerState.Connecting or LivePlayerState.Reconnecting)
+            LiveState is LivePlayerState.Playing or LivePlayerState.Connecting)
         {
             return;
         }
+        StartWatchingStream(member.LiveStream);
+    }
+
+    public void RetryWatchingLive()
+    {
+        if (LifecycleState != RoomLifecycleState.InRoom) return;
+        if (string.IsNullOrWhiteSpace(_watchingStream)) return;
+        StartWatchingStream(_watchingStream);
+    }
+
+    private void StartWatchingStream(string streamName)
+    {
         if (!_config.IsLiveConfigured)
         {
             LiveErrorMessage = "当前版本暂未开启直播功能";
+            LiveState = LivePlayerState.Error;
             StateChanged?.Invoke();
             return;
         }
 
         var liveSeq = Interlocked.Increment(ref _liveSessionSeq);
-        _watchingStream = member.LiveStream;
+        Volatile.Write(ref _runningLiveSeq, liveSeq);
+        _watchingStream = streamName;
         LiveErrorMessage = null;
         LiveState = LivePlayerState.Connecting;
+
         var playUrl = AliyunSigner.BuildRtsPlayUrl(
             _config.LivePlayDomain,
             _config.LiveAppName,
-            member.LiveStream,
+            streamName,
             _config.LiveAuthKey);
-        var volume = _profile.LiveVolume;
-        var muted = _liveMuted;
-
-        // 放到串行后台队列执行：先清空 _runningLiveSeq 并停旧流，再更新 _runningLiveSeq 启动新流，杜绝旧流尾回调冲掉新流状态
-        EnqueueLiveOp(() =>
-        {
-            if (Volatile.Read(ref _liveSessionSeq) != liveSeq) return;
-            Volatile.Write(ref _runningLiveSeq, 0);
-            _livePlayer.Stop();
-            if (Volatile.Read(ref _liveSessionSeq) != liveSeq) return;
-            Volatile.Write(ref _runningLiveSeq, liveSeq);
-            _livePlayer.Start(playUrl, volume, muted);
-        });
+        _livePlayer.Start(playUrl, _profile.LiveVolume, _liveMuted);
         StateChanged?.Invoke();
     }
 
@@ -777,8 +770,7 @@ public sealed class RoomSessionController : IDisposable
         LiveState = LivePlayerState.Idle;
 
         _livePlayer.SetMuted(true);
-        // 卸载到后台线程执行 gua_rts_stop（内部 worker_.join()），防止停播/切主播/退房冻结 WinUI 窗口
-        EnqueueLiveOp(() => _livePlayer.Stop());
+        _livePlayer.Stop();
         StateChanged?.Invoke();
     }
 
@@ -986,7 +978,7 @@ public sealed class RoomSessionController : IDisposable
         if (!string.IsNullOrWhiteSpace(_watchingStream) &&
             !string.Equals(_watchingStream, selfLive, StringComparison.Ordinal))
         {
-            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var nowMs = Environment.TickCount64;
             var inReconnectGrace = ConnectionState != VoiceConnectionState.Connected || nowMs < _liveReconcileGraceUntilMs;
             if (inReconnectGrace)
             {
@@ -1029,6 +1021,10 @@ public sealed class RoomSessionController : IDisposable
                     _voiceRetryAttempt = 0;
                     ConnectionState = VoiceConnectionState.Connected;
                     StatusHint = null;
+                    if (_deafened)
+                    {
+                        _voice.SetDeafened(true);
+                    }
                     _syncEngine?.SendPresenceHeartbeat();
                     StateChanged?.Invoke();
                     break;
@@ -1267,21 +1263,6 @@ public sealed class RoomSessionController : IDisposable
         }
     }
 
-    private void EnqueueLiveOp(Action work) => _ = EnqueueLiveOpAsync(work);
-
-    private Task EnqueueLiveOpAsync(Action work)
-    {
-        lock (_liveQueueGate)
-        {
-            if (_disposed) return Task.CompletedTask;
-            _liveOpTail = _liveOpTail.ContinueWith(_ =>
-            {
-                try { work(); } catch { /* ignore background live op errors */ }
-            }, TaskScheduler.Default);
-            return _liveOpTail;
-        }
-    }
-
     private static async Task WithTimeoutAsync(Task task, TimeSpan timeout)
     {
         if (task.IsCompleted)
@@ -1345,10 +1326,10 @@ public sealed class RoomSessionController : IDisposable
 
         DisposeVoiceSyncComponents();
 
-        // NativeLiveStreamPlayer / NativeVoiceEngine 的 Dispose 已采用有界写锁与后台兜底，不会无限挂起关窗 UI 线程
         _livePlayer.SetMuted(true);
         _livePlayer.Dispose();
         _voice.Dispose();
+        _oss.Dispose();
 
         // 等待已排队的配置写入并刷出挂起的防抖音量配置
         Task profileTail;

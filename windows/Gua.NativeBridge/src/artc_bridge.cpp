@@ -10,10 +10,6 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 #if GUA_HAS_ARTC_SDK
 #include "rtc/engine_interface.h"
 #include "rtc/engine_device_manager.h"
@@ -125,7 +121,13 @@ public:
         }
     }
 
-    int32_t Join(const char* token, const char* channel, const char* uid, const char* name, bool mic_enabled) {
+    int32_t Join(
+        const char* token,
+        const char* channel,
+        const char* uid,
+        const char* name,
+        bool mic_enabled,
+        bool initial_deafened) {
         AliRTCSdk::AliEngine* engine = nullptr;
         int32_t volume = 100;
         const std::string tok(token ? token : "");
@@ -135,16 +137,15 @@ public:
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (destroyed_.load() || !engine_) return -1;
-            // 每次进房重置闭耳状态，避免上一房间闭耳后退房导致新房间无声
-            deafened_ = false;
+            deafened_ = initial_deafened;
             volume = last_volume_;
             engine = engine_;
             ++active_calls_;
         }
         ActiveCallGuard guard(this);
-        // 释放 mu_ 后再调用 SDK 接口，避免同步回调重入 Leave() 时自死锁
-        engine->MuteAllRemoteAudio(false);
-        engine->SetPlayoutVolume(volume);
+        // 释放 mu_ 后再调用 SDK 接口，避免同步回调重入或阻塞其他控制/发包操作
+        engine->MuteAllRemoteAudio(initial_deafened);
+        engine->SetPlayoutVolume(initial_deafened ? 0 : volume);
         // 进房前保持推音频流开启，闭麦仅通过 MuteLocalMic(true) 推静音帧以维持 DataChannel 活跃
         engine->PublishLocalAudioStream(true);
         engine->MuteLocalMic(!mic_enabled, AliRTCSdk::AliEngineMuteLocalAudioModeDefault);
@@ -167,42 +168,77 @@ public:
     }
 
     int32_t MuteLocalMic(bool muted) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (destroyed_.load() || !engine_) return -1;
-        return engine_->MuteLocalMic(muted, AliRTCSdk::AliEngineMuteLocalAudioModeDefault);
+        AliRTCSdk::AliEngine* engine = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (destroyed_.load() || !engine_) return -1;
+            engine = engine_;
+            ++active_calls_;
+        }
+        ActiveCallGuard guard(this);
+        return engine->MuteLocalMic(muted, AliRTCSdk::AliEngineMuteLocalAudioModeDefault);
     }
 
     int32_t SetDeafened(bool deafened) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (destroyed_.load() || !engine_) return -1;
-        deafened_ = deafened;
-        engine_->MuteAllRemoteAudio(deafened);
-        return engine_->SetPlayoutVolume(deafened ? 0 : last_volume_);
+        AliRTCSdk::AliEngine* engine = nullptr;
+        int32_t volume = 100;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (destroyed_.load() || !engine_) return -1;
+            deafened_ = deafened;
+            volume = last_volume_;
+            engine = engine_;
+            ++active_calls_;
+        }
+        ActiveCallGuard guard(this);
+        engine->MuteAllRemoteAudio(deafened);
+        return engine->SetPlayoutVolume(deafened ? 0 : volume);
     }
 
     int32_t SetPlayoutVolume(int32_t volume_percent) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (destroyed_.load() || !engine_) return -1;
-        last_volume_ = std::clamp(volume_percent, 0, 200);
-        if (deafened_) return 0;
-        return engine_->SetPlayoutVolume(last_volume_);
+        AliRTCSdk::AliEngine* engine = nullptr;
+        int32_t volume = 100;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (destroyed_.load() || !engine_) return -1;
+            last_volume_ = std::clamp(volume_percent, 0, 200);
+            if (deafened_) return 0;
+            volume = last_volume_;
+            engine = engine_;
+            ++active_calls_;
+        }
+        ActiveCallGuard guard(this);
+        return engine->SetPlayoutVolume(volume);
     }
 
     int32_t SendDataChannel(const uint8_t* data, int32_t length) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (destroyed_.load() || !engine_ || !data || length <= 0) return -1;
+        if (!data || length <= 0) return -1;
+        AliRTCSdk::AliEngine* engine = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (destroyed_.load() || !engine_) return -1;
+            engine = engine_;
+            ++active_calls_;
+        }
+        ActiveCallGuard guard(this);
         AliRTCSdk::AliEngineDataChannelMsg msg{};
         msg.type = AliRTCSdk::AliEngineDataChannelCustom;
         msg.data = const_cast<uint8_t*>(data);
         msg.dataLen = length;
-        return engine_->SendDataChannelMessage(msg);
+        return engine->SendDataChannelMessage(msg);
     }
 
     std::string GetDevicesJson(bool is_recording) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!audio_mgr_) return "[]";
+        AliRTCSdk::IAliEngineAudioDeviceManager* audio_mgr = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (destroyed_.load() || !audio_mgr_) return "[]";
+            audio_mgr = audio_mgr_;
+            ++active_calls_;
+        }
+        ActiveCallGuard guard(this);
         AliRTCSdk::AliEngineDeviceInfoList* list =
-            is_recording ? audio_mgr_->GetAudioCaptureList() : audio_mgr_->GetAudioPlayerList();
+            is_recording ? audio_mgr->GetAudioCaptureList() : audio_mgr->GetAudioPlayerList();
         if (!list) return "[]";
 
         std::ostringstream oss;
@@ -222,18 +258,32 @@ public:
     }
 
     std::string GetCurrentDeviceId(bool is_recording) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!audio_mgr_) return "";
-        auto s = is_recording ? audio_mgr_->GetCurrentAudioCaptureID() : audio_mgr_->GetCurrentAudioPlayerID();
+        AliRTCSdk::IAliEngineAudioDeviceManager* audio_mgr = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (destroyed_.load() || !audio_mgr_) return "";
+            audio_mgr = audio_mgr_;
+            ++active_calls_;
+        }
+        ActiveCallGuard guard(this);
+        auto s = is_recording ? audio_mgr->GetCurrentAudioCaptureID() : audio_mgr->GetCurrentAudioPlayerID();
         return s.c_str() ? std::string(s.c_str()) : std::string();
     }
 
     int32_t SetCurrentDeviceId(bool is_recording, const char* device_id) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!audio_mgr_ || !device_id) return -1;
+        if (!device_id) return -1;
+        const std::string target_id(device_id);
+        AliRTCSdk::IAliEngineAudioDeviceManager* audio_mgr = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (destroyed_.load() || !audio_mgr_) return -1;
+            audio_mgr = audio_mgr_;
+            ++active_calls_;
+        }
+        ActiveCallGuard guard(this);
         return is_recording
-            ? audio_mgr_->SetCurrentAudioCaptureID(device_id)
-            : audio_mgr_->SetCurrentAudioPlayerID(device_id);
+            ? audio_mgr->SetCurrentAudioCaptureID(target_id.c_str())
+            : audio_mgr->SetCurrentAudioPlayerID(target_id.c_str());
     }
 
     // AliEngineEventListener overrides
@@ -368,23 +418,6 @@ GUA_API int32_t GUA_CALL gua_bridge_get_capabilities(void) {
 #if GUA_HAS_ARTC_SDK
     caps |= GUA_CAP_ARTC;
 #endif
-#ifdef _WIN32
-    HMODULE rts = GetModuleHandleW(L"RtsSDK.dll");
-    bool loaded_here = false;
-    if (!rts) {
-        rts = LoadLibraryW(L"RtsSDK.dll");
-        loaded_here = (rts != nullptr);
-    }
-    if (rts && GetProcAddress(rts, "get_rts_funcs") != nullptr) {
-        caps |= GUA_CAP_RTS;
-    }
-    if (loaded_here && rts) {
-        FreeLibrary(rts);
-    }
-#endif
-#if GUA_HAS_FFMPEG
-    caps |= GUA_CAP_FFMPEG;
-#endif
     return caps;
 }
 
@@ -404,15 +437,17 @@ GUA_API int32_t GUA_CALL gua_artc_join_channel(
     const char* channel_id,
     const char* user_id,
     const char* user_name,
-    int32_t mic_enabled) {
+    int32_t mic_enabled,
+    int32_t initial_deafened) {
     auto* ctx = static_cast<GuaArtcContext*>(handle);
     if (!ctx) return -1;
 #if GUA_HAS_ARTC_SDK
-    return ctx->Join(base64_token, channel_id, user_id, user_name, mic_enabled != 0);
+    return ctx->Join(base64_token, channel_id, user_id, user_name, mic_enabled != 0, initial_deafened != 0);
 #else
     (void)base64_token;
     (void)user_name;
     (void)mic_enabled;
+    (void)initial_deafened;
     if (ctx->callbacks.on_join_result) {
         ctx->callbacks.on_join_result(ctx->callbacks.user_data, -1001, channel_id ? channel_id : "", user_id ? user_id : "");
     }

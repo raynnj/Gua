@@ -20,10 +20,11 @@ public sealed class DataChannelSender : IDisposable
     public const int MaxPacketsPerSecond = 30;
     public const int MaxQueueDepthPerPriority = 256;
     public const int FailureBackoffMs = 200;
+    public const int MaxSendRetries = 3;
     private const int NormalDrainIntervalMs = 40;
     private const int MinRateLimitRetryMs = 10;
 
-    private sealed record QueuedItem(string Kind, SendPriority Priority, byte[] Bytes);
+    private sealed record QueuedItem(string Kind, SendPriority Priority, byte[] Bytes, int Attempts = 0);
     private readonly record struct SentRecord(long TimestampMs, int Bytes);
 
     private readonly IPacketCodec _codec;
@@ -240,13 +241,21 @@ public sealed class DataChannelSender : IDisposable
                     {
                         transportFailed = true;
                         nextDelayMs = FailureBackoffMs;
-                        // 仅在会话未被 Stop/Dispose 且代际号匹配时放回队首，防止退房后残留旧包
-                        if (!_disposed && !_stopped && _generation == generation && (!wasRunning || _running))
+                        // presence 失败直接丢弃（3 秒后自动发最新心跳，避免旧心跳反超新心跳）；
+                        // chat 仅在未达重试上限且会话代际匹配时放回队首，避免单包异常永久卡死队头
+                        var isPresence = string.Equals(next.Kind, PacketKinds.Presence, StringComparison.Ordinal);
+                        var nextAttempts = next.Attempts + 1;
+                        if (!isPresence &&
+                            nextAttempts < MaxSendRetries &&
+                            !_disposed &&
+                            !_stopped &&
+                            _generation == generation &&
+                            (!wasRunning || _running))
                         {
                             var q = _queues[(int)next.Priority];
                             if (q.Count < MaxQueueDepthPerPriority)
                             {
-                                q.Insert(0, next);
+                                q.Insert(0, next with { Attempts = nextAttempts });
                             }
                         }
                         break;

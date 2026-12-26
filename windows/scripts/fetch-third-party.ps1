@@ -1,7 +1,6 @@
 param(
     [string]$ArtcSdkUrl = $env:GUA_WIN_ARTC_SDK_URL,
-    [string]$RtsSdkUrl = $env:GUA_WIN_RTS_SDK_URL,
-    [string]$FfmpegSdkUrl = $env:GUA_WIN_FFMPEG_SDK_URL
+    [string]$RtsWebSdkUrl = $env:GUA_WIN_RTS_WEB_SDK_URL
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,17 +8,16 @@ $Root = Resolve-Path (Join-Path $PSScriptRoot "..")
 $ThirdParty = Join-Path $Root "third_party"
 New-Item -ItemType Directory -Force -Path $ThirdParty | Out-Null
 
-# 1. 阿里云官方直链默认地址（均可匿名直下，无需登录；也可通过环境变量覆盖版本）
+# 1. 阿里云官方 Windows ARTC SDK（匿名直下，也可通过环境变量覆盖版本）
 if ([string]::IsNullOrWhiteSpace($ArtcSdkUrl)) {
     $ArtcSdkUrl = "https://alivc-demo-cms.alicdn.com/versionProduct/sdk/rtc/windows/AliVCSDK_ARTC-7.6.0.zip"
 }
-if ([string]::IsNullOrWhiteSpace($RtsSdkUrl)) {
-    $RtsSdkUrl = "https://alivc-demo-cms.alicdn.com/versionProduct/sourceCode/rts/2.5.0/Windows_rts_sdk_version2.5.0_date22.0901.zip"
-}
-# 2. 仅需 FFmpeg 共享开发库（avcodec/avutil/swscale/swresample 的头文件、.lib 与 .dll），无需打包 ffmpeg.exe
-$FfmpegFallbackUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip"
-if ([string]::IsNullOrWhiteSpace($FfmpegSdkUrl)) {
-    $FfmpegSdkUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip"
+
+# 2. 阿里云 RTS 2.0 Web SDK（与 macOS 端同版本，供 WinUI 3 内置 WebView2 离线拉流）
+$RtsWebSdkVersion = "2.15.0"
+$RtsWebSdkFallbackUrl = "https://unpkg.com/aliyun-rts-sdk@${RtsWebSdkVersion}/dist/aliyun-rts-sdk.js"
+if ([string]::IsNullOrWhiteSpace($RtsWebSdkUrl)) {
+    $RtsWebSdkUrl = "https://g.alicdn.com/apsara-media-box/imp-web-rts-sdk/${RtsWebSdkVersion}/aliyun-rts-sdk.js"
 }
 
 function Fetch-And-Extract([string]$Name, [string]$Url, [string]$DestDir, [string]$FallbackUrl = "") {
@@ -62,17 +60,34 @@ function Fetch-And-Extract([string]$Name, [string]$Url, [string]$DestDir, [strin
     Write-Host "[$Name] Ready at $DestDir"
 }
 
-Fetch-And-Extract -Name "ffmpeg" -Url $FfmpegSdkUrl -DestDir (Join-Path $ThirdParty "ffmpeg") -FallbackUrl $FfmpegFallbackUrl
-Fetch-And-Extract -Name "artc"   -Url $ArtcSdkUrl   -DestDir (Join-Path $ThirdParty "artc")
-Fetch-And-Extract -Name "rts"    -Url $RtsSdkUrl    -DestDir (Join-Path $ThirdParty "rts")
+function Fetch-Single-File([string]$Name, [string]$Url, [string]$DestFile, [string]$FallbackUrl = "", [int]$MinBytes = 50000) {
+    $destDir = Split-Path -Parent $DestFile
+    New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+    if (Test-Path $DestFile) { Remove-Item -Force $DestFile }
 
-# 清理不需要的 CLI 可执行文件、32 位库与调试符号，仅保留 x64 运行与编译所需文件
-$ffmpegBin = Join-Path $ThirdParty "ffmpeg\bin"
-if (Test-Path $ffmpegBin) {
-    Get-ChildItem -Path $ffmpegBin -Filter "*.exe" | Remove-Item -Force -ErrorAction SilentlyContinue
+    Write-Host "[$Name] Downloading $Url ..."
+    try {
+        Invoke-WebRequest -Uri $Url -OutFile $DestFile -UseBasicParsing
+    } catch {
+        if (-not [string]::IsNullOrWhiteSpace($FallbackUrl) -and $FallbackUrl -ne $Url) {
+            Write-Warning "[$Name] Primary URL failed ($($_.Exception.Message)), trying fallback $FallbackUrl ..."
+            Invoke-WebRequest -Uri $FallbackUrl -OutFile $DestFile -UseBasicParsing
+        } else {
+            throw
+        }
+    }
+
+    $size = (Get-Item $DestFile).Length
+    if ($size -lt $MinBytes) {
+        throw "[$Name] Downloaded file looks too small ($size bytes): $DestFile"
+    }
+    Write-Host "[$Name] Ready at $DestFile ($size bytes)"
 }
+
+Fetch-And-Extract -Name "artc" -Url $ArtcSdkUrl -DestDir (Join-Path $ThirdParty "artc")
+Fetch-Single-File -Name "rts-web" -Url $RtsWebSdkUrl -DestFile (Join-Path $ThirdParty "rts-web\aliyun-rts-sdk.js") -FallbackUrl $RtsWebSdkFallbackUrl
+
+# 清理不需要的 32 位库与调试符号，仅保留 x64 运行与编译所需文件
 $artcX86 = Join-Path $ThirdParty "artc\x86"
 if (Test-Path $artcX86) { Remove-Item -Recurse -Force $artcX86 -ErrorAction SilentlyContinue }
-$rtsX86 = Join-Path $ThirdParty "rts\lib\i386"
-if (Test-Path $rtsX86) { Remove-Item -Recurse -Force $rtsX86 -ErrorAction SilentlyContinue }
 Get-ChildItem -Path $ThirdParty -Recurse -Filter "*.pdb" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue

@@ -19,13 +19,21 @@ using Windows.Storage.Pickers;
 using Windows.System;
 using Windows.UI;
 using Windows.UI.Core;
-using WinRT;
 using WinRT.Interop;
 
 namespace Gua.App.Views;
 
 public sealed partial class RoomView : UserControl
 {
+    private readonly SolidColorBrush _micMutedBgBrush = new(Color.FromArgb(48, 0xEF, 0x44, 0x44));
+    private readonly SolidColorBrush _micActiveBgBrush = new(Color.FromArgb(48, 0x22, 0xC5, 0x5E));
+    private readonly SolidColorBrush _micMutedFgBrush = new(Color.FromArgb(255, 0xF8, 0x71, 0x71));
+    private readonly SolidColorBrush _micActiveFgBrush = new(Color.FromArgb(255, 0x4A, 0xDE, 0x80));
+    private readonly SolidColorBrush _deafenOnBgBrush = new(Color.FromArgb(56, 0xEF, 0x44, 0x44));
+    private readonly SolidColorBrush _deafenOffBgBrush = new(Color.FromArgb(255, 0x1C, 0x20, 0x30));
+    private readonly SolidColorBrush _deafenOnFgBrush = new(Color.FromArgb(255, 0xF8, 0x71, 0x71));
+    private readonly SolidColorBrush _deafenOffFgBrush = new(Color.FromArgb(255, 0xE2, 0xE8, 0xF0));
+
     private readonly RoomSessionController _controller;
     private readonly nint _hwnd;
     private readonly Action _onLeaveRoom;
@@ -44,13 +52,13 @@ public sealed partial class RoomView : UserControl
     private int _sendErrorSeq;
     private int _audioMenuRequestSeq;
     private int _renderedMessageCount;
-    private int _videoWidth = 1280;
-    private int _videoHeight = 720;
-    private bool _wasWatching;
     private readonly List<MemberRailEntry> _voiceRailEntries = [];
     private readonly List<MemberRailEntry> _fullscreenHostEntries = [];
     private readonly List<(MediaPlayerElement Element, MediaSource Source)> _chatVideoPlayers = [];
     private readonly List<Storyboard> _activeDanmakuStoryboards = [];
+    private readonly Dictionary<string, BitmapImage?> _emojiBitmapCache = new(StringComparer.Ordinal);
+
+    public WebView2 LiveWebViewControl => LiveWebView;
 
     private sealed class MemberRailEntry
     {
@@ -82,7 +90,6 @@ public sealed partial class RoomView : UserControl
         _controller.Messages.CollectionChanged += OnMessagesCollectionChanged;
         _controller.DanmakuArrived += OnDanmakuArrived;
         _controller.UploadProgressChanged += OnUploadProgressChanged;
-        _controller.LiveVideoSizeChanged += OnLiveVideoSizeChanged;
 
         Loaded += OnLoaded;
         PreviewKeyDown += OnRoomPreviewKeyDown;
@@ -122,51 +129,24 @@ public sealed partial class RoomView : UserControl
         _chatVideoPlayers.Clear();
     }
 
-    private void OnLiveVideoSizeChanged(int width, int height)
+    private BitmapImage? TryGetEmojiBitmap(string code)
     {
-        if (width > 0 && height > 0)
+        if (_emojiBitmapCache.TryGetValue(code, out var cached))
         {
-            _videoWidth = width;
-            _videoHeight = height;
-            UpdateLivePanelLayout();
-            // 遵守 WinUI 3 SwapChainPanel 要求：ResizeBuffers 后必须在 UI 线程重新绑定 SetSwapChain
-            AttachSwapChainPanel();
+            return cached;
         }
-    }
-
-    private void UpdateLivePanelLayout()
-    {
-        var stageW = LiveStageContainer.ActualWidth;
-        var stageH = LiveStageContainer.ActualHeight;
-        if (stageW < 2 || stageH < 2)
+        var path = _controller.Assets.GetEmojiFilePath(code);
+        BitmapImage? bitmap = null;
+        if (!string.IsNullOrEmpty(path) && File.Exists(path))
         {
-            stageW = 640;
-            stageH = 360;
+            bitmap = new BitmapImage(new Uri(path));
         }
-
-        var vw = Math.Max(2, _videoWidth);
-        var vh = Math.Max(2, _videoHeight);
-        var scale = Math.Min(stageW / vw, stageH / vh);
-        var fitW = Math.Max(2.0, Math.Round(vw * scale));
-        var fitH = Math.Max(2.0, Math.Round(vh * scale));
-
-        if (Math.Abs(LiveSwapChainPanel.Width - fitW) > 0.5)
-        {
-            LiveSwapChainPanel.Width = fitW;
-        }
-        if (Math.Abs(LiveSwapChainPanel.Height - fitH) > 0.5)
-        {
-            LiveSwapChainPanel.Height = fitH;
-        }
-
-        // 传入逻辑 DIP 尺寸（fitW, fitH），不叠加 CompositionScale，避免高 DPI 下二次放大裁切
-        _controller.ResizeLiveSurface((int)fitW, (int)fitH);
+        _emojiBitmapCache[code] = bitmap;
+        return bitmap;
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        AttachSwapChainPanel();
-        UpdateLivePanelLayout();
         UpdateLeavingState(_controller.LifecycleState);
         RefreshUi();
     }
@@ -174,7 +154,6 @@ public sealed partial class RoomView : UserControl
     public void OnRoomEntered()
     {
         _isFullscreen = false;
-        _wasWatching = false;
         FullscreenDanmakuErrorBanner.Visibility = Visibility.Collapsed;
         SendErrorBanner.Visibility = Visibility.Collapsed;
         ClearDanmaku();
@@ -182,8 +161,6 @@ public sealed partial class RoomView : UserControl
         {
             RebuildAllMessages();
         }
-        AttachSwapChainPanel();
-        UpdateLivePanelLayout();
         UpdateLeavingState(_controller.LifecycleState);
         RefreshUi();
     }
@@ -194,7 +171,6 @@ public sealed partial class RoomView : UserControl
         {
             SetFullscreenMode(false);
         }
-        _wasWatching = false;
         FullscreenDanmakuErrorBanner.Visibility = Visibility.Collapsed;
         SendErrorBanner.Visibility = Visibility.Collapsed;
         ReleaseChatVideoPlayers();
@@ -218,23 +194,6 @@ public sealed partial class RoomView : UserControl
         MessageInputBox.IsEnabled = interactive;
         EmojiButton.IsEnabled = interactive;
         SendButton.IsEnabled = interactive;
-    }
-
-    private void AttachSwapChainPanel()
-    {
-        try
-        {
-            var unk = MarshalInterface<SwapChainPanel>.FromManaged(LiveSwapChainPanel);
-            _controller.AttachLiveSurface(unk);
-            if (unk != nint.Zero)
-            {
-                System.Runtime.InteropServices.Marshal.Release(unk);
-            }
-        }
-        catch
-        {
-            // ignore if surface not ready yet
-        }
     }
 
     private async void OnEmojiFlyoutOpening(object? sender, object e)
@@ -266,11 +225,14 @@ public sealed partial class RoomView : UserControl
             // 遵守 AGENTS.md：纯动图表情网格，不在表情后添加文字说明
             foreach (var (code, path) in available)
             {
+                var bmp = _emojiBitmapCache.TryGetValue(code, out var existing) && existing is not null
+                    ? existing
+                    : (_emojiBitmapCache[code] = new BitmapImage(new Uri(path)));
                 var img = new Image
                 {
                     Width = 34,
                     Height = 34,
-                    Source = new BitmapImage(new Uri(path)),
+                    Source = bmp,
                 };
                 var btn = new Button
                 {
@@ -336,21 +298,13 @@ public sealed partial class RoomView : UserControl
 
         // 麦克风与闭耳状态
         MicIcon.Glyph = _controller.MicMuted ? "\uF781" : "\uE720";
-        MicButton.Background = new SolidColorBrush(_controller.MicMuted
-            ? Color.FromArgb(48, 0xEF, 0x44, 0x44)
-            : Color.FromArgb(48, 0x22, 0xC5, 0x5E));
-        MicIcon.Foreground = new SolidColorBrush(_controller.MicMuted
-            ? Color.FromArgb(255, 0xF8, 0x71, 0x71)
-            : Color.FromArgb(255, 0x4A, 0xDE, 0x80));
+        MicButton.Background = _controller.MicMuted ? _micMutedBgBrush : _micActiveBgBrush;
+        MicIcon.Foreground = _controller.MicMuted ? _micMutedFgBrush : _micActiveFgBrush;
         FullscreenMicIcon.Glyph = MicIcon.Glyph;
 
         DeafenIcon.Glyph = _controller.Deafened ? "\uE74F" : "\uE7F6";
-        DeafenButton.Background = new SolidColorBrush(_controller.Deafened
-            ? Color.FromArgb(56, 0xEF, 0x44, 0x44)
-            : Color.FromArgb(255, 0x1C, 0x20, 0x30));
-        DeafenIcon.Foreground = new SolidColorBrush(_controller.Deafened
-            ? Color.FromArgb(255, 0xF8, 0x71, 0x71)
-            : Color.FromArgb(255, 0xE2, 0xE8, 0xF0));
+        DeafenButton.Background = _controller.Deafened ? _deafenOnBgBrush : _deafenOffBgBrush;
+        DeafenIcon.Foreground = _controller.Deafened ? _deafenOnFgBrush : _deafenOffFgBrush;
 
         BroadcastMenuItem.Text = _controller.IsBroadcastingLive ? "直播设置（直播中）" : "开播";
         PlusBroadcastDot.Visibility = _controller.IsBroadcastingLive ? Visibility.Visible : Visibility.Collapsed;
@@ -358,25 +312,15 @@ public sealed partial class RoomView : UserControl
         // 直播看播区
         var isWatching = !string.IsNullOrWhiteSpace(_controller.WatchingStream);
         LiveStageContainer.Visibility = isWatching ? Visibility.Visible : Visibility.Collapsed;
-        if (isWatching && !_wasWatching)
+        if (!isWatching && _isFullscreen)
         {
-            _wasWatching = true;
-            UpdateLivePanelLayout();
-            AttachSwapChainPanel();
-        }
-        else if (!isWatching)
-        {
-            _wasWatching = false;
-            if (_isFullscreen)
-            {
-                SetFullscreenMode(false);
-            }
+            SetFullscreenMode(false);
         }
 
         LiveHostNameText.Text = _controller.GetWatchingHostName() ?? string.Empty;
         LiveMuteIcon.Glyph = _controller.LiveMuted ? "\uE74F" : "\uE767";
 
-        LiveOverlayMessage.Visibility = _controller.LiveState switch
+        LiveOverlayPanel.Visibility = _controller.LiveState switch
         {
             LivePlayerState.Connecting => Visibility.Visible,
             LivePlayerState.Reconnecting => Visibility.Visible,
@@ -390,6 +334,9 @@ public sealed partial class RoomView : UserControl
             LivePlayerState.Error => _controller.LiveErrorMessage ?? "暂时无法连接画面",
             _ => string.Empty,
         };
+        LiveRetryButton.Visibility = _controller.LiveState == LivePlayerState.Error
+            ? Visibility.Visible
+            : Visibility.Collapsed;
 
         // 双轨独立音量滑块同步（静音时直播滑块显示为 0%）
         _updatingSliders = true;
@@ -676,15 +623,15 @@ public sealed partial class RoomView : UserControl
         var singleCode = MessageValidator.ExtractSingleEmojiCode(text);
         if (!string.IsNullOrEmpty(singleCode))
         {
-            var emojiPath = _controller.Assets.GetEmojiFilePath(singleCode);
-            if (!string.IsNullOrEmpty(emojiPath) && File.Exists(emojiPath))
+            var singleBitmap = TryGetEmojiBitmap(singleCode);
+            if (singleBitmap is not null)
             {
                 return new Image
                 {
                     Width = 56,
                     Height = 56,
                     HorizontalAlignment = HorizontalAlignment.Left,
-                    Source = new BitmapImage(new Uri(emojiPath)),
+                    Source = singleBitmap,
                 };
             }
         }
@@ -706,8 +653,8 @@ public sealed partial class RoomView : UserControl
                     para.Inlines.Add(new Run { Text = p.Value });
                     break;
                 case EmojiSegment e:
-                    var emojiPath = _controller.Assets.GetEmojiFilePath(e.Code);
-                    if (!string.IsNullOrEmpty(emojiPath) && File.Exists(emojiPath))
+                    var emojiBitmap = TryGetEmojiBitmap(e.Code);
+                    if (emojiBitmap is not null)
                     {
                         para.Inlines.Add(new InlineUIContainer
                         {
@@ -716,7 +663,7 @@ public sealed partial class RoomView : UserControl
                                 Width = 22,
                                 Height = 22,
                                 Margin = new Thickness(1, 0, 1, -4),
-                                Source = new BitmapImage(new Uri(emojiPath)),
+                                Source = emojiBitmap,
                             },
                         });
                     }
@@ -766,7 +713,9 @@ public sealed partial class RoomView : UserControl
             {
                 try
                 {
-                    await ShowImageLightboxAsync(resolvedUrl, file.FileName);
+                    // 点击时实时生成新鲜预签名链接，避免在房内停留超 1 小时后打开 403 过期
+                    var freshUrl = _controller.ResolveMediaUrl(file.Url);
+                    await ShowImageLightboxAsync(freshUrl, file.FileName);
                 }
                 catch
                 {
@@ -833,7 +782,8 @@ public sealed partial class RoomView : UserControl
         {
             try
             {
-                Process.Start(new ProcessStartInfo(resolvedUrl) { UseShellExecute = true });
+                var freshUrl = _controller.ResolveMediaUrl(file.Url);
+                Process.Start(new ProcessStartInfo(freshUrl) { UseShellExecute = true });
             }
             catch
             {
@@ -922,8 +872,8 @@ public sealed partial class RoomView : UserControl
                     para.Inlines.Add(new Run { Text = p.Value });
                     break;
                 case EmojiSegment e:
-                    var emojiPath = _controller.Assets.GetEmojiFilePath(e.Code);
-                    if (!string.IsNullOrEmpty(emojiPath) && File.Exists(emojiPath))
+                    var emojiBitmap = TryGetEmojiBitmap(e.Code);
+                    if (emojiBitmap is not null)
                     {
                         para.Inlines.Add(new InlineUIContainer
                         {
@@ -932,7 +882,7 @@ public sealed partial class RoomView : UserControl
                                 Width = 20,
                                 Height = 20,
                                 Margin = new Thickness(1, 0, 1, -4),
-                                Source = new BitmapImage(new Uri(emojiPath)),
+                                Source = emojiBitmap,
                             },
                         });
                     }
@@ -1125,6 +1075,7 @@ public sealed partial class RoomView : UserControl
     private void OnToggleMicClick(object sender, RoutedEventArgs e) => _controller.ToggleMic();
     private void OnToggleDeafenClick(object sender, RoutedEventArgs e) => _controller.ToggleDeafen();
     private void OnStopWatchingClick(object sender, RoutedEventArgs e) => _controller.StopWatchingLive();
+    private void OnRetryLiveClick(object sender, RoutedEventArgs e) => _controller.RetryWatchingLive();
     private void OnToggleLiveMuteClick(object sender, RoutedEventArgs e) => _controller.ToggleLiveMuted();
     private void OnCancelUploadClick(object sender, RoutedEventArgs e) => _controller.CancelUpload();
 
@@ -1194,24 +1145,6 @@ public sealed partial class RoomView : UserControl
         FullscreenIcon.Glyph = fullscreen ? "\uE73F" : "\uE740";
 
         RenderVoiceRail();
-        UpdateLivePanelLayout();
-    }
-
-    private void OnLiveStageSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        UpdateLivePanelLayout();
-    }
-
-    private void OnLivePanelSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        var dipW = (int)Math.Max(2, Math.Round(e.NewSize.Width));
-        var dipH = (int)Math.Max(2, Math.Round(e.NewSize.Height));
-        _controller.ResizeLiveSurface(dipW, dipH);
-    }
-
-    private void OnLivePanelCompositionScaleChanged(SwapChainPanel sender, object args)
-    {
-        UpdateLivePanelLayout();
     }
 
     private void OnLiveVolumeChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
@@ -1400,8 +1333,8 @@ public sealed partial class RoomView : UserControl
                 var props = await file.Properties.GetVideoPropertiesAsync();
                 int? w = props.Width > 0 ? (int)props.Width : null;
                 int? h = props.Height > 0 ? (int)props.Height : null;
-                int? durMs = props.Duration.TotalMilliseconds > 0
-                    ? (int)Math.Round(props.Duration.TotalMilliseconds)
+                long? durMs = props.Duration.TotalMilliseconds > 0
+                    ? (long)Math.Round(props.Duration.TotalMilliseconds)
                     : null;
                 if (w is not null || h is not null || durMs is not null)
                 {

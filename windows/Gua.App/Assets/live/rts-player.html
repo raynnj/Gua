@@ -1,0 +1,240 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #05070b;
+      overflow: hidden;
+      user-select: none;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #05070b;
+      display: block;
+    }
+  </style>
+  <script src="./aliyun-rts-sdk.js"></script>
+</head>
+<body>
+  <video id="v" autoplay playsinline></video>
+  <script>
+    (function () {
+      const FALLBACK_CDN_URL = 'https://g.alicdn.com/apsara-media-box/imp-web-rts-sdk/2.15.0/aliyun-rts-sdk.js';
+      const CONNECT_TIMEOUT_MS = 15000;
+
+      const videoEl = document.getElementById('v');
+      let client = null;
+      let playSeq = 0;
+      let currentVolume = 0.7;
+      let currentMuted = false;
+      let hasPlayingFrame = false;
+      let connectTimer = null;
+      let sdkLoadPromise = null;
+
+      function postHost(payload) {
+        try {
+          if (window.chrome && window.chrome.webview) {
+            window.chrome.webview.postMessage(JSON.stringify(payload));
+          }
+        } catch (_) {}
+      }
+
+      function clearConnectTimer() {
+        if (connectTimer !== null) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+      }
+
+      function resolveSdk() {
+        if (window.AliRTS && typeof window.AliRTS.createClient === 'function') return window.AliRTS;
+        if (window.AliRTS && window.AliRTS.AliRTS && typeof window.AliRTS.AliRTS.createClient === 'function') return window.AliRTS.AliRTS;
+        return null;
+      }
+
+      function ensureSdkLoaded() {
+        const existing = resolveSdk();
+        if (existing) return Promise.resolve(existing);
+        if (sdkLoadPromise) return sdkLoadPromise;
+
+        sdkLoadPromise = new Promise(function (resolve) {
+          const script = document.createElement('script');
+          script.src = FALLBACK_CDN_URL;
+          script.async = true;
+          script.onload = function () {
+            resolve(resolveSdk());
+          };
+          script.onerror = function () {
+            sdkLoadPromise = null;
+            resolve(null);
+          };
+          document.head.appendChild(script);
+        });
+        return sdkLoadPromise;
+      }
+
+      function disposeClient(c) {
+        if (!c) return;
+        try { c.unsubscribe(); } catch (_) {}
+        try { c.dispose(); } catch (_) {}
+      }
+
+      function reportVideoSize() {
+        if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+          postHost({ type: 'size', width: videoEl.videoWidth, height: videoEl.videoHeight });
+        }
+      }
+
+      videoEl.addEventListener('loadedmetadata', reportVideoSize);
+      videoEl.addEventListener('resize', reportVideoSize);
+      videoEl.addEventListener('playing', function () {
+        if (!client) return;
+        hasPlayingFrame = true;
+        clearConnectTimer();
+        reportVideoSize();
+        postHost({ type: 'state', state: 'playing', message: '' });
+      });
+      videoEl.addEventListener('error', function () {
+        if (!client) return;
+        clearConnectTimer();
+        postHost({ type: 'state', state: 'error', message: '直播画面播放异常，请点击重试' });
+      });
+
+      function stopPlayback(notifyIdle) {
+        playSeq++;
+        hasPlayingFrame = false;
+        clearConnectTimer();
+        disposeClient(client);
+        client = null;
+        videoEl.srcObject = null;
+        if (notifyIdle) {
+          postHost({ type: 'state', state: 'idle', message: '' });
+        }
+      }
+
+      function setVolume(vol) {
+        currentVolume = Math.max(0, Math.min(1, Number(vol) || 0));
+        if (!currentMuted) {
+          videoEl.volume = currentVolume;
+        }
+      }
+
+      function setMuted(muted) {
+        currentMuted = Boolean(muted);
+        videoEl.muted = currentMuted;
+        videoEl.volume = currentMuted ? 0 : currentVolume;
+      }
+
+      async function startPlayback(url, vol, muted) {
+        stopPlayback(false);
+        const seq = ++playSeq;
+        currentVolume = Math.max(0, Math.min(1, Number(vol) || 0));
+        currentMuted = Boolean(muted);
+        videoEl.muted = currentMuted;
+        videoEl.volume = currentMuted ? 0 : currentVolume;
+
+        if (!url || typeof url !== 'string') {
+          postHost({ type: 'state', state: 'idle', message: '' });
+          return;
+        }
+
+        postHost({ type: 'state', state: 'connecting', message: '' });
+
+        const SDK = await ensureSdkLoaded();
+        if (playSeq !== seq) return;
+        if (!SDK) {
+          postHost({ type: 'state', state: 'error', message: '直播播放组件加载失败，请稍后重试' });
+          return;
+        }
+
+        const c = SDK.createClient();
+        client = c;
+
+        connectTimer = setTimeout(function () {
+          if (playSeq !== seq || client !== c || hasPlayingFrame) return;
+          stopPlayback(false);
+          postHost({ type: 'state', state: 'error', message: '未检测到直播流，请确认主播已开始推流' });
+        }, CONNECT_TIMEOUT_MS);
+
+        if (typeof c.on === 'function') {
+          c.on('onConnectStatusChange', function (ev) {
+            if (playSeq !== seq || client !== c) return;
+            const raw = ev && ev.status !== undefined ? String(ev.status).toLowerCase() : '';
+            if (raw === 'reconnecting') {
+              postHost({ type: 'state', state: 'reconnecting', message: '' });
+            } else if (raw === 'connected') {
+              if (hasPlayingFrame) {
+                postHost({ type: 'state', state: 'playing', message: '' });
+              }
+            } else if (raw === 'failed' || raw === 'disconnected') {
+              stopPlayback(false);
+              postHost({ type: 'state', state: 'error', message: '直播画面已断开，请点击重试' });
+            }
+          });
+          c.on('onError', function () {
+            if (playSeq !== seq || client !== c) return;
+            if (!hasPlayingFrame) {
+              stopPlayback(false);
+              postHost({ type: 'state', state: 'error', message: '暂时无法连接直播画面，请点击重试' });
+            }
+          });
+        }
+
+        try {
+          const remoteStream = await c.subscribe(url);
+          if (playSeq !== seq || client !== c) {
+            disposeClient(c);
+            return;
+          }
+          remoteStream.play(videoEl);
+          videoEl.muted = currentMuted;
+          videoEl.volume = currentMuted ? 0 : currentVolume;
+          const playPromise = videoEl.play();
+          if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch(function () {
+              // Autoplay fallback: retry muted or let user interact via mute button
+            });
+          }
+        } catch (_) {
+          if (playSeq === seq && client === c) {
+            stopPlayback(false);
+            postHost({ type: 'state', state: 'error', message: '暂时无法连接直播画面，请确认主播已开播' });
+          } else {
+            disposeClient(c);
+          }
+        }
+      }
+
+      if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.addEventListener('message', function (event) {
+          const msg = event && event.data ? event.data : null;
+          if (!msg || typeof msg.cmd !== 'string') return;
+          switch (msg.cmd) {
+            case 'play':
+              void startPlayback(msg.url, msg.volume, msg.muted);
+              break;
+            case 'stop':
+              stopPlayback(Boolean(msg.notifyIdle));
+              break;
+            case 'volume':
+              setVolume(msg.volume);
+              break;
+            case 'muted':
+              setMuted(msg.muted);
+              break;
+          }
+        });
+      }
+
+      postHost({ type: 'ready' });
+    })();
+  </script>
+</body>
+</html>

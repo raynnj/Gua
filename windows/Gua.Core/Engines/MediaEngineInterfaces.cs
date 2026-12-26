@@ -28,7 +28,7 @@ public interface IVoiceEngine : IDisposable
     bool IsNativeAvailable { get; }
 
     Task EnsureInitializedAsync() => Task.CompletedTask;
-    Task JoinRoomAsync(string appId, string appKey, string roomId, string userId, string userName, bool micEnabled);
+    Task JoinRoomAsync(string appId, string appKey, string roomId, string userId, string userName, bool micEnabled, bool initialDeafened = false);
     Task LeaveRoomAsync();
 
     void SetMicMuted(bool muted);
@@ -55,7 +55,7 @@ public enum LivePlayerState
 }
 
 /// <summary>
-/// 亚秒级 RTS 2.0 直播播放器抽象（Windows 原生由 Gua.NativeBridge 封装 RtsSDK + FFmpeg D3D11VA + WASAPI 实现）。
+/// 亚秒级直播播放器抽象（Windows 端由内置 Edge WebView2 + 阿里云 Web RTS SDK 实现，与 macOS 一致）。
 /// 支持独立软件音量调节，互不干扰语音音量。
 /// </summary>
 public interface ILiveStreamPlayer : IDisposable
@@ -66,8 +66,6 @@ public interface ILiveStreamPlayer : IDisposable
     bool IsNativeAvailable { get; }
 
     Task EnsureInitializedAsync() => Task.CompletedTask;
-    void AttachSwapChainPanel(nint swapChainPanelUnknown);
-    void ResizeSurface(int width, int height);
     void Start(string artcUrl, float volume, bool muted);
     void Stop();
     void SetVolume(float volume); // 0.0 .. 1.0

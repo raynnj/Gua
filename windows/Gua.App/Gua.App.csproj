@@ -37,9 +37,16 @@
     <ProjectReference Include="..\Gua.Core\Gua.Core.csproj" />
   </ItemGroup>
 
-  <!-- 打包应用图标与跨端共享头像（36 套 SVG）、自定义表情（68 套动图 WebP） -->
+  <!-- 打包应用图标、WebView2 直播页与跨端共享头像（36 套 SVG）、自定义表情（68 套动图 WebP） -->
   <ItemGroup>
     <Content Include="Assets\Gua.ico" Condition="Exists('Assets\Gua.ico')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\live\rts-player.html">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\third_party\rts-web\aliyun-rts-sdk.js" Condition="Exists('..\third_party\rts-web\aliyun-rts-sdk.js')">
+      <Link>Assets\live\aliyun-rts-sdk.js</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="..\..\shared\avatars\**\*">
@@ -52,9 +59,13 @@
     </Content>
   </ItemGroup>
 
-  <!-- 自动复制已构建的 Gua.NativeBridge.dll 及第三方运行库（仅 x64 DLL，不打包 ffmpeg.exe） -->
+  <!-- 自动复制已构建的 Gua.NativeBridge.dll 及阿里云 ARTC 语音运行库（仅 x64 DLL） -->
   <ItemGroup>
     <None Include="..\build\native\Release\Gua.NativeBridge.dll" Condition="Exists('..\build\native\Release\Gua.NativeBridge.dll')">
+      <Link>%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\build\native\Debug\Gua.NativeBridge.dll" Condition="!Exists('..\build\native\Release\Gua.NativeBridge.dll') And Exists('..\build\native\Debug\Gua.NativeBridge.dll')">
       <Link>%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
@@ -67,34 +78,6 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Include="..\third_party\artc\lib\*.dll" Condition="Exists('..\third_party\artc\lib')">
-      <Link>%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="..\third_party\rts\lib\x86_64\*.dll" Condition="Exists('..\third_party\rts\lib\x86_64')">
-      <Link>%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="..\third_party\rts\bin\*.dll" Condition="Exists('..\third_party\rts\bin')">
-      <Link>%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="..\third_party\rts\lib\*.dll" Condition="Exists('..\third_party\rts\lib')">
-      <Link>%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="..\third_party\ffmpeg\bin\avcodec-*.dll" Condition="Exists('..\third_party\ffmpeg\bin')">
-      <Link>%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="..\third_party\ffmpeg\bin\avutil-*.dll" Condition="Exists('..\third_party\ffmpeg\bin')">
-      <Link>%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="..\third_party\ffmpeg\bin\swscale-*.dll" Condition="Exists('..\third_party\ffmpeg\bin')">
-      <Link>%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="..\third_party\ffmpeg\bin\swresample-*.dll" Condition="Exists('..\third_party\ffmpeg\bin')">
       <Link>%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
