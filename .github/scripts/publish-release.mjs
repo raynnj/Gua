@@ -108,11 +108,10 @@ export function buildDefaultReleaseMeta({ tag, prerelease, sha }) {
       notes: [
         'Gua 全原生端自动构建滚动预发布版本（按平台增量更新，保留其余平台最新构建产物）。',
         '',
-        '- **Android**：`gua-v*-release*.apk`（正式包名 `com.gua.app`）与 `gua-v*-debug.apk`（调试包名 `com.gua.app.debug`，可共存）。',
+        '- **Android**：`gua-v*-release*.apk`（正式包名 `com.gua.app`）。',
         '- **iOS (26.0+)**：`gua-v*-ios-*.ipa`（未签名包可使用 AltStore / SideStore / Sideloadly / TrollStore 自签安装）。',
         '- **macOS (26.0+ Apple Silicon)**：`gua-v*-macos-swiftui-arm64.dmg`（首次打开如遇未公证提示，右键选「打开」或终端运行 `xattr -cr /Applications/Gua.app`）。',
         '- **Windows 11 (x64)**：`Gua-v*-win11-x64-setup.exe`（内置 .NET 10、WinUI 3、VC++ 与原生音视频运行库，双击即装）。',
-        '- 校验文件：`android-SHA256SUMS.txt`、`apple-SHA256SUMS.txt`、`windows-SHA256SUMS.txt`。',
       ].join('\n'),
     };
   }
@@ -122,11 +121,10 @@ export function buildDefaultReleaseMeta({ tag, prerelease, sha }) {
     notes: [
       `Gua 全原生端统一发布版本 \`${tag}\`${shortSha ? `（commit \`${shortSha}\`）` : ''}${prerelease ? ' [Pre-release]' : ''}。`,
       '',
-      '- **Android**：`gua-v*-release*.apk` 与 `gua-v*-debug.apk`',
+      '- **Android**：`gua-v*-release*.apk`',
       '- **iOS (26.0+)**：`gua-v*-ios-*.ipa`',
       '- **macOS (26.0+ Apple Silicon)**：`gua-v*-macos-swiftui-arm64.dmg`',
       '- **Windows 11 (x64)**：`Gua-v*-win11-x64-setup.exe`',
-      '- 校验文件：`android-SHA256SUMS.txt`、`apple-SHA256SUMS.txt`、`windows-SHA256SUMS.txt`',
     ].join('\n'),
   };
 }

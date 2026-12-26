@@ -277,21 +277,12 @@ jobs:
 
           Get-Item windows\dist\*-setup.exe
 
-          $sumLines = Get-ChildItem -Path $outDir -Filter "*-setup.exe" | Sort-Object Name | ForEach-Object {
-            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($_.Name)"
-          }
-          $sumFile = Join-Path $outDir "windows-SHA256SUMS.txt"
-          [System.IO.File]::WriteAllText($sumFile, (($sumLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
-
       - name: Upload Windows Installer Artifact
         if: ${{ needs.prepare-release.outputs.allow_publish == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: Gua-win11-x64-setup
-          path: |
-            windows/dist/*-setup.exe
-            windows/dist/windows-SHA256SUMS.txt
+          path: windows/dist/*-setup.exe
           if-no-files-found: error
 
       - name: Publish & Upload Windows Installer to GitHub Release
@@ -315,8 +306,7 @@ jobs:
             --prerelease "$IS_PRERELEASE" \
             --platform windows \
             --sha "$GITHUB_SHA" \
-            "${FILES[@]}" \
-            dist/windows-SHA256SUMS.txt
+            "${FILES[@]}"
 
       - name: Upload Windows Installer to Aliyun OSS (downloads/)
         if: ${{ needs.prepare-release.outputs.should_upload_oss == 'true' }}
@@ -337,8 +327,8 @@ jobs:
           fi
           if [ "$TAG" = "nightly" ]; then
             node ../.github/scripts/upload-to-oss.mjs --prune-platform windows downloads \
-              "${FILES[@]}" dist/windows-SHA256SUMS.txt
+              "${FILES[@]}"
           else
             node ../.github/scripts/upload-to-oss.mjs "downloads/${TAG}" \
-              "${FILES[@]}" dist/windows-SHA256SUMS.txt
+              "${FILES[@]}"
           fi

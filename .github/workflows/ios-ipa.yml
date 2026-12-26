@@ -278,7 +278,6 @@ jobs:
           DMG_PATH="$OUT_DIR/gua-v${VERSION_NAME}-macos-swiftui-arm64.dmg"
           hdiutil create -volname "Gua" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
 
-          (cd "$OUT_DIR" && shasum -a 256 *.ipa *.dmg > apple-SHA256SUMS.txt)
           ls -lh "$OUT_DIR"
 
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
@@ -351,8 +350,7 @@ jobs:
             --platform apple \
             --sha "$GITHUB_SHA" \
             "$OUT_DIR"/*.ipa \
-            "$OUT_DIR"/*.dmg \
-            "$OUT_DIR/apple-SHA256SUMS.txt"
+            "$OUT_DIR"/*.dmg
 
       - name: Upload iOS IPA & macOS SwiftUI DMG to Aliyun OSS (downloads/)
         if: steps.safety.outputs.should_upload_oss == 'true'
@@ -366,8 +364,8 @@ jobs:
         run: |
           if [ "$RELEASE_TAG" = "nightly" ]; then
             node .github/scripts/upload-to-oss.mjs --prune-platform apple downloads \
-              "$OUT_DIR"/*.ipa "$OUT_DIR"/*.dmg "$OUT_DIR/apple-SHA256SUMS.txt"
+              "$OUT_DIR"/*.ipa "$OUT_DIR"/*.dmg
           else
             node .github/scripts/upload-to-oss.mjs "downloads/${RELEASE_TAG}" \
-              "$OUT_DIR"/*.ipa "$OUT_DIR"/*.dmg "$OUT_DIR/apple-SHA256SUMS.txt"
+              "$OUT_DIR"/*.ipa "$OUT_DIR"/*.dmg
           fi

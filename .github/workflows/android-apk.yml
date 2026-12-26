@@ -90,7 +90,7 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Run Unit Tests & Build Debug + Release APKs
+      - name: Run Unit Tests & Build Release APK
         id: build_apk
         working-directory: android
         env:
@@ -111,14 +111,11 @@ jobs:
           GUA_KEY_PASSWORD: ${{ secrets.GUA_KEY_PASSWORD }}
           RELEASE_SIGNED: ${{ steps.keystore.outputs.signed }}
         run: |
-          ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon
+          ./gradlew testReleaseUnitTest assembleRelease --no-daemon
 
           VERSION_NAME=$(grep -m1 'versionName = "' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
           OUT_DIR="$RUNNER_TEMP/gua-dist"
           mkdir -p "$OUT_DIR"
-
-          DEBUG_APK="$OUT_DIR/gua-v${VERSION_NAME}-debug.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "$DEBUG_APK"
 
           if [ "$RELEASE_SIGNED" = "true" ]; then
             RELEASE_APK="$OUT_DIR/gua-v${VERSION_NAME}-release.apk"
@@ -127,11 +124,8 @@ jobs:
           fi
           cp app/build/outputs/apk/release/app-release.apk "$RELEASE_APK"
 
-          (cd "$OUT_DIR" && sha256sum *.apk > android-SHA256SUMS.txt)
-
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
           echo "out_dir=$OUT_DIR" >> "$GITHUB_OUTPUT"
-          echo "debug_apk=$DEBUG_APK" >> "$GITHUB_OUTPUT"
           echo "release_apk=$RELEASE_APK" >> "$GITHUB_OUTPUT"
 
       - name: Check secret safety & resolve release target
@@ -185,7 +179,7 @@ jobs:
           echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
           echo "should_upload_oss=$SHOULD_UPLOAD_OSS" >> "$GITHUB_OUTPUT"
 
-      - name: Publish Android APKs to GitHub Release
+      - name: Publish Android APK to GitHub Release
         if: steps.safety.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -198,10 +192,9 @@ jobs:
             --prerelease "$IS_PRERELEASE" \
             --platform android \
             --sha "$GITHUB_SHA" \
-            "$OUT_DIR"/*.apk \
-            "$OUT_DIR/android-SHA256SUMS.txt"
+            "$OUT_DIR"/*.apk
 
-      - name: Upload Android APKs to Aliyun OSS (downloads/ as .zip)
+      - name: Upload Android APK to Aliyun OSS (downloads/ as .zip)
         if: steps.safety.outputs.should_upload_oss == 'true'
         env:
           OUT_DIR: ${{ steps.build_apk.outputs.out_dir }}
@@ -217,11 +210,10 @@ jobs:
             base=$(basename "$apk" .apk)
             cp "$apk" "$OSS_STAGE/${base}.zip"
           done
-          cp "$OUT_DIR/android-SHA256SUMS.txt" "$OSS_STAGE/android-SHA256SUMS.txt"
           if [ "$RELEASE_TAG" = "nightly" ]; then
             node .github/scripts/upload-to-oss.mjs --prune-platform android downloads \
-              "$OSS_STAGE"/*.zip "$OSS_STAGE/android-SHA256SUMS.txt"
+              "$OSS_STAGE"/*.zip
           else
             node .github/scripts/upload-to-oss.mjs "downloads/${RELEASE_TAG}" \
-              "$OSS_STAGE"/*.zip "$OSS_STAGE/android-SHA256SUMS.txt"
+              "$OSS_STAGE"/*.zip
           fi
