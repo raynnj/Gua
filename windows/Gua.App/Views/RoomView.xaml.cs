@@ -46,6 +46,7 @@ public sealed partial class RoomView : UserControl
     private bool _emojiGridBuilding;
     private bool _updatingSliders;
     private bool _dialogOpen;
+    private bool _broadcastDialogOpening;
     private bool _reconnectingClickInFlight;
     private int _danmakuLane;
     private int _danmakuErrorSeq;
@@ -279,6 +280,12 @@ public sealed partial class RoomView : UserControl
             (!_isFullscreen && _controller.ConnectionState == VoiceConnectionState.Failed)
                 ? Visibility.Visible
                 : Visibility.Collapsed;
+        if (_controller.ConnectionState == VoiceConnectionState.Failed)
+        {
+            ReconnectBannerText.Text = string.IsNullOrWhiteSpace(_controller.StatusHint)
+                ? "语音连接已断开"
+                : _controller.StatusHint;
+        }
 
         if (_controller.ConnectionState == VoiceConnectionState.Reconnecting)
         {
@@ -1351,144 +1358,182 @@ public sealed partial class RoomView : UserControl
 
     private async void OnOpenBroadcastDialogClick(object sender, RoutedEventArgs e)
     {
+        if (_broadcastDialogOpening || !_controller.IsInRoom) return;
+        _broadcastDialogOpening = true;
+        var sessionSeq = _controller.CurrentSessionSeq;
         try
         {
-            var creds = await _controller.FetchFreshBroadcastCredentialsAsync();
-            if (creds is null)
+            while (true)
             {
-                var unconfigured = new ContentDialog
+                var creds = await _controller.FetchFreshBroadcastCredentialsAsync();
+                if (!_controller.IsInRoom || _controller.CurrentSessionSeq != sessionSeq)
                 {
-                    Title = "电脑开播",
-                    Content = "暂未获取推流地址，请稍后重试。",
-                    CloseButtonText = "关闭",
-                };
-                await ShowDialogSafeAsync(unconfigured);
-                return;
-            }
+                    return;
+                }
 
-            static Grid BuildCopyField(string label, string value)
-            {
-                var wrapper = new Grid { RowSpacing = 4 };
-                wrapper.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                wrapper.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-                wrapper.Children.Add(new TextBlock
+                if (creds is null)
                 {
-                    Text = label,
+                    var isBroadcasting = _controller.IsBroadcastingLive;
+                    var unconfigured = new ContentDialog
+                    {
+                        Title = "电脑开播",
+                        Content = isBroadcasting
+                            ? "暂未获取到最新推流地址，你可以点击重试或直接结束当前直播。"
+                            : "暂未获取推流地址，请稍后重试。",
+                        PrimaryButtonText = isBroadcasting ? "结束直播" : "重试",
+                        SecondaryButtonText = isBroadcasting ? "重试" : string.Empty,
+                        CloseButtonText = "关闭",
+                        DefaultButton = ContentDialogButton.Primary,
+                    };
+                    var failResult = await ShowDialogSafeAsync(unconfigured);
+                    if (!_controller.IsInRoom || _controller.CurrentSessionSeq != sessionSeq)
+                    {
+                        return;
+                    }
+                    if (isBroadcasting && failResult == ContentDialogResult.Primary)
+                    {
+                        _controller.ToggleBroadcastLive();
+                        return;
+                    }
+                    if ((!isBroadcasting && failResult == ContentDialogResult.Primary) ||
+                        (isBroadcasting && failResult == ContentDialogResult.Secondary))
+                    {
+                        continue;
+                    }
+                    return;
+                }
+
+                static Grid BuildCopyField(string label, string value)
+                {
+                    var wrapper = new Grid { RowSpacing = 4 };
+                    wrapper.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                    wrapper.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+                    wrapper.Children.Add(new TextBlock
+                    {
+                        Text = label,
+                        FontSize = 12,
+                        Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
+                    });
+
+                    var box = new Border
+                    {
+                        Background = new SolidColorBrush(Color.FromArgb(255, 0x0D, 0x0F, 0x16)),
+                        BorderBrush = new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)),
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(10),
+                        Padding = new Thickness(10, 8, 8, 8),
+                    };
+                    var row = new Grid { ColumnSpacing = 8 };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    row.Children.Add(new TextBlock
+                    {
+                        Text = value,
+                        FontSize = 12,
+                        FontFamily = new FontFamily("Consolas"),
+                        Foreground = new SolidColorBrush(Color.FromArgb(255, 0xA5, 0xB4, 0xFC)),
+                        TextWrapping = TextWrapping.Wrap,
+                        IsTextSelectionEnabled = true,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    });
+
+                    var copyBtn = new Button
+                    {
+                        Content = "复制",
+                        FontSize = 12,
+                        Padding = new Thickness(10, 4, 10, 4),
+                        CornerRadius = new CornerRadius(8),
+                    };
+                    copyBtn.Click += async (_, _) =>
+                    {
+                        try
+                        {
+                            var pkg = new DataPackage();
+                            pkg.SetText(value);
+                            Clipboard.SetContent(pkg);
+                            copyBtn.Content = "已复制";
+                            await Task.Delay(1500);
+                            copyBtn.Content = "复制";
+                        }
+                        catch
+                        {
+                            // ignore clipboard contention errors
+                        }
+                    };
+                    Grid.SetColumn(copyBtn, 1);
+                    row.Children.Add(copyBtn);
+                    box.Child = row;
+                    Grid.SetRow(box, 1);
+                    wrapper.Children.Add(box);
+                    return wrapper;
+                }
+
+                // 同时展示 eRTMP（推荐，OBS 选「自定义...」填入服务器 + 推流码）与 WHIP 推流地址
+                var body = new StackPanel { Spacing = 14, Width = 460 };
+
+                var ertmpPanel = new StackPanel { Spacing = 8 };
+                ertmpPanel.Children.Add(new TextBlock
+                {
+                    Text = "方式一：自定义推流（eRTMP 推荐）",
+                    FontSize = 13,
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                });
+                ertmpPanel.Children.Add(new TextBlock
+                {
+                    Text = "在 OBS「设置 → 直播」中将服务选为「自定义...」，分别填入下方服务器与推流码；编码器推荐关闭 B 帧、关键帧间隔 1~2 秒。",
                     FontSize = 12,
                     Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
-                });
-
-                var box = new Border
-                {
-                    Background = new SolidColorBrush(Color.FromArgb(255, 0x0D, 0x0F, 0x16)),
-                    BorderBrush = new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)),
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(10),
-                    Padding = new Thickness(10, 8, 8, 8),
-                };
-                var row = new Grid { ColumnSpacing = 8 };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                row.Children.Add(new TextBlock
-                {
-                    Text = value,
-                    FontSize = 12,
-                    FontFamily = new FontFamily("Consolas"),
-                    Foreground = new SolidColorBrush(Color.FromArgb(255, 0xA5, 0xB4, 0xFC)),
                     TextWrapping = TextWrapping.Wrap,
-                    IsTextSelectionEnabled = true,
-                    VerticalAlignment = VerticalAlignment.Center,
                 });
+                ertmpPanel.Children.Add(BuildCopyField("服务器", creds.Ertmp.Server));
+                ertmpPanel.Children.Add(BuildCopyField("推流码", creds.Ertmp.StreamKey));
+                body.Children.Add(ertmpPanel);
 
-                var copyBtn = new Button
+                var whipPanel = new StackPanel { Spacing = 8 };
+                whipPanel.Children.Add(new TextBlock
                 {
-                    Content = "复制",
+                    Text = "方式二：WHIP 推流",
+                    FontSize = 13,
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                });
+                whipPanel.Children.Add(new TextBlock
+                {
+                    Text = "在 OBS「设置 → 直播」中将服务选为「WHIP」，粘贴下方地址，Bearer Token 留空。",
                     FontSize = 12,
-                    Padding = new Thickness(10, 4, 10, 4),
-                    CornerRadius = new CornerRadius(8),
-                };
-                copyBtn.Click += async (_, _) =>
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
+                    TextWrapping = TextWrapping.Wrap,
+                });
+                whipPanel.Children.Add(BuildCopyField("WHIP 地址", creds.WhipUrl));
+                body.Children.Add(whipPanel);
+
+                var dialog = new ContentDialog
                 {
-                    try
-                    {
-                        var pkg = new DataPackage();
-                        pkg.SetText(value);
-                        Clipboard.SetContent(pkg);
-                        copyBtn.Content = "已复制";
-                        await Task.Delay(1500);
-                        copyBtn.Content = "复制";
-                    }
-                    catch
-                    {
-                        // ignore clipboard contention errors
-                    }
+                    Title = "电脑开播",
+                    Content = new ScrollViewer { MaxHeight = 460, Content = body },
+                    PrimaryButtonText = _controller.IsBroadcastingLive ? "结束直播" : "开始直播",
+                    CloseButtonText = "关闭",
+                    DefaultButton = ContentDialogButton.Primary,
                 };
-                Grid.SetColumn(copyBtn, 1);
-                row.Children.Add(copyBtn);
-                box.Child = row;
-                Grid.SetRow(box, 1);
-                wrapper.Children.Add(box);
-                return wrapper;
-            }
 
-            // 同时展示 eRTMP（推荐，OBS 选「自定义...」填入服务器 + 推流码）与 WHIP 推流地址
-            var body = new StackPanel { Spacing = 14, Width = 460 };
-
-            var ertmpPanel = new StackPanel { Spacing = 8 };
-            ertmpPanel.Children.Add(new TextBlock
-            {
-                Text = "方式一：自定义推流（eRTMP 推荐）",
-                FontSize = 13,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            });
-            ertmpPanel.Children.Add(new TextBlock
-            {
-                Text = "在 OBS「设置 → 直播」中将服务选为「自定义...」，分别填入下方服务器与推流码；编码器推荐关闭 B 帧、关键帧间隔 1~2 秒。",
-                FontSize = 12,
-                Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
-                TextWrapping = TextWrapping.Wrap,
-            });
-            ertmpPanel.Children.Add(BuildCopyField("服务器", creds.Ertmp.Server));
-            ertmpPanel.Children.Add(BuildCopyField("推流码", creds.Ertmp.StreamKey));
-            body.Children.Add(ertmpPanel);
-
-            var whipPanel = new StackPanel { Spacing = 8 };
-            whipPanel.Children.Add(new TextBlock
-            {
-                Text = "方式二：WHIP 推流",
-                FontSize = 13,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            });
-            whipPanel.Children.Add(new TextBlock
-            {
-                Text = "在 OBS「设置 → 直播」中将服务选为「WHIP」，粘贴下方地址，Bearer Token 留空。",
-                FontSize = 12,
-                Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
-                TextWrapping = TextWrapping.Wrap,
-            });
-            whipPanel.Children.Add(BuildCopyField("WHIP 地址", creds.WhipUrl));
-            body.Children.Add(whipPanel);
-
-            var dialog = new ContentDialog
-            {
-                Title = "电脑开播",
-                Content = new ScrollViewer { MaxHeight = 460, Content = body },
-                PrimaryButtonText = _controller.IsBroadcastingLive ? "结束直播" : "开始直播",
-                CloseButtonText = "关闭",
-                DefaultButton = ContentDialogButton.Primary,
-            };
-
-            var result = await ShowDialogSafeAsync(dialog);
-            if (result == ContentDialogResult.Primary)
-            {
-                _controller.ToggleBroadcastLive();
+                var result = await ShowDialogSafeAsync(dialog);
+                if (result == ContentDialogResult.Primary &&
+                    _controller.IsInRoom &&
+                    _controller.CurrentSessionSeq == sessionSeq)
+                {
+                    _controller.ToggleBroadcastLive();
+                }
+                return;
             }
         }
         catch
         {
             // ignore unexpected dialog errors
+        }
+        finally
+        {
+            _broadcastDialogOpening = false;
         }
     }
 }

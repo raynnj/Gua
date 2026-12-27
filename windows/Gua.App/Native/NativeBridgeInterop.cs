@@ -347,7 +347,7 @@ public sealed class NativeVoiceEngine : IVoiceEngine
     public Task LeaveRoomAsync()
     {
         // 立刻递增请求代际并清零活跃原生代际，瞬时屏蔽所有旧房延迟回调
-        Interlocked.Increment(ref _requestedJoinGen);
+        var leaveGen = Interlocked.Increment(ref _requestedJoinGen);
         Volatile.Write(ref _nativeActiveJoinGen, 0);
         _activeRoomId = null;
 
@@ -380,6 +380,13 @@ public sealed class NativeVoiceEngine : IVoiceEngine
                     _handleLock.ExitReadLock();
                 }
 
+                // 若在 LeaveRoomAsync 与旧 JoinRoomAsync 并发交错期间旧 join 改写了活跃代际，离开后按代际重清，绝不误清更新的房间
+                if (Volatile.Read(ref _requestedJoinGen) == leaveGen)
+                {
+                    Volatile.Write(ref _nativeActiveJoinGen, 0);
+                    _activeRoomId = null;
+                }
+
                 lock (_gate)
                 {
                     _speaking.Clear();
@@ -401,51 +408,63 @@ public sealed class NativeVoiceEngine : IVoiceEngine
 
     public void SetMicMuted(bool muted)
     {
-        _handleLock.EnterReadLock();
-        try
+        if (_disposed) return;
+        EnqueueVoiceWork(() =>
         {
-            if (!_disposed && _handle != nint.Zero && IsNativeAvailable)
+            _handleLock.EnterReadLock();
+            try
             {
-                NativeBridgeDll.gua_artc_mute_local_mic(_handle, muted ? 1 : 0);
+                if (!_disposed && _handle != nint.Zero && IsNativeAvailable)
+                {
+                    NativeBridgeDll.gua_artc_mute_local_mic(_handle, muted ? 1 : 0);
+                }
             }
-        }
-        finally
-        {
-            _handleLock.ExitReadLock();
-        }
+            finally
+            {
+                _handleLock.ExitReadLock();
+            }
+        });
     }
 
     public void SetDeafened(bool deafened)
     {
-        _handleLock.EnterReadLock();
-        try
+        if (_disposed) return;
+        EnqueueVoiceWork(() =>
         {
-            if (!_disposed && _handle != nint.Zero && IsNativeAvailable)
+            _handleLock.EnterReadLock();
+            try
             {
-                NativeBridgeDll.gua_artc_set_deafened(_handle, deafened ? 1 : 0);
+                if (!_disposed && _handle != nint.Zero && IsNativeAvailable)
+                {
+                    NativeBridgeDll.gua_artc_set_deafened(_handle, deafened ? 1 : 0);
+                }
             }
-        }
-        finally
-        {
-            _handleLock.ExitReadLock();
-        }
+            finally
+            {
+                _handleLock.ExitReadLock();
+            }
+        });
     }
 
     public void SetPlayoutVolume(float volume)
     {
-        _handleLock.EnterReadLock();
-        try
+        if (_disposed) return;
+        var pct = (int)Math.Round(Math.Clamp(volume, 0f, 2.0f) * 100f);
+        EnqueueVoiceWork(() =>
         {
-            if (!_disposed && _handle != nint.Zero && IsNativeAvailable)
+            _handleLock.EnterReadLock();
+            try
             {
-                var pct = (int)Math.Round(Math.Clamp(volume, 0f, 2.0f) * 100f);
-                NativeBridgeDll.gua_artc_set_playout_volume(_handle, pct);
+                if (!_disposed && _handle != nint.Zero && IsNativeAvailable)
+                {
+                    NativeBridgeDll.gua_artc_set_playout_volume(_handle, pct);
+                }
             }
-        }
-        finally
-        {
-            _handleLock.ExitReadLock();
-        }
+            finally
+            {
+                _handleLock.ExitReadLock();
+            }
+        });
     }
 
     public bool SendDataChannelMessage(byte[] payload)

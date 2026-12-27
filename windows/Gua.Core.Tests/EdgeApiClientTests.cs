@@ -78,4 +78,20 @@ public sealed class EdgeApiClientTests
         Assert.Equal(3, handler.Requests.Count);
         Assert.All(handler.Requests, r => Assert.Equal("shared-secret", r.Token));
     }
+
+    [Fact]
+    public async Task EdgeApiClient_RejectsIncompleteLivePushCredentials_AndNicknameTruncatesSafelyByRune()
+    {
+        var handler = new MockHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"ertmp":{"server":"","streamKey":"k","fullUrl":"f"},"whipUrl":"https://w"}""", Encoding.UTF8, "application/json"),
+        }));
+        using var http = new HttpClient(handler);
+        using var client = new EdgeApiClient(new CloudConfig("https://app.example.com/gua", "shared-secret"), http);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => client.FetchLivePushCredentialsAsync("u1"));
+
+        var truncated = Gua.Core.Storage.UserProfileStore.TruncateNicknameSafely("abcdefghijklmno😀extra", 16);
+        Assert.Equal("abcdefghijklmno😀", truncated);
+    }
 }

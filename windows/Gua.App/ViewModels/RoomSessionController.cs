@@ -68,14 +68,16 @@ public sealed class RoomSessionController : IDisposable
     private bool _uploadInProgress;
     private volatile bool _uploadCancelRequested;
     private CancellationTokenSource? _voiceRetryCts;
+    private CancellationTokenSource? _livePlayCts;
+    private CancellationTokenSource? _liveReconcileCts;
 
     private string _roomId = string.Empty;
     private long _joinedAt;
     private int _roomSessionSeq;
     private int _voiceSessionSeq;
     private int _voiceRetryAttempt;
-    private bool _voiceTeardownInProgress;
-    private bool _voiceFailureHandlingInProgress;
+    private int _voiceTeardownCount;
+    private int _voiceFailureHandlingOwnerSeq;
     private long _lastAppliedPeersRevision;
     private long _liveReconcileGraceUntilMs;
     private bool _micMuted;
@@ -201,8 +203,7 @@ public sealed class RoomSessionController : IDisposable
 
     public void UpdateProfile(string nickname, int avatarId, bool defaultMicOn)
     {
-        var trimmedNick = nickname.Trim();
-        if (trimmedNick.Length > 16) trimmedNick = trimmedNick[..16];
+        var trimmedNick = UserProfileStore.TruncateNicknameSafely(nickname);
 
         // 立即保存前取消挂起的防抖定时器，防止旧音量快照回写覆盖最新昵称/头像
         CancelDebouncedProfileSave();
@@ -252,7 +253,7 @@ public sealed class RoomSessionController : IDisposable
             var sessionSeq = Interlocked.Increment(ref _roomSessionSeq);
             var voiceSeq = Interlocked.Increment(ref _voiceSessionSeq);
             _voiceRetryAttempt = 0;
-            _voiceFailureHandlingInProgress = false;
+            _voiceFailureHandlingOwnerSeq = 0;
             _lastAppliedPeersRevision = 0;
             _liveReconcileGraceUntilMs = 0;
             _roomId = cleanRoom;
@@ -296,16 +297,17 @@ public sealed class RoomSessionController : IDisposable
         var targetRoom = _roomId;
 
         CancelVoiceRetryTimer();
+        CancelLiveReconcileTimer();
         var voiceSeq = Interlocked.Increment(ref _voiceSessionSeq);
         _voiceRetryAttempt = 0;
-        _voiceFailureHandlingInProgress = false;
+        _voiceFailureHandlingOwnerSeq = 0;
         _lastAppliedPeersRevision = 0;
         // 重连期间给予在线心跳恢复宽限期，不因初始空 peers 误关正在观看的直播
         _liveReconcileGraceUntilMs = Environment.TickCount64 + RoomSyncEngine.PeerTimeoutMs;
 
         DisposeVoiceSyncComponents();
 
-        _voiceTeardownInProgress = true;
+        _voiceTeardownCount++;
         try
         {
             await WithTimeoutAsync(_voice.LeaveRoomAsync(), LeaveVoiceCleanupTimeout);
@@ -316,7 +318,7 @@ public sealed class RoomSessionController : IDisposable
         }
         finally
         {
-            _voiceTeardownInProgress = false;
+            _voiceTeardownCount--;
         }
 
         if (_disposed ||
@@ -346,8 +348,10 @@ public sealed class RoomSessionController : IDisposable
         Interlocked.Increment(ref _uploadSeq);
 
         CancelVoiceRetryTimer();
+        CancelLivePlayFetch();
+        CancelLiveReconcileTimer();
         _voiceRetryAttempt = 0;
-        _voiceFailureHandlingInProgress = false;
+        _voiceFailureHandlingOwnerSeq = 0;
         CancelUpload();
 
         // 退房瞬间立刻静音并停播（WebView2 播放器为非阻塞指令，不会阻塞 UI 线程）
@@ -361,7 +365,7 @@ public sealed class RoomSessionController : IDisposable
         // 严格按序清理：sync.Stop() -> sender.Stop() -> voice.LeaveRoomAsync()
         DisposeVoiceSyncComponents();
 
-        _voiceTeardownInProgress = true;
+        _voiceTeardownCount++;
         try
         {
             await WithTimeoutAsync(_voice.LeaveRoomAsync(), LeaveVoiceCleanupTimeout);
@@ -372,7 +376,7 @@ public sealed class RoomSessionController : IDisposable
         }
         finally
         {
-            _voiceTeardownInProgress = false;
+            _voiceTeardownCount--;
         }
 
         _roomId = string.Empty;
@@ -462,11 +466,11 @@ public sealed class RoomSessionController : IDisposable
         StatusHint = isRetry ? "正在重连…" : "正在连接语音房间...";
         StateChanged?.Invoke();
 
-        var profile = _profile;
+        var uidForToken = _profile.Uid;
         string base64Token;
         try
         {
-            base64Token = await _edgeApi.FetchArtcTokenAsync(_roomId, profile.Uid);
+            base64Token = await _edgeApi.FetchArtcTokenAsync(_roomId, uidForToken);
         }
         catch
         {
@@ -482,12 +486,14 @@ public sealed class RoomSessionController : IDisposable
             return;
         }
 
-        _voice.SetPlayoutVolume(profile.VoiceVolume);
+        // 在 FetchArtcTokenAsync 挂起返回后再现读最新 _profile / 麦 / 闭耳状态
+        var latestProfile = _profile;
+        _voice.SetPlayoutVolume(latestProfile.VoiceVolume);
         await _voice.JoinRoomAsync(
             base64Token,
             _roomId,
-            profile.Uid,
-            profile.Nickname,
+            latestProfile.Uid,
+            latestProfile.Nickname,
             !_micMuted,
             initialDeafened: _deafened);
     }
@@ -498,18 +504,20 @@ public sealed class RoomSessionController : IDisposable
             Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
             Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
             LifecycleState != RoomLifecycleState.InRoom ||
-            _voiceTeardownInProgress ||
-            _voiceFailureHandlingInProgress)
+            _voiceTeardownCount > 0 ||
+            _voiceFailureHandlingOwnerSeq != 0)
         {
             return;
         }
 
-        _voiceFailureHandlingInProgress = true;
-        // 立刻递增 _voiceSessionSeq，确保同一次断链触发的双回调（如 OnJoinResult + OnConnectionStatus）不会重入重复扣减重试次数
+        // 立刻递增 _voiceSessionSeq 并以归属序列号加锁，避免旧任务 finally 误清新一轮重试的互斥状态
         var teardownVoiceSeq = Interlocked.Increment(ref _voiceSessionSeq);
+        _voiceFailureHandlingOwnerSeq = teardownVoiceSeq;
+        int? nextRetryVoiceSeq = null;
         try
         {
             CancelVoiceRetryTimer();
+            CancelLiveReconcileTimer();
 
             // 若底层语音引擎不可用，无需无意义退避重试，直接彻底释放并进入 Failed 状态
             if (!_voice.IsNativeAvailable || !_config.IsConfigured)
@@ -527,7 +535,7 @@ public sealed class RoomSessionController : IDisposable
 
                 // 清理本次失败的底层会话（不清空房间与消息，也不误关正在观看的直播）
                 DisposeVoiceSyncComponents();
-                _voiceTeardownInProgress = true;
+                _voiceTeardownCount++;
                 try
                 {
                     await WithTimeoutAsync(_voice.LeaveRoomAsync(), LeaveVoiceCleanupTimeout);
@@ -538,7 +546,7 @@ public sealed class RoomSessionController : IDisposable
                 }
                 finally
                 {
-                    _voiceTeardownInProgress = false;
+                    _voiceTeardownCount--;
                 }
 
                 if (_disposed ||
@@ -578,28 +586,34 @@ public sealed class RoomSessionController : IDisposable
                 _lastAppliedPeersRevision = 0;
                 _liveReconcileGraceUntilMs = Environment.TickCount64 + RoomSyncEngine.PeerTimeoutMs;
                 CreateVoiceSyncComponents(sessionSeq, retryVoiceSeq, _roomId);
-
-                // 在发起新一轮重连前解除重入锁，允许新会话（新 retryVoiceSeq）若失败能进入下一轮重试
-                _voiceFailureHandlingInProgress = false;
-                await StartVoiceJoinAttemptAsync(sessionSeq, retryVoiceSeq, isRetry: true);
+                nextRetryVoiceSeq = retryVoiceSeq;
                 return;
             }
 
             // 3 次重试均失败：彻底释放语音底层资源杜绝空跑计费，保留用户停留在房间页面
-            await TeardownVoiceSessionOnlyAsync(sessionSeq, teardownVoiceSeq, null);
+            await TeardownVoiceSessionOnlyAsync(sessionSeq, teardownVoiceSeq, hint);
         }
         finally
         {
-            _voiceFailureHandlingInProgress = false;
+            if (_voiceFailureHandlingOwnerSeq == teardownVoiceSeq)
+            {
+                _voiceFailureHandlingOwnerSeq = 0;
+            }
+        }
+
+        if (nextRetryVoiceSeq.HasValue)
+        {
+            await StartVoiceJoinAttemptAsync(sessionSeq, nextRetryVoiceSeq.Value, isRetry: true);
         }
     }
 
     private async Task TeardownVoiceSessionOnlyAsync(int sessionSeq, int voiceSeq, string? statusHint)
     {
         CancelVoiceRetryTimer();
+        CancelLiveReconcileTimer();
         DisposeVoiceSyncComponents();
 
-        _voiceTeardownInProgress = true;
+        _voiceTeardownCount++;
         try
         {
             await WithTimeoutAsync(_voice.LeaveRoomAsync(), LeaveVoiceCleanupTimeout);
@@ -610,7 +624,7 @@ public sealed class RoomSessionController : IDisposable
         }
         finally
         {
-            _voiceTeardownInProgress = false;
+            _voiceTeardownCount--;
         }
 
         if (_disposed ||
@@ -760,28 +774,44 @@ public sealed class RoomSessionController : IDisposable
         var sessionSeq = Volatile.Read(ref _roomSessionSeq);
         var liveSeq = Interlocked.Increment(ref _liveSessionSeq);
         Volatile.Write(ref _runningLiveSeq, 0);
+        CancelLivePlayFetch();
+        CancelLiveReconcileTimer();
         _livePlayer.Stop();
         _watchingStream = streamName;
         LiveErrorMessage = null;
         LiveState = LivePlayerState.Connecting;
-        var volume = _profile.LiveVolume;
-        var muted = _liveMuted;
         StateChanged?.Invoke();
 
-        _ = StartLivePlaybackWithFetchedUrlAsync(sessionSeq, liveSeq, streamName, volume, muted);
+        var cts = new CancellationTokenSource();
+        _livePlayCts = cts;
+        _ = StartLivePlaybackWithFetchedUrlAsync(sessionSeq, liveSeq, streamName, cts.Token);
+    }
+
+    private void CancelLivePlayFetch()
+    {
+        var cts = _livePlayCts;
+        _livePlayCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+            cts.Dispose();
+        }
     }
 
     private async Task StartLivePlaybackWithFetchedUrlAsync(
         int sessionSeq,
         int liveSeq,
         string streamName,
-        float volume,
-        bool muted)
+        CancellationToken ct)
     {
         string playUrl;
         try
         {
-            playUrl = await _edgeApi.FetchLivePlayUrlAsync(streamName);
+            playUrl = await _edgeApi.FetchLivePlayUrlAsync(streamName, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return;
         }
         catch
         {
@@ -809,7 +839,7 @@ public sealed class RoomSessionController : IDisposable
                 return;
             }
             Volatile.Write(ref _runningLiveSeq, liveSeq);
-            _livePlayer.Start(playUrl, volume, muted);
+            _livePlayer.Start(playUrl, _profile.LiveVolume, _liveMuted);
         });
     }
 
@@ -820,6 +850,8 @@ public sealed class RoomSessionController : IDisposable
 
         Interlocked.Increment(ref _liveSessionSeq);
         Volatile.Write(ref _runningLiveSeq, 0);
+        CancelLivePlayFetch();
+        CancelLiveReconcileTimer();
         _watchingStream = null;
         LiveErrorMessage = null;
         LiveState = LivePlayerState.Idle;
@@ -1029,30 +1061,93 @@ public sealed class RoomSessionController : IDisposable
 
         // 若当前正在观看的主播已停播或掉线，自动收起看播画面；
         // 但语音重连或重连宽限期内不因初始空 peers 误杀正在观看的直播（除非该主播显式上报停止直播）
+        ReconcileWatchingHost(forceAfterGrace: false);
+
+        RebuildMembers();
+        StateChanged?.Invoke();
+    }
+
+    private void ReconcileWatchingHost(bool forceAfterGrace)
+    {
         var selfLive = _isBroadcastingLive ? _profile.Uid : null;
-        if (!string.IsNullOrWhiteSpace(_watchingStream) &&
-            !string.Equals(_watchingStream, selfLive, StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(_watchingStream) ||
+            string.Equals(_watchingStream, selfLive, StringComparison.Ordinal))
         {
-            var nowMs = Environment.TickCount64;
-            var inReconnectGrace = ConnectionState != VoiceConnectionState.Connected || nowMs < _liveReconcileGraceUntilMs;
-            if (inReconnectGrace)
-            {
-                var explicitlyStopped = peers.Any(p =>
-                    string.Equals(p.Uid, _watchingStream, StringComparison.Ordinal) &&
-                    string.IsNullOrWhiteSpace(p.LiveStream));
-                if (explicitlyStopped)
-                {
-                    StopWatchingLive();
-                }
-            }
-            else if (!peers.Any(p => string.Equals(p.LiveStream, _watchingStream, StringComparison.Ordinal)))
+            return;
+        }
+        if (ConnectionState != VoiceConnectionState.Connected)
+        {
+            return;
+        }
+        var nowMs = Environment.TickCount64;
+        var inReconnectGrace = !forceAfterGrace && nowMs < _liveReconcileGraceUntilMs;
+        if (inReconnectGrace)
+        {
+            var explicitlyStopped = _peers.Any(p =>
+                string.Equals(p.Uid, _watchingStream, StringComparison.Ordinal) &&
+                string.IsNullOrWhiteSpace(p.LiveStream));
+            if (explicitlyStopped)
             {
                 StopWatchingLive();
             }
         }
+        else if (!_peers.Any(p => string.Equals(p.LiveStream, _watchingStream, StringComparison.Ordinal)))
+        {
+            StopWatchingLive();
+        }
+    }
 
-        RebuildMembers();
-        StateChanged?.Invoke();
+    private void ScheduleLiveReconcileGraceTimer(int sessionSeq, int voiceSeq)
+    {
+        CancelLiveReconcileTimer();
+        var selfLive = _isBroadcastingLive ? _profile.Uid : null;
+        if (string.IsNullOrWhiteSpace(_watchingStream) ||
+            string.Equals(_watchingStream, selfLive, StringComparison.Ordinal))
+        {
+            return;
+        }
+        var delayMs = Math.Max(500L, _liveReconcileGraceUntilMs - Environment.TickCount64);
+        if (_liveReconcileGraceUntilMs <= 0)
+        {
+            delayMs = 5_000L;
+            _liveReconcileGraceUntilMs = Environment.TickCount64 + delayMs;
+        }
+        var cts = new CancellationTokenSource();
+        _liveReconcileCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay((int)Math.Min(delayMs, 30_000L), cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            PostToUi(() =>
+            {
+                if (_disposed ||
+                    Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+                    Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
+                    LifecycleState != RoomLifecycleState.InRoom ||
+                    ConnectionState != VoiceConnectionState.Connected)
+                {
+                    return;
+                }
+                ReconcileWatchingHost(forceAfterGrace: true);
+            });
+        });
+    }
+
+    private void CancelLiveReconcileTimer()
+    {
+        var cts = _liveReconcileCts;
+        _liveReconcileCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+            cts.Dispose();
+        }
     }
 
     private void OnVoiceConnectionStateChanged(VoiceConnectionState state, string? hint)
@@ -1064,7 +1159,7 @@ public sealed class RoomSessionController : IDisposable
             if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
                 Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
                 LifecycleState != RoomLifecycleState.InRoom ||
-                _voiceTeardownInProgress)
+                _voiceTeardownCount > 0)
             {
                 return;
             }
@@ -1076,11 +1171,20 @@ public sealed class RoomSessionController : IDisposable
                     _voiceRetryAttempt = 0;
                     ConnectionState = VoiceConnectionState.Connected;
                     StatusHint = null;
-                    if (_deafened)
-                    {
-                        _voice.SetDeafened(true);
-                    }
+                    // 连上语音后全量重放当前最新麦/闭耳/音量状态，杜绝握手期间操作被旧快照覆盖
+                    _voice.SetMicMuted(_micMuted);
+                    _voice.SetPlayoutVolume(_profile.VoiceVolume);
+                    _voice.SetDeafened(_deafened);
                     _syncEngine?.SendPresenceHeartbeat();
+                    if (!string.IsNullOrWhiteSpace(_watchingStream))
+                    {
+                        var nowMs = Environment.TickCount64;
+                        if (_liveReconcileGraceUntilMs < nowMs + 5_000L)
+                        {
+                            _liveReconcileGraceUntilMs = nowMs + 5_000L;
+                        }
+                        ScheduleLiveReconcileGraceTimer(sessionSeq, voiceSeq);
+                    }
                     StateChanged?.Invoke();
                     break;
 
@@ -1095,6 +1199,8 @@ public sealed class RoomSessionController : IDisposable
                     break;
 
                 case VoiceConnectionState.Reconnecting:
+                    CancelLiveReconcileTimer();
+                    _liveReconcileGraceUntilMs = Environment.TickCount64 + RoomSyncEngine.PeerTimeoutMs;
                     ConnectionState = VoiceConnectionState.Reconnecting;
                     StatusHint = "正在重连…";
                     StateChanged?.Invoke();
@@ -1372,6 +1478,8 @@ public sealed class RoomSessionController : IDisposable
         }
 
         CancelVoiceRetryTimer();
+        CancelLivePlayFetch();
+        CancelLiveReconcileTimer();
         var uploadCts = _uploadCts;
         if (uploadCts is not null)
         {

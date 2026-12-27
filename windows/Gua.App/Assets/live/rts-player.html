@@ -32,6 +32,7 @@
       const videoEl = document.getElementById('v');
       let client = null;
       let playSeq = 0;
+      let activeReqId = 0;
       let currentVolume = 0.7;
       let currentMuted = false;
       let hasPlayingFrame = false;
@@ -88,7 +89,7 @@
 
       function reportVideoSize() {
         if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-          postHost({ type: 'size', width: videoEl.videoWidth, height: videoEl.videoHeight });
+          postHost({ type: 'size', reqId: activeReqId, width: videoEl.videoWidth, height: videoEl.videoHeight });
         }
       }
 
@@ -99,23 +100,25 @@
         hasPlayingFrame = true;
         clearConnectTimer();
         reportVideoSize();
-        postHost({ type: 'state', state: 'playing', message: '' });
+        postHost({ type: 'state', reqId: activeReqId, state: 'playing', message: '' });
       });
       videoEl.addEventListener('error', function () {
         if (!client) return;
         clearConnectTimer();
-        postHost({ type: 'state', state: 'error', message: '直播画面播放异常，请点击重试' });
+        postHost({ type: 'state', reqId: activeReqId, state: 'error', message: '直播画面播放异常，请点击重试' });
       });
 
       function stopPlayback(notifyIdle) {
+        const prevReqId = activeReqId;
         playSeq++;
+        activeReqId = 0;
         hasPlayingFrame = false;
         clearConnectTimer();
         disposeClient(client);
         client = null;
         videoEl.srcObject = null;
         if (notifyIdle) {
-          postHost({ type: 'state', state: 'idle', message: '' });
+          postHost({ type: 'state', reqId: prevReqId, state: 'idle', message: '' });
         }
       }
 
@@ -132,62 +135,68 @@
         videoEl.volume = currentMuted ? 0 : currentVolume;
       }
 
-      async function startPlayback(url, vol, muted) {
+      async function startPlayback(url, vol, muted, reqId) {
         stopPlayback(false);
         const seq = ++playSeq;
+        const myReqId = Number(reqId) || seq;
+        activeReqId = myReqId;
         currentVolume = Math.max(0, Math.min(1, Number(vol) || 0));
         currentMuted = Boolean(muted);
         videoEl.muted = currentMuted;
         videoEl.volume = currentMuted ? 0 : currentVolume;
 
         if (!url || typeof url !== 'string') {
-          postHost({ type: 'state', state: 'idle', message: '' });
+          postHost({ type: 'state', reqId: myReqId, state: 'idle', message: '' });
           return;
         }
 
-        postHost({ type: 'state', state: 'connecting', message: '' });
+        postHost({ type: 'state', reqId: myReqId, state: 'connecting', message: '' });
 
         const SDK = await ensureSdkLoaded();
         if (playSeq !== seq) return;
         if (!SDK) {
-          postHost({ type: 'state', state: 'error', message: '直播播放组件加载失败，请稍后重试' });
+          postHost({ type: 'state', reqId: myReqId, state: 'error', message: '直播播放组件加载失败，请稍后重试' });
           return;
         }
 
-        const c = SDK.createClient();
-        client = c;
-
-        connectTimer = setTimeout(function () {
-          if (playSeq !== seq || client !== c || hasPlayingFrame) return;
-          stopPlayback(false);
-          postHost({ type: 'state', state: 'error', message: '未检测到直播流，请确认主播已开始推流' });
-        }, CONNECT_TIMEOUT_MS);
-
-        if (typeof c.on === 'function') {
-          c.on('onConnectStatusChange', function (ev) {
-            if (playSeq !== seq || client !== c) return;
-            const raw = ev && ev.status !== undefined ? String(ev.status).toLowerCase() : '';
-            if (raw === 'reconnecting') {
-              postHost({ type: 'state', state: 'reconnecting', message: '' });
-            } else if (raw === 'connected') {
-              if (hasPlayingFrame) {
-                postHost({ type: 'state', state: 'playing', message: '' });
-              }
-            } else if (raw === 'failed' || raw === 'disconnected') {
-              stopPlayback(false);
-              postHost({ type: 'state', state: 'error', message: '直播画面已断开，请点击重试' });
-            }
-          });
-          c.on('onError', function () {
-            if (playSeq !== seq || client !== c) return;
-            if (!hasPlayingFrame) {
-              stopPlayback(false);
-              postHost({ type: 'state', state: 'error', message: '暂时无法连接直播画面，请点击重试' });
-            }
-          });
-        }
-
+        let c = null;
         try {
+          c = SDK.createClient();
+          client = c;
+
+          connectTimer = setTimeout(function () {
+            if (playSeq !== seq || client !== c || hasPlayingFrame) return;
+            stopPlayback(false);
+            postHost({ type: 'state', reqId: myReqId, state: 'error', message: '未检测到直播流，请确认主播已开始推流' });
+          }, CONNECT_TIMEOUT_MS);
+
+          if (typeof c.on === 'function') {
+            c.on('onConnectStatusChange', function (ev) {
+              if (playSeq !== seq || client !== c) return;
+              const raw = ev && ev.status !== undefined ? String(ev.status).toLowerCase() : '';
+              if (raw === 'reconnecting') {
+                postHost({ type: 'state', reqId: myReqId, state: 'reconnecting', message: '' });
+              } else if (raw === 'connected') {
+                if (hasPlayingFrame) {
+                  postHost({ type: 'state', reqId: myReqId, state: 'playing', message: '' });
+                }
+              } else if (raw === 'failed' || raw === 'disconnected') {
+                stopPlayback(false);
+                postHost({ type: 'state', reqId: myReqId, state: 'error', message: '直播画面已断开，请点击重试' });
+              }
+            });
+            c.on('onError', function () {
+              if (playSeq !== seq || client !== c) return;
+              stopPlayback(false);
+              postHost({
+                type: 'state',
+                reqId: myReqId,
+                state: 'error',
+                message: hasPlayingFrame ? '直播画面异常中断，请点击重试' : '暂时无法连接直播画面，请点击重试',
+              });
+            });
+          }
+
           const remoteStream = await c.subscribe(url);
           if (playSeq !== seq || client !== c) {
             disposeClient(c);
@@ -198,14 +207,23 @@
           videoEl.volume = currentMuted ? 0 : currentVolume;
           const playPromise = videoEl.play();
           if (playPromise && typeof playPromise.catch === 'function') {
-            playPromise.catch(function () {
-              // Autoplay fallback: retry muted or let user interact via mute button
+            playPromise.catch(function (err) {
+              if (playSeq !== seq || client !== c) return;
+              if (!videoEl.muted && err && err.name === 'NotAllowedError') {
+                currentMuted = true;
+                videoEl.muted = true;
+                videoEl.volume = 0;
+                const retry = videoEl.play();
+                if (retry && typeof retry.catch === 'function') {
+                  retry.catch(function () {});
+                }
+              }
             });
           }
         } catch (_) {
-          if (playSeq === seq && client === c) {
+          if (playSeq === seq && (client === c || client === null)) {
             stopPlayback(false);
-            postHost({ type: 'state', state: 'error', message: '暂时无法连接直播画面，请确认主播已开播' });
+            postHost({ type: 'state', reqId: myReqId, state: 'error', message: '暂时无法连接直播画面，请确认主播已开播' });
           } else {
             disposeClient(c);
           }
@@ -218,7 +236,7 @@
           if (!msg || typeof msg.cmd !== 'string') return;
           switch (msg.cmd) {
             case 'play':
-              void startPlayback(msg.url, msg.volume, msg.muted);
+              void startPlayback(msg.url, msg.volume, msg.muted, msg.reqId);
               break;
             case 'stop':
               stopPlayback(Boolean(msg.notifyIdle));

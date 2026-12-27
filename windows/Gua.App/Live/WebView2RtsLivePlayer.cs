@@ -29,9 +29,13 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
     private CoreWebView2? _core;
     private Task? _initTask;
     private bool _pageReady;
+    private bool _navigationInFlight;
     private bool _disposed;
 
     private string? _pendingUrl;
+    private int _playCommandSeq;
+    private int _lastDispatchedSeq;
+    private int _activeReqId;
     private float _volume = 0.7f;
     private bool _muted;
 
@@ -73,6 +77,8 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
                 return;
             }
 
+            _playCommandSeq++;
+            _activeReqId = _playCommandSeq;
             StateChanged?.Invoke(LivePlayerState.Connecting, null);
             _ = EnsureInitializedAndDispatchAsync();
         });
@@ -114,18 +120,13 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
         if (_disposed) return;
         _disposed = true;
         _pendingUrl = null;
+        _activeReqId = 0;
         _pageReady = false;
+        _navigationInFlight = false;
 
         RunOnUi(() =>
         {
-            if (_core is not null)
-            {
-                try { PostCommand(new { cmd = "stop", notifyIdle = false }); } catch { /* ignore */ }
-                _core.WebMessageReceived -= OnWebMessageReceived;
-                _core.NavigationCompleted -= OnNavigationCompleted;
-                _core.NewWindowRequested -= OnNewWindowRequested;
-                _core = null;
-            }
+            DetachCore(sendStop: true);
             if (_webView is not null)
             {
                 try { _webView.Close(); } catch { /* ignore */ }
@@ -134,9 +135,32 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
         });
     }
 
+    private void DetachCore(bool sendStop)
+    {
+        var core = _core;
+        if (core is not null)
+        {
+            if (sendStop)
+            {
+                try { PostCommand(new { cmd = "stop", notifyIdle = false }); } catch { /* ignore */ }
+            }
+            core.WebMessageReceived -= OnWebMessageReceived;
+            core.NavigationCompleted -= OnNavigationCompleted;
+            core.NewWindowRequested -= OnNewWindowRequested;
+            core.ProcessFailed -= OnProcessFailed;
+            _core = null;
+        }
+        _initTask = null;
+        _pageReady = false;
+        _navigationInFlight = false;
+        _lastDispatchedSeq = 0;
+    }
+
     private void StopOnUi()
     {
         _pendingUrl = null;
+        _activeReqId = 0;
+        _lastDispatchedSeq = 0;
         if (_pageReady && _core is not null)
         {
             PostCommand(new { cmd = "stop", notifyIdle = false });
@@ -157,6 +181,27 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
             return;
         }
 
+        if (_core is not null && !_pageReady)
+        {
+            if (!_navigationInFlight)
+            {
+                _navigationInFlight = true;
+                try
+                {
+                    _core.Navigate(PlayerPageUrl);
+                }
+                catch
+                {
+                    _navigationInFlight = false;
+                    if (!_disposed && !string.IsNullOrWhiteSpace(_pendingUrl))
+                    {
+                        StateChanged?.Invoke(LivePlayerState.Error, "直播画面加载失败，请点击重试");
+                    }
+                }
+            }
+            return;
+        }
+
         if (_initTask is null)
         {
             _initTask = InitializeWebViewAsync();
@@ -169,6 +214,7 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
         catch
         {
             _initTask = null;
+            _navigationInFlight = false;
             if (!_disposed && !string.IsNullOrWhiteSpace(_pendingUrl))
             {
                 StateChanged?.Invoke(LivePlayerState.Error, "直播画面暂时无法加载，请稍后重试");
@@ -220,6 +266,7 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
         core.WebMessageReceived += OnWebMessageReceived;
         core.NavigationCompleted += OnNavigationCompleted;
         core.NewWindowRequested += OnNewWindowRequested;
+        core.ProcessFailed += OnProcessFailed;
 
         if (Directory.Exists(_liveAssetsDir))
         {
@@ -227,6 +274,7 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
                 VirtualHostName,
                 _liveAssetsDir,
                 CoreWebView2HostResourceAccessKind.Allow);
+            _navigationInFlight = true;
             core.Navigate(PlayerPageUrl);
         }
         else
@@ -240,9 +288,20 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
         args.Handled = true;
     }
 
+    private void OnProcessFailed(CoreWebView2 sender, CoreWebView2ProcessFailedEventArgs args)
+    {
+        if (_disposed || !ReferenceEquals(sender, _core)) return;
+        DetachCore(sendStop: false);
+        if (!string.IsNullOrWhiteSpace(_pendingUrl))
+        {
+            StateChanged?.Invoke(LivePlayerState.Error, "直播画面渲染异常，请点击重试");
+        }
+    }
+
     private void OnNavigationCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
     {
         if (_disposed || !ReferenceEquals(sender, _core)) return;
+        _navigationInFlight = false;
         if (!args.IsSuccess && !string.IsNullOrWhiteSpace(_pendingUrl))
         {
             StateChanged?.Invoke(LivePlayerState.Error, "直播画面加载失败，请点击重试");
@@ -262,14 +321,20 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
             if (!root.TryGetProperty("type", out var typeProp)) return;
             var type = typeProp.GetString();
 
+            var msgReqId = root.TryGetProperty("reqId", out var reqProp) && reqProp.TryGetInt32(out var parsedReqId)
+                ? parsedReqId
+                : 0;
+
             switch (type)
             {
                 case "ready":
                     _pageReady = true;
+                    _navigationInFlight = false;
                     DispatchPendingPlay();
                     break;
 
                 case "size":
+                    if (_activeReqId == 0 || (msgReqId != 0 && msgReqId != _activeReqId)) return;
                     if (root.TryGetProperty("width", out var wProp) &&
                         root.TryGetProperty("height", out var hProp))
                     {
@@ -283,6 +348,7 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
                     break;
 
                 case "state":
+                    if (_activeReqId == 0 || (msgReqId != 0 && msgReqId != _activeReqId)) return;
                     if (!root.TryGetProperty("state", out var stateProp)) return;
                     var stateStr = stateProp.GetString();
                     var message = root.TryGetProperty("message", out var msgProp) ? msgProp.GetString() : null;
@@ -316,9 +382,16 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
             PostCommand(new { cmd = "stop", notifyIdle = false });
             return;
         }
+        if (_lastDispatchedSeq == _playCommandSeq)
+        {
+            return;
+        }
+        _lastDispatchedSeq = _playCommandSeq;
+        _activeReqId = _playCommandSeq;
         PostCommand(new
         {
             cmd = "play",
+            reqId = _playCommandSeq,
             url = _pendingUrl,
             volume = _volume,
             muted = _muted,

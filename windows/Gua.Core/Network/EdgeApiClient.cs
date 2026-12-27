@@ -107,11 +107,22 @@ public sealed class EdgeApiClient : IDisposable
         return resp.Token;
     }
 
-    public Task<LivePushCredentialsResponse> FetchLivePushCredentialsAsync(string streamName, CancellationToken ct = default) =>
-        PostJsonAsync<LiveStreamRequest, LivePushCredentialsResponse>(
+    public async Task<LivePushCredentialsResponse> FetchLivePushCredentialsAsync(string streamName, CancellationToken ct = default)
+    {
+        var resp = await PostJsonAsync<LiveStreamRequest, LivePushCredentialsResponse>(
             "/api/live/push",
             new LiveStreamRequest(streamName),
-            ct);
+            ct).ConfigureAwait(false);
+        if (resp.Ertmp is null ||
+            string.IsNullOrWhiteSpace(resp.Ertmp.Server) ||
+            string.IsNullOrWhiteSpace(resp.Ertmp.StreamKey) ||
+            string.IsNullOrWhiteSpace(resp.Ertmp.FullUrl) ||
+            string.IsNullOrWhiteSpace(resp.WhipUrl))
+        {
+            throw new InvalidOperationException("推流地址返回不完整");
+        }
+        return resp;
+    }
 
     public async Task<string> FetchLivePlayUrlAsync(string streamName, CancellationToken ct = default)
     {

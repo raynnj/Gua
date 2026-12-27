@@ -111,6 +111,7 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <TextBlock
+                    x:Name="ReconnectBannerText"
                     Grid.Column="0"
                     Text="语音连接已断开"
                     FontSize="12"

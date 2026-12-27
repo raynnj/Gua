@@ -171,11 +171,25 @@ public sealed class UserProfileStore : IDisposable
         }
     }
 
+    public static string TruncateNicknameSafely(string? raw, int maxRunes = 16)
+    {
+        var trimmed = (raw ?? string.Empty).Trim();
+        if (trimmed.Length == 0) return string.Empty;
+        var sb = new StringBuilder(Math.Min(trimmed.Length, maxRunes * 2));
+        var count = 0;
+        foreach (var rune in trimmed.EnumerateRunes())
+        {
+            if (count >= maxRunes) break;
+            sb.Append(rune);
+            count++;
+        }
+        return sb.ToString();
+    }
+
     private static UserProfile Sanitize(UserProfile profile)
     {
         var uid = string.IsNullOrWhiteSpace(profile.Uid) ? GenerateShortUid() : profile.Uid.Trim();
-        var nick = (profile.Nickname ?? string.Empty).Trim();
-        if (nick.Length > 16) nick = nick[..16];
+        var nick = TruncateNicknameSafely(profile.Nickname);
 
         var avatarId = Math.Clamp(profile.AvatarId, 0, ProtocolConstants.MaxAvatarId);
         var voiceVolume = float.IsFinite(profile.VoiceVolume)

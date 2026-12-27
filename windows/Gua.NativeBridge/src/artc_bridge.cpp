@@ -128,6 +128,7 @@ public:
         const char* name,
         bool mic_enabled,
         bool initial_deafened) {
+        std::lock_guard<std::mutex> control_lock(control_mu_);
         AliRTCSdk::AliEngine* engine = nullptr;
         int32_t volume = 100;
         const std::string tok(token ? token : "");
@@ -143,7 +144,7 @@ public:
             ++active_calls_;
         }
         ActiveCallGuard guard(this);
-        // 释放 mu_ 后再调用 SDK 接口，避免同步回调重入或阻塞其他控制/发包操作
+        // 释放 mu_ 后再调用 SDK 接口，避免析构/回调竞争，同时由 control_mu_ 保证进退房与调音顺序一致
         engine->MuteAllRemoteAudio(initial_deafened);
         engine->SetPlayoutVolume(initial_deafened ? 0 : volume);
         // 进房前保持推音频流开启，闭麦仅通过 MuteLocalMic(true) 推静音帧以维持 DataChannel 活跃
@@ -153,6 +154,7 @@ public:
     }
 
     int32_t Leave() {
+        std::lock_guard<std::mutex> control_lock(control_mu_);
         AliRTCSdk::AliEngine* engine = nullptr;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -168,6 +170,7 @@ public:
     }
 
     int32_t MuteLocalMic(bool muted) {
+        std::lock_guard<std::mutex> control_lock(control_mu_);
         AliRTCSdk::AliEngine* engine = nullptr;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -180,6 +183,7 @@ public:
     }
 
     int32_t SetDeafened(bool deafened) {
+        std::lock_guard<std::mutex> control_lock(control_mu_);
         AliRTCSdk::AliEngine* engine = nullptr;
         int32_t volume = 100;
         {
@@ -196,6 +200,7 @@ public:
     }
 
     int32_t SetPlayoutVolume(int32_t volume_percent) {
+        std::lock_guard<std::mutex> control_lock(control_mu_);
         AliRTCSdk::AliEngine* engine = nullptr;
         int32_t volume = 100;
         {
@@ -389,6 +394,7 @@ private:
     };
 
     gua_artc_callbacks callbacks_{};
+    std::mutex control_mu_;
     std::mutex mu_;
     std::condition_variable call_cv_;
     int active_calls_{0};
