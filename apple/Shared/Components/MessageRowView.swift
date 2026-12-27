@@ -50,9 +50,11 @@ public struct HeaderVoiceButton: View {
 
 /// 顶栏下方紧凑断线提示条（仅在语音连接彻底断开后显示，提供手动重连入口）。
 public struct VoiceDisconnectedBannerView: View {
+    public let hint: String?
     public let onReconnect: () -> Void
 
-    public init(onReconnect: @escaping () -> Void) {
+    public init(hint: String? = nil, onReconnect: @escaping () -> Void) {
+        self.hint = hint
         self.onReconnect = onReconnect
     }
 
@@ -62,7 +64,7 @@ public struct VoiceDisconnectedBannerView: View {
                 .fill(GuaColors.liveRed)
                 .frame(width: 7, height: 7)
 
-            Text("语音连接已断开")
+            Text(hint ?? "语音连接已断开")
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(GuaColors.textPrimary)
                 .lineLimit(1)

@@ -60,4 +60,15 @@ for webp in "$EMOJI_SRC"/*.webp; do
   emoji_count=$((emoji_count + 1))
 done
 
+EXPECTED_AVATARS=36
+EXPECTED_EMOJIS=68
+if [ "$avatar_count" -ne "$EXPECTED_AVATARS" ]; then
+  echo "ERROR: Expected ${EXPECTED_AVATARS} vector avatars in ${AVATAR_SRC}, found ${avatar_count}" >&2
+  exit 1
+fi
+if [ "$emoji_count" -ne "$EXPECTED_EMOJIS" ]; then
+  echo "ERROR: Expected ${EXPECTED_EMOJIS} animated WebP emojis in ${EMOJI_SRC}, found ${emoji_count}" >&2
+  exit 1
+fi
+
 echo "Synced ${avatar_count} vector avatars and ${emoji_count} animated WebP emojis into apple/Generated/"

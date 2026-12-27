@@ -46,6 +46,7 @@ private final class OnceAction {
 public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigationDelegate {
     private static let fallbackCdnUrl = "https://g.alicdn.com/apsara-media-box/imp-web-rts-sdk/2.15.0/aliyun-rts-sdk.js"
     private static let logMessageHandlerName = "guaLog"
+    fileprivate static let errorMessageHandlerName = "guaError"
 
     public var onPlaybackError: (@MainActor (String) -> Void)?
 
@@ -150,6 +151,7 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         let teardownOnce = OnceAction {
             wv.stopLoading()
             wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.logMessageHandlerName)
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.errorMessageHandlerName)
             wv.configuration.userContentController.removeAllUserScripts()
             wv.loadHTMLString("", baseURL: nil)
             wv.removeFromSuperview()
@@ -180,6 +182,7 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
             wv.stopLoading()
             wv.navigationDelegate = nil
             wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.logMessageHandlerName)
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.errorMessageHandlerName)
             wv.configuration.userContentController.removeAllUserScripts()
             wv.loadHTMLString("", baseURL: nil)
             wv.removeFromSuperview()
@@ -227,7 +230,9 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         config.allowsAirPlayForMediaPlayback = false
 
         let userContentController = WKUserContentController()
-        userContentController.add(ScriptMessageProxy(owner: self), name: Self.logMessageHandlerName)
+        let proxy = ScriptMessageProxy(owner: self)
+        userContentController.add(proxy, name: Self.logMessageHandlerName)
+        userContentController.add(proxy, name: Self.errorMessageHandlerName)
 
         let injectedLocalSdk: Bool
         if let jsText = localSdkScript {
@@ -318,8 +323,28 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
         onPlaybackError?("直播画面加载失败，请稍后重试")
     }
 
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView else { return }
+        appendDiagnosticLog("WKWebView webContentProcessDidTerminate")
+        let hadPending = pendingUrl != nil
+        pendingUrl = nil
+        lastDispatchedUrl = nil
+        teardownWebViewNow()
+        if !isReleased && hadPending {
+            onPlaybackError?("直播画面渲染异常，请稍后重试")
+        }
+    }
+
     fileprivate func handleScriptLog(_ message: String) {
         appendDiagnosticLog("JS: \(message)")
+    }
+
+    fileprivate func handleScriptError(_ message: String) {
+        appendDiagnosticLog("JS ERROR: \(message)")
+        guard !isReleased, pendingUrl != nil else { return }
+        pendingUrl = nil
+        lastDispatchedUrl = nil
+        onPlaybackError?("直播画面加载失败，请稍后重试")
     }
 
     private static func sanitizeUrlForLog(_ raw: String) -> String {
@@ -365,6 +390,14 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
                 } catch (_) {}
               }
 
+              function reportError(msg) {
+                try {
+                  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.guaError) {
+                    window.webkit.messageHandlers.guaError.postMessage(String(msg));
+                  }
+                } catch (_) {}
+              }
+
               function sanitizeUrl(u) {
                 const s = String(u || '');
                 const i = s.indexOf('?');
@@ -387,8 +420,11 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
                 log('video resize ' + videoEl.videoWidth + 'x' + videoEl.videoHeight);
               });
               videoEl.addEventListener('error', function() {
+                if (!videoEl.srcObject) return;
                 const err = videoEl.error;
-                log('video error code=' + (err ? err.code : 'unknown') + ' msg=' + (err ? err.message : ''));
+                const detail = 'video error code=' + (err ? err.code : 'unknown') + ' msg=' + (err ? err.message : '');
+                log(detail);
+                reportError(detail);
               });
 
               function disposeClient(c) {
@@ -435,20 +471,25 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
                 const SDK = resolveSdk();
                 if (!SDK) {
                   log('AliRTS SDK missing (window.AliRTS=' + typeof window.AliRTS + ')');
+                  reportError('AliRTS SDK missing');
                   return;
                 }
                 log('subscribe start url=' + sanitizeUrl(url));
-                const c = SDK.createClient();
-                client = c;
-                if (typeof c.on === 'function') {
-                  c.on('onError', function(err) {
-                    log('client onError: ' + JSON.stringify(err || {}));
-                  });
-                  c.on('onConnectStatusChange', function(ev) {
-                    log('connectStatus: ' + JSON.stringify(ev || {}));
-                  });
-                }
+                let c = null;
                 try {
+                  c = SDK.createClient();
+                  client = c;
+                  if (typeof c.on === 'function') {
+                    c.on('onError', function(err) {
+                      if (playSeq !== seq || client !== c) return;
+                      log('client onError: ' + JSON.stringify(err || {}));
+                      reportError('client onError');
+                    });
+                    c.on('onConnectStatusChange', function(ev) {
+                      if (playSeq !== seq || client !== c) return;
+                      log('connectStatus: ' + JSON.stringify(ev || {}));
+                    });
+                  }
                   const remoteStream = await c.subscribe(url);
                   if (playSeq !== seq || client !== c) {
                     disposeClient(c);
@@ -465,13 +506,26 @@ public final class MacWebRtsLivePlayer: NSObject, LiveStreamPlayer, WKNavigation
                   const playPromise = videoEl.play();
                   if (playPromise && typeof playPromise.catch === 'function') {
                     playPromise.catch(function(err) {
+                      if (playSeq !== seq || client !== c) return;
                       log('videoEl.play() rejected: ' + (err && err.name ? err.name + ': ' + err.message : err));
+                      if (err && err.name === 'NotAllowedError' && !videoEl.muted) {
+                        currentMuted = true;
+                        videoEl.muted = true;
+                        videoEl.volume = 0;
+                        const retry = videoEl.play();
+                        if (retry && typeof retry.catch === 'function') {
+                          retry.catch(function(e2) {
+                            log('muted retry play failed: ' + (e2 && e2.message ? e2.message : e2));
+                          });
+                        }
+                      }
                     });
                   }
                 } catch (err) {
                   log('subscribe failed: ' + (err && err.message ? err.message : JSON.stringify(err || {})));
                   if (playSeq === seq && client === c) {
                     window.guaStop();
+                    reportError('subscribe failed');
                   } else {
                     disposeClient(c);
                   }
@@ -496,7 +550,11 @@ private final class ScriptMessageProxy: NSObject, WKScriptMessageHandler {
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        owner?.handleScriptLog(String(describing: message.body))
+        if message.name == MacWebRtsLivePlayer.errorMessageHandlerName {
+            owner?.handleScriptError(String(describing: message.body))
+        } else {
+            owner?.handleScriptLog(String(describing: message.body))
+        }
     }
 }
 

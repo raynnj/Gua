@@ -146,6 +146,11 @@ public struct IOSRoomScreen: View {
                 onDismiss: { fullscreenVideo = nil }
             )
         }
+        .onChange(of: viewModel.lifecycleState) { _, newState in
+            if newState == .leaving {
+                showObsSheet = false
+            }
+        }
         .fullScreenCover(item: $previewImageFile) { file in
             ImageFullscreenPreviewModal(
                 file: file,
@@ -161,7 +166,10 @@ public struct IOSRoomScreen: View {
             topHeaderBar
 
             if viewModel.voiceConnectionState == .failed {
-                VoiceDisconnectedBannerView(onReconnect: { viewModel.reconnectVoice() })
+                VoiceDisconnectedBannerView(
+                    hint: viewModel.voiceErrorHint,
+                    onReconnect: { viewModel.reconnectVoice() }
+                )
             }
 
             if viewModel.watchingStream != nil {
@@ -501,10 +509,15 @@ public struct IOSRoomScreen: View {
         let vm = viewModel
         let originSessionSeq = vm.roomSessionSeq
         vm.runRoomImportTask(expectedSessionSeq: originSessionSeq) { sessionSeq in
-            let copyWork = Task.detached(priority: .userInitiated) { () -> (url: URL, fileName: String, mime: String?)? in
-                guard !Task.isCancelled else { return nil }
+            let copyWork = Task.detached(priority: .userInitiated) { () -> Result<(url: URL, fileName: String, mime: String?), Error> in
+                guard !Task.isCancelled else { return .failure(CancellationError()) }
                 let accessed = securityScopedUrl.startAccessingSecurityScopedResource()
                 defer { if accessed { securityScopedUrl.stopAccessingSecurityScopedResource() } }
+                let resolvedUrl = securityScopedUrl.resolvingSymlinksInPath()
+                let values = try? resolvedUrl.resourceValues(forKeys: [.isRegularFileKey, .isPackageKey])
+                guard values?.isRegularFile == true, values?.isPackage != true else {
+                    return .failure(CocoaError(.fileReadNoSuchFile))
+                }
                 let fileName = securityScopedUrl.lastPathComponent.isEmpty
                     ? "file_\(Int(Date().timeIntervalSince1970))"
                     : securityScopedUrl.lastPathComponent
@@ -515,29 +528,31 @@ public struct IOSRoomScreen: View {
                     try FileManager.default.copyItem(at: securityScopedUrl, to: dest)
                     if Task.isCancelled {
                         try? FileManager.default.removeItem(at: dest)
-                        return nil
+                        return .failure(CancellationError())
                     }
                     let mime = UTType(filenameExtension: dest.pathExtension)?.preferredMIMEType
-                    return (dest, fileName, mime)
+                    return .success((dest, fileName, mime))
                 } catch {
-                    return nil
+                    return .failure(error)
                 }
             }
-            let copied = await withTaskCancellationHandler {
+            let result = await withTaskCancellationHandler {
                 await copyWork.value
             } onCancel: {
                 copyWork.cancel()
             }
 
             if Task.isCancelled || vm.roomSessionSeq != sessionSeq || vm.lifecycleState != .inRoom {
-                if let tempUrl = copied?.url {
+                if case .success(let copied) = result {
+                    let tempUrl = copied.url
                     Task.detached(priority: .utility) {
                         try? FileManager.default.removeItem(at: tempUrl)
                     }
                 }
                 return
             }
-            if let copied {
+            switch result {
+            case .success(let copied):
                 vm.sendLocalFile(
                     fileUrl: copied.url,
                     fileName: copied.fileName,
@@ -545,7 +560,9 @@ public struct IOSRoomScreen: View {
                     deleteAfterUpload: true,
                     expectedSessionSeq: sessionSeq
                 )
-            } else {
+            case .failure(let err as CocoaError) where err.code == .fileReadNoSuchFile:
+                vm.toastMessage = "暂不支持上传文件夹"
+            case .failure:
                 vm.toastMessage = "无法读取所选文件"
             }
         }

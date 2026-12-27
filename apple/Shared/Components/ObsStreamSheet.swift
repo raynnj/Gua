@@ -118,18 +118,35 @@ public struct ObsStreamSheetView: View {
                     )
                 }
             } else {
-                Text("暂未获取推流地址，请稍后重试")
-                    .font(.system(size: 13))
-                    .foregroundStyle(GuaColors.textSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 12)
-                    .background(GuaColors.inputBg)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(GuaColors.border, lineWidth: 1)
-                    )
+                HStack(spacing: 10) {
+                    Text("暂未获取推流地址，请稍后重试")
+                        .font(.system(size: 13))
+                        .foregroundStyle(GuaColors.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button {
+                        Task {
+                            await reloadCredentials()
+                        }
+                    } label: {
+                        Text("重试")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(GuaColors.accent)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(GuaColors.inputBg)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(GuaColors.border, lineWidth: 1)
+                )
             }
 
             Button {

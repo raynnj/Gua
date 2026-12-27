@@ -44,6 +44,7 @@ public final class RoomViewModel {
     public var lifecycleState: RoomLifecycleState = .idle
     public var currentRoomCode: String?
     public var voiceConnectionState: VoiceConnectionState = .connecting
+    public var voiceErrorHint: String?
     public var micEnabled: Bool = true
     public var deafened: Bool = false
     public var localSpeaking: Bool = false
@@ -87,6 +88,7 @@ public final class RoomViewModel {
     @ObservationIgnored private var livePlayTask: Task<Void, Never>?
     @ObservationIgnored private var connectTask: Task<Void, Never>?
     @ObservationIgnored private var voiceRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var reconcileGraceTask: Task<Void, Never>?
     @ObservationIgnored private var rtcEventTask: Task<Void, Never>?
     @ObservationIgnored private var uploadTask: Task<Void, Never>?
     @ObservationIgnored private var importTasks: [UUID: Task<Void, Never>] = [:]
@@ -184,10 +186,13 @@ public final class RoomViewModel {
         // 清理残留上传与会话状态
         uploadTask?.cancel()
         uploadTask = nil
+        reconcileGraceTask?.cancel()
+        reconcileGraceTask = nil
         cancelAllImportTasks()
         cancelAllDanmakuTasks()
 
         voiceConnectionState = .connecting
+        voiceErrorHint = nil
         deafened = false
         localSpeaking = false
         isBroadcastingLive = false
@@ -240,6 +245,12 @@ public final class RoomViewModel {
 
     public func reconnectVoice() {
         guard lifecycleState == .inRoom, let roomCode = currentRoomCode else { return }
+        switch voiceConnectionState {
+        case .connecting, .reconnecting:
+            return
+        case .connected, .failed:
+            break
+        }
         let sessionSeq = roomSessionSeq
         joinedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
         startVoiceConnectTask(
@@ -261,10 +272,13 @@ public final class RoomViewModel {
 
         enterTask?.cancel()
         enterTask = nil
-        connectTask?.cancel()
+        let oldConnectTask = connectTask
         connectTask = nil
+        oldConnectTask?.cancel()
         voiceRetryTask?.cancel()
         voiceRetryTask = nil
+        reconcileGraceTask?.cancel()
+        reconcileGraceTask = nil
         rtcEventTask?.cancel()
         rtcEventTask = nil
         uploadTask?.cancel()
@@ -291,6 +305,8 @@ public final class RoomViewModel {
         leaveTask?.cancel()
         leaveTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // 先等待旧建连任务收尾，杜绝取消瞬间 joinRoom 晚于 leaveRoom 落地导致退房后仍留在频道
+            await oldConnectTask?.value
             // 严格按序清理：sync.stop -> sender.stop -> rtcEngine.leaveRoom -> livePlayer.releasePlayer
             await oldSync?.stop(notifyPeers: false)
             await oldSender?.stop()
@@ -299,6 +315,7 @@ public final class RoomViewModel {
 
             self.currentRoomCode = nil
             self.voiceConnectionState = .connecting
+            self.voiceErrorHint = nil
             self.isBroadcastingLive = false
             self.watchingStream = nil
             self.watchingHostName = ""
@@ -323,6 +340,7 @@ public final class RoomViewModel {
     public func leaveRoomOnTerminate() {
         roomSessionSeq += 1
         voiceSessionSeq += 1
+        liveAttemptSeq += 1
         uploadSeq += 1
         flushPendingPrefSaves()
 
@@ -332,6 +350,10 @@ public final class RoomViewModel {
         connectTask = nil
         voiceRetryTask?.cancel()
         voiceRetryTask = nil
+        reconcileGraceTask?.cancel()
+        reconcileGraceTask = nil
+        livePlayTask?.cancel()
+        livePlayTask = nil
         rtcEventTask?.cancel()
         rtcEventTask = nil
         uploadTask?.cancel()
@@ -362,6 +384,7 @@ public final class RoomViewModel {
         rtcEngine.releaseEngineSync()
 
         currentRoomCode = nil
+        voiceErrorHint = nil
         peersSnapshot = [:]
         members = []
         messages = []
@@ -420,6 +443,8 @@ public final class RoomViewModel {
 
     public func watchStreamer(_ member: VoiceMemberUi) {
         guard lifecycleState == .inRoom, let stream = member.liveStream else { return }
+        reconcileGraceTask?.cancel()
+        reconcileGraceTask = nil
         watchingStream = stream
         watchingHostName = member.name
         suppressHostEndReconcileUntil = nil
@@ -430,6 +455,8 @@ public final class RoomViewModel {
         liveAttemptSeq += 1
         livePlayTask?.cancel()
         livePlayTask = nil
+        reconcileGraceTask?.cancel()
+        reconcileGraceTask = nil
         livePlayer?.stop()
         watchingStream = nil
         watchingHostName = ""
@@ -723,16 +750,16 @@ public final class RoomViewModel {
         attempt: Int,
         isReconnect: Bool
     ) {
-        connectTask?.cancel()
+        let previousConnectTask = connectTask
+        previousConnectTask?.cancel()
         voiceRetryTask?.cancel()
         voiceRetryTask = nil
+        reconcileGraceTask?.cancel()
+        reconcileGraceTask = nil
         voiceSessionSeq += 1
         let targetVoiceSeq = voiceSessionSeq
         voiceConnectionState = attempt == 0 ? .connecting : .reconnecting(attempt)
-
-        if isReconnect && watchingStream != nil {
-            suppressHostEndReconcileUntil = Date().addingTimeInterval(Self.reconnectHostGraceSeconds)
-        }
+        voiceErrorHint = nil
 
         connectTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -740,7 +767,9 @@ public final class RoomViewModel {
                 roomCode: roomCode,
                 sessionSeq: sessionSeq,
                 voiceSeq: targetVoiceSeq,
-                attempt: attempt
+                attempt: attempt,
+                isReconnect: isReconnect,
+                previousConnectTask: previousConnectTask
             )
         }
     }
@@ -749,10 +778,25 @@ public final class RoomViewModel {
         roomCode: String,
         sessionSeq: Int,
         voiceSeq: Int,
-        attempt: Int
+        attempt: Int,
+        isReconnect: Bool,
+        previousConnectTask: Task<Void, Never>?
     ) async {
+        // 先等待上一个建连/清理任务收敛，避免 joinRoom 与 leaveRoom 交叉乱序
+        await previousConnectTask?.value
+        guard !Task.isCancelled,
+              roomSessionSeq == sessionSeq,
+              voiceSessionSeq == voiceSeq,
+              currentRoomCode == roomCode,
+              lifecycleState == .inRoom else { return }
+
         // 先按序释放旧语音会话（重连期间不误关正在观看的直播）
-        await teardownVoiceSessionOnly(refreshUi: false, reconcileLive: false, bumpVoiceSeq: false)
+        await teardownVoiceSessionOnly(
+            expectedRoomSeq: sessionSeq,
+            expectedVoiceSeq: voiceSeq,
+            refreshUi: false,
+            reconcileLive: false
+        )
         guard !Task.isCancelled,
               roomSessionSeq == sessionSeq,
               voiceSessionSeq == voiceSeq,
@@ -846,7 +890,8 @@ public final class RoomViewModel {
                     roomCode: roomCode,
                     sessionSeq: sessionSeq,
                     voiceSeq: voiceSeq,
-                    failedAttempt: attempt
+                    failedAttempt: attempt,
+                    errorHint: nil
                 )
                 return
             }
@@ -877,16 +922,28 @@ public final class RoomViewModel {
                     break
                 }
                 switch event {
-                case .joinResult(let success, _):
+                case .joinResult(let success, let errorMessage):
                     if success {
                         self.voiceConnectionState = .connected
+                        self.voiceErrorHint = nil
+                        // 全量重放当前音频控制状态，避免等待建连期间的操作丢失
+                        self.rtcEngine.setMicMuted(!self.micEnabled)
+                        self.rtcEngine.setPlayoutVolume(self.profile.voiceVolume)
+                        self.rtcEngine.setDeafened(self.deafened)
+                        if isReconnect && self.watchingStream != nil {
+                            self.scheduleHostEndReconcileAfterGrace(
+                                sessionSeq: sessionSeq,
+                                voiceSeq: voiceSeq
+                            )
+                        }
                         await sync.start()
                     } else {
                         self.scheduleVoiceJoinFailure(
                             roomCode: roomCode,
                             sessionSeq: sessionSeq,
                             voiceSeq: voiceSeq,
-                            failedAttempt: attempt
+                            failedAttempt: attempt,
+                            errorHint: errorMessage
                         )
                         return
                     }
@@ -905,11 +962,12 @@ public final class RoomViewModel {
                         self.localSpeaking = localSpeak
                         self.refreshMembersUi()
                     }
-                case .connectionLost:
+                case .connectionLost(let reason):
                     self.scheduleVoicePermanentDisconnect(
                         roomCode: roomCode,
                         sessionSeq: sessionSeq,
-                        voiceSeq: voiceSeq
+                        voiceSeq: voiceSeq,
+                        reason: reason
                     )
                     return
                 }
@@ -937,14 +995,16 @@ public final class RoomViewModel {
         roomCode: String,
         sessionSeq: Int,
         voiceSeq: Int,
-        failedAttempt: Int
+        failedAttempt: Int,
+        errorHint: String?
     ) {
         guard roomSessionSeq == sessionSeq,
               voiceSessionSeq == voiceSeq,
               currentRoomCode == roomCode,
               lifecycleState == .inRoom else { return }
 
-        connectTask?.cancel()
+        let oldConnectTask = connectTask
+        oldConnectTask?.cancel()
         voiceRetryTask?.cancel()
         voiceRetryTask = nil
         voiceSessionSeq += 1
@@ -952,8 +1012,20 @@ public final class RoomViewModel {
 
         connectTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            await oldConnectTask?.value
+            guard !Task.isCancelled,
+                  self.roomSessionSeq == sessionSeq,
+                  self.voiceSessionSeq == teardownSeq,
+                  self.currentRoomCode == roomCode,
+                  self.lifecycleState == .inRoom else { return }
+
             // 重连清理期间不误杀正在观看的直播
-            await self.teardownVoiceSessionOnly(refreshUi: true, reconcileLive: false, bumpVoiceSeq: false)
+            await self.teardownVoiceSessionOnly(
+                expectedRoomSeq: sessionSeq,
+                expectedVoiceSeq: teardownSeq,
+                refreshUi: true,
+                reconcileLive: false
+            )
             guard !Task.isCancelled,
                   self.roomSessionSeq == sessionSeq,
                   self.voiceSessionSeq == teardownSeq,
@@ -981,8 +1053,10 @@ public final class RoomViewModel {
                     )
                 }
             } else {
+                let hint = errorHint ?? "语音连接失败，请检查网络后重试"
                 self.voiceConnectionState = .failed
-                self.toastMessage = "语音连接失败，请检查网络后重试"
+                self.voiceErrorHint = hint
+                self.toastMessage = hint
             }
         }
     }
@@ -990,14 +1064,16 @@ public final class RoomViewModel {
     private func scheduleVoicePermanentDisconnect(
         roomCode: String,
         sessionSeq: Int,
-        voiceSeq: Int
+        voiceSeq: Int,
+        reason: String?
     ) {
         guard roomSessionSeq == sessionSeq,
               voiceSessionSeq == voiceSeq,
               currentRoomCode == roomCode,
               lifecycleState == .inRoom else { return }
 
-        connectTask?.cancel()
+        let oldConnectTask = connectTask
+        oldConnectTask?.cancel()
         voiceRetryTask?.cancel()
         voiceRetryTask = nil
         voiceSessionSeq += 1
@@ -1005,29 +1081,43 @@ public final class RoomViewModel {
 
         connectTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // 断线时保留正在观看的直播（由用户点击关闭或重连恢复），仅释放语音会话
-            await self.teardownVoiceSessionOnly(refreshUi: true, reconcileLive: false, bumpVoiceSeq: false)
+            await oldConnectTask?.value
             guard !Task.isCancelled,
                   self.roomSessionSeq == sessionSeq,
                   self.voiceSessionSeq == teardownSeq,
                   self.currentRoomCode == roomCode,
                   self.lifecycleState == .inRoom else { return }
+
+            // 断线时保留正在观看的直播（由用户点击关闭或重连恢复），仅释放语音会话
+            await self.teardownVoiceSessionOnly(
+                expectedRoomSeq: sessionSeq,
+                expectedVoiceSeq: teardownSeq,
+                refreshUi: true,
+                reconcileLive: false
+            )
+            guard !Task.isCancelled,
+                  self.roomSessionSeq == sessionSeq,
+                  self.voiceSessionSeq == teardownSeq,
+                  self.currentRoomCode == roomCode,
+                  self.lifecycleState == .inRoom else { return }
+            let hint = reason ?? "语音连接已断开"
             self.voiceConnectionState = .failed
-            self.toastMessage = "语音连接已断开"
+            self.voiceErrorHint = hint
+            self.toastMessage = hint
         }
     }
 
     /// 按序释放底层语音与数据通道会话（复用全局 AliRtcEngine 单例，保留当前房间号与聊天记录供房内「重新连接」）。
     private func teardownVoiceSessionOnly(
+        expectedRoomSeq: Int,
+        expectedVoiceSeq: Int,
         refreshUi: Bool,
-        reconcileLive: Bool,
-        bumpVoiceSeq: Bool = true
+        reconcileLive: Bool
     ) async {
-        if bumpVoiceSeq {
-            voiceSessionSeq += 1
-        }
         voiceRetryTask?.cancel()
         voiceRetryTask = nil
+        reconcileGraceTask?.cancel()
+        reconcileGraceTask = nil
 
         let oldEventTask = rtcEventTask
         rtcEventTask = nil
@@ -1043,8 +1133,18 @@ public final class RoomViewModel {
 
         await oldSync?.stop(notifyPeers: false)
         await oldSender?.stop()
+        guard !Task.isCancelled,
+              roomSessionSeq == expectedRoomSeq,
+              voiceSessionSeq == expectedVoiceSeq else {
+            return
+        }
         await rtcEngine.leaveRoom()
 
+        guard !Task.isCancelled,
+              roomSessionSeq == expectedRoomSeq,
+              voiceSessionSeq == expectedVoiceSeq else {
+            return
+        }
         localSpeaking = false
         lastPeersRevision = 0
         peersSnapshot = [:]
@@ -1160,6 +1260,7 @@ public final class RoomViewModel {
 
         let player: any LiveStreamPlayer
         if let existing = livePlayer {
+            existing.stop()
             player = existing
         } else {
             let created = makeLiveStreamPlayer()
@@ -1197,6 +1298,26 @@ public final class RoomViewModel {
         }
     }
 
+    private func scheduleHostEndReconcileAfterGrace(sessionSeq: Int, voiceSeq: Int) {
+        reconcileGraceTask?.cancel()
+        reconcileGraceTask = nil
+        guard watchingStream != nil else {
+            suppressHostEndReconcileUntil = nil
+            return
+        }
+        suppressHostEndReconcileUntil = Date().addingTimeInterval(Self.reconnectHostGraceSeconds)
+        reconcileGraceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.reconnectHostGraceSeconds))
+            guard !Task.isCancelled,
+                  let self,
+                  self.roomSessionSeq == sessionSeq,
+                  self.voiceSessionSeq == voiceSeq,
+                  self.lifecycleState == .inRoom else { return }
+            self.reconcileGraceTask = nil
+            self.reconcileWatchingHost()
+        }
+    }
+
     private func reconcileWatchingHost() {
         guard let watching = watchingStream else { return }
         if watching == profile.uid {
@@ -1206,6 +1327,8 @@ public final class RoomViewModel {
             return
         }
         if let host = peersSnapshot.values.first(where: { $0.liveStream == watching }) {
+            reconcileGraceTask?.cancel()
+            reconcileGraceTask = nil
             suppressHostEndReconcileUntil = nil
             if host.name != watchingHostName {
                 watchingHostName = host.name
@@ -1215,6 +1338,8 @@ public final class RoomViewModel {
             if let graceUntil = suppressHostEndReconcileUntil, Date() < graceUntil {
                 return
             }
+            reconcileGraceTask?.cancel()
+            reconcileGraceTask = nil
             suppressHostEndReconcileUntil = nil
             stopWatchingLive()
             toastMessage = "主播已结束直播"
@@ -1468,10 +1593,10 @@ public final class OrientationManager {
             return
         }
         let target: UIInterfaceOrientationMask = landscape ? .landscapeRight : .portrait
-        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
         for window in windowScene.windows {
             window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
         }
+        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
         #endif
     }
 }

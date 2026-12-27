@@ -80,6 +80,35 @@ final class EdgeApiClientTests: XCTestCase {
         let play = try await client.fetchLivePlayUrl(streamName: "u1")
         XCTAssertEqual(play, "artc://play.example.com/gua/u1?auth_key=k")
     }
+
+    func testEdgeApiClientRejectsBlankLivePushFields() async {
+        let invalidPayloads = [
+            #"{"ertmp":{"server":"   ","streamKey":"k","fullUrl":"rtmp://push/k"},"whipUrl":"https://push/whip","expireAt":1}"#,
+            #"{"ertmp":{"server":"rtmp://push","streamKey":"","fullUrl":"rtmp://push/k"},"whipUrl":"https://push/whip","expireAt":1}"#,
+            #"{"ertmp":{"server":"rtmp://push","streamKey":"k","fullUrl":""},"whipUrl":"https://push/whip","expireAt":1}"#,
+            #"{"ertmp":{"server":"rtmp://push","streamKey":"k","fullUrl":"rtmp://push/k"},"whipUrl":"  ","expireAt":1}"#
+        ]
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockEdgeURLProtocol.self]
+        let session = URLSession(configuration: sessionConfig)
+        let client = EdgeApiClient(
+            config: CloudConfig(apiBaseUrl: "https://app.example.com/gua", appToken: "shared-secret"),
+            session: session
+        )
+        defer { MockEdgeURLProtocol.setHandler(nil) }
+
+        for payload in invalidPayloads {
+            MockEdgeURLProtocol.setHandler { _ in (200, Data(payload.utf8)) }
+            do {
+                _ = try await client.fetchLivePushCredentials(streamName: "u1")
+                XCTFail("Expected emptyPayload error for invalid payload: \(payload)")
+            } catch EdgeApiError.emptyPayload {
+                // expected
+            } catch {
+                XCTFail("Unexpected error type: \(error)")
+            }
+        }
+    }
 }
 
 private final class MockEdgeURLProtocol: URLProtocol, @unchecked Sendable {

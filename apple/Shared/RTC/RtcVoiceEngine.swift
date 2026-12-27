@@ -66,6 +66,7 @@ public final class NoOpRtcVoiceEngine: RtcVoiceEngine, @unchecked Sendable {
         initialDeafened: Bool,
         listener: any RtcVoiceListener
     ) async {
+        guard !Task.isCancelled else { return }
         listener.onJoinResult(success: true, errorMessage: nil)
     }
 

@@ -172,10 +172,14 @@
 
 #if GUA_HAS_ALI_PLAYER
 - (void)onError:(AliPlayer *)player errorModel:(AVPErrorModel *)errorModel {
-    void (^handler)(NSString *) = self.onPlaybackError;
-    if (!handler) return;
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
-        handler(@"直播画面加载失败，请稍后重试");
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.player != player) return;
+        void (^handler)(NSString *) = strongSelf.onPlaybackError;
+        if (handler) {
+            handler(@"直播画面加载失败，请稍后重试");
+        }
     });
 }
 #endif

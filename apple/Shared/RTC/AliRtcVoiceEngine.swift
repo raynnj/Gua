@@ -47,6 +47,7 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
         initialDeafened: Bool,
         listener: any RtcVoiceListener
     ) async {
+        guard !Task.isCancelled else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             serialQueue.async { [weak self] in
                 defer { continuation.resume() }
@@ -175,6 +176,7 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
 
         let ret = rtc.joinChannel(base64Token, channelId: nil, userId: nil, name: displayName) { [weak self, weak listener] errCode, _, _, _ in
             guard let self else { return }
+            let capturedListener = listener
             self.serialQueue.async {
                 guard self.joinGeneration == expectedGen else { return }
                 if errCode != 0 {
@@ -182,9 +184,9 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
                     self.setListener(nil)
                     self.stopObservingAudioInterruptionsOnQueue()
                     self.deactivateAudioSessionOnQueue()
-                    listener?.onJoinResult(success: false, errorMessage: "进入语音房间失败，请稍后重试")
+                    capturedListener?.onJoinResult(success: false, errorMessage: "进入语音房间失败，请稍后重试")
                 } else {
-                    listener?.onJoinResult(success: true, errorMessage: nil)
+                    capturedListener?.onJoinResult(success: true, errorMessage: nil)
                 }
             }
         }
@@ -430,6 +432,7 @@ public final class AliRtcVoiceEngine: RtcVoiceEngine, @unchecked Sendable {
         initialDeafened: Bool,
         listener: any RtcVoiceListener
     ) async {
+        guard !Task.isCancelled else { return }
         listener.onJoinResult(success: true, errorMessage: nil)
     }
 

@@ -47,24 +47,35 @@ normalize_macos_framework() {
   done
 }
 
-# 1. 拉取官方阿里云 ARTC macOS Framework（AliRTCSdk.framework）
-if [ ! -d "$MAC_FW_DIR/AliRTCSdk.framework" ]; then
-  echo "Fetching macOS AliRTCSdk.framework from MediaBox-Demos/amdemos-artc..."
-  TMP_CLONE="$(mktemp -d)"
-  trap 'rm -rf "$TMP_CLONE"' EXIT
-  git clone --depth=1 --filter=blob:none --sparse \
-    https://github.com/MediaBox-Demos/amdemos-artc.git "$TMP_CLONE/artc"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# 1. 拉取官方阿里云 ARTC macOS Framework（AliRTCSdk.framework，固定 commit SHA 确保构建可复现）
+ARTC_DEMO_COMMIT="1816981667a959bc01135e6ab6e037b8c3469dbb"
+if [ ! -f "$MAC_FW_DIR/AliRTCSdk.framework/Versions/A/AliRTCSdk" ]; then
+  echo "Fetching macOS AliRTCSdk.framework from MediaBox-Demos/amdemos-artc@${ARTC_DEMO_COMMIT}..."
+  rm -rf "$MAC_FW_DIR/AliRTCSdk.framework"
+  git init "$TMP_DIR/artc"
   (
-    cd "$TMP_CLONE/artc"
+    cd "$TMP_DIR/artc"
+    git remote add origin https://github.com/MediaBox-Demos/amdemos-artc.git
     git sparse-checkout set Mac/ARTCExample/AliRTCSdk.framework
+    git fetch --depth=1 --filter=blob:none origin "$ARTC_DEMO_COMMIT"
+    git checkout --detach FETCH_HEAD
   )
-  cp -R "$TMP_CLONE/artc/Mac/ARTCExample/AliRTCSdk.framework" "$MAC_FW_DIR/AliRTCSdk.framework"
+  STAGE_FW="$TMP_DIR/AliRTCSdk.framework"
+  cp -R "$TMP_DIR/artc/Mac/ARTCExample/AliRTCSdk.framework" "$STAGE_FW"
+  normalize_macos_framework "$STAGE_FW"
+  if [ ! -f "$STAGE_FW/Versions/A/AliRTCSdk" ]; then
+    echo "ERROR: AliRTCSdk.framework binary missing after extraction" >&2
+    exit 1
+  fi
+  mv "$STAGE_FW" "$MAC_FW_DIR/AliRTCSdk.framework"
   echo "Fetched macOS AliRTCSdk.framework"
 else
   echo "macOS AliRTCSdk.framework already present"
+  normalize_macos_framework "$MAC_FW_DIR/AliRTCSdk.framework"
 fi
-
-normalize_macos_framework "$MAC_FW_DIR/AliRTCSdk.framework"
 
 # 2. 准备 RTS 2.0 Web SDK（供 macOS 原生 WKWebView 离线拉取 artc:// 直播流）
 RTS_JS_OUT="$MAC_RES_DIR/aliyun-rts-sdk.js"
@@ -81,23 +92,23 @@ rts_js_size() {
 
 if [ "$(rts_js_size "$RTS_JS_OUT")" -lt "$MIN_RTS_JS_BYTES" ]; then
   rm -f "$RTS_JS_OUT"
-  LOCAL_NPM_JS="$REPO_ROOT/electron/renderer/node_modules/aliyun-rts-sdk/dist/aliyun-rts-sdk-without-polyfill.js"
-  LOCAL_NPM_JS_ALT="$REPO_ROOT/electron/renderer/node_modules/aliyun-rts-sdk/dist/aliyun-rts-sdk.js"
-  if [ -f "$LOCAL_NPM_JS" ] && [ "$(rts_js_size "$LOCAL_NPM_JS")" -ge "$MIN_RTS_JS_BYTES" ]; then
-    cp "$LOCAL_NPM_JS" "$RTS_JS_OUT"
-  elif [ -f "$LOCAL_NPM_JS_ALT" ] && [ "$(rts_js_size "$LOCAL_NPM_JS_ALT")" -ge "$MIN_RTS_JS_BYTES" ]; then
-    cp "$LOCAL_NPM_JS_ALT" "$RTS_JS_OUT"
-  else
-    echo "Downloading aliyun-rts-sdk.js v${RTS_SDK_VERSION} for macOS RTS player..."
-    if ! curl -fsSL --retry 3 --retry-delay 2 \
-      "https://g.alicdn.com/apsara-media-box/imp-web-rts-sdk/${RTS_SDK_VERSION}/aliyun-rts-sdk.js" \
-      -o "$RTS_JS_OUT"; then
-      echo "Primary CDN failed, trying unpkg mirror for aliyun-rts-sdk@${RTS_SDK_VERSION}..."
-      curl -fsSL --retry 3 --retry-delay 2 \
-        "https://unpkg.com/aliyun-rts-sdk@${RTS_SDK_VERSION}/dist/aliyun-rts-sdk.js" \
-        -o "$RTS_JS_OUT"
-    fi
+  RTS_JS_STAGE="$TMP_DIR/aliyun-rts-sdk.js"
+  echo "Downloading aliyun-rts-sdk.js v${RTS_SDK_VERSION} for macOS RTS player..."
+  if ! curl -fsSL --retry 3 --retry-delay 2 \
+    "https://g.alicdn.com/apsara-media-box/imp-web-rts-sdk/${RTS_SDK_VERSION}/aliyun-rts-sdk.js" \
+    -o "$RTS_JS_STAGE"; then
+    echo "Primary CDN failed, trying unpkg mirror for aliyun-rts-sdk@${RTS_SDK_VERSION}..."
+    rm -f "$RTS_JS_STAGE"
+    curl -fsSL --retry 3 --retry-delay 2 \
+      "https://unpkg.com/aliyun-rts-sdk@${RTS_SDK_VERSION}/dist/aliyun-rts-sdk.js" \
+      -o "$RTS_JS_STAGE"
   fi
+  STAGE_RTS_SIZE="$(rts_js_size "$RTS_JS_STAGE")"
+  if [ "$STAGE_RTS_SIZE" -lt "$MIN_RTS_JS_BYTES" ]; then
+    echo "ERROR: downloaded aliyun-rts-sdk.js is too small (${STAGE_RTS_SIZE} bytes)" >&2
+    exit 1
+  fi
+  mv "$RTS_JS_STAGE" "$RTS_JS_OUT"
 fi
 
 FINAL_RTS_SIZE="$(rts_js_size "$RTS_JS_OUT")"

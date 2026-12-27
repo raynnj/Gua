@@ -122,7 +122,7 @@ public struct MacAudioDevicePopover: View {
                     .background(GuaColors.inputBg)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else {
-                VStack(spacing: 4) {
+                let listContent = VStack(spacing: 4) {
                     ForEach(devices) { device in
                         let isSelected = device.id == selectedId
                         Button {
@@ -151,6 +151,14 @@ public struct MacAudioDevicePopover: View {
                         }
                         .buttonStyle(.plain)
                     }
+                }
+                if devices.count > 4 {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        listContent
+                    }
+                    .frame(height: 156)
+                } else {
+                    listContent
                 }
             }
         }

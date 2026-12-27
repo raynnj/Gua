@@ -139,17 +139,24 @@ public final class EdgeApiClient: Sendable {
             path: "/api/artc/token",
             body: ArtcTokenRequest(channelId: channelId, userId: userId)
         )
-        guard !resp.token.isEmpty else {
+        guard !resp.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw EdgeApiError.emptyPayload
         }
         return resp.token
     }
 
     public func fetchLivePushCredentials(streamName: String) async throws -> LivePushCredentialsResponse {
-        try await postJson(
+        let resp: LivePushCredentialsResponse = try await postJson(
             path: "/api/live/push",
             body: LiveStreamRequest(streamName: streamName)
         )
+        guard !resp.ertmp.server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !resp.ertmp.streamKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !resp.ertmp.fullUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !resp.whipUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw EdgeApiError.emptyPayload
+        }
+        return resp
     }
 
     public func fetchLivePlayUrl(streamName: String) async throws -> String {
@@ -157,7 +164,7 @@ public final class EdgeApiClient: Sendable {
             path: "/api/live/play",
             body: LiveStreamRequest(streamName: streamName)
         )
-        guard !resp.playUrl.isEmpty else {
+        guard !resp.playUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw EdgeApiError.emptyPayload
         }
         return resp.playUrl
