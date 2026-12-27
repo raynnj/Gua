@@ -308,18 +308,19 @@ async function main() {
   });
 
   moveNightlyTagRef({ repo: opts.repo, tag: opts.tag, sha: opts.sha });
+
+  await uploadAssetsWithRetry({
+    repo: opts.repo,
+    tag: opts.tag,
+    files: opts.files,
+  });
+
   pruneStalePlatformAssets({
     repo: opts.repo,
     tag: opts.tag,
     platform: opts.platform,
     newFiles: opts.files,
     releaseInfo,
-  });
-
-  await uploadAssetsWithRetry({
-    repo: opts.repo,
-    tag: opts.tag,
-    files: opts.files,
   });
 }
 

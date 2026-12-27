@@ -12,6 +12,7 @@ on:
     paths:
       - 'edge/**'
       - 'specs/**'
+      - '.github/workflows/edge-test.yml'
   workflow_dispatch:
 
 jobs:
@@ -30,6 +31,7 @@ jobs:
           git init --object-format="$OBJ_FMT" .
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
+          echo "::add-mask::$AUTH_HEADER"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
             fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
           git checkout --detach FETCH_HEAD
