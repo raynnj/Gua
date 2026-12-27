@@ -13,7 +13,7 @@
 - **错误响应格式**（JSON）：
   ```json
   {
-    "error": "UNAUTHORIZED | BAD_REQUEST | FORBIDDEN | FEATURE_DISABLED | UPSTREAM_ERROR",
+    "error": "UNAUTHORIZED | BAD_REQUEST | FORBIDDEN | NOT_FOUND | METHOD_NOT_ALLOWED | FEATURE_DISABLED | UPSTREAM_ERROR | INTERNAL_ERROR",
     "message": "面向排障的简短说明"
   }
   ```
@@ -84,9 +84,9 @@
 
 ### 3.1 对象路径规范
 - 客户端生成的相对存储路径 `storagePath` 格式为：`<yyyyMMdd>/<12位小写十六进制>[.<ext>]`（例如 `20261226/a1b2c3d4e5f6.webp`）。
-- 严格校验正则：`^[0-9]{8}/[a-zA-Z0-9._-]{1,64}$`（禁止 `..`、双斜杠或越权访问其他目录如 `downloads/`）。
+- 严格校验正则：`^[0-9]{8}/[a-zA-Z0-9._-]{1,64}$`（禁止 `..`、双斜杠或越权访问其他目录如根目录安装包 `/`、版本目录 `/v*`）。
 - 聊天 `FileBody.url` 中广播干净无签名的访问地址：`{BASE}/storage/<storagePath>`（例如 `https://app.example.com/gua/storage/20261226/a1b2c3d4e5f6.webp`）。
-- 服务端映射到私有 OSS 的 ObjectKey 为 `${GUA_OSS_KEY_PREFIX}${storagePath}`，默认 `GUA_OSS_KEY_PREFIX = "gua/storage/"`，从而与 `https://app.example.com/gua/storage/...` 路径 **1:1 精确对齐**，ESA 原生回源私有 OSS 时**无需配置 URL 重写规则**。
+- 服务端映射到私有 OSS 的 ObjectKey 为 `${GUA_OSS_KEY_PREFIX}${storagePath}`，默认按 `GUA_BASE_PATH` 自动推导（默认 `/gua` 对应 `gua/storage/`，根域名挂载 `/` 或空串对应 `storage/`），从而与 `{BASE}/storage/...` 路径 **1:1 精确对齐**，ESA 原生回源私有 OSS 时**无需配置 URL 重写规则**。
 
 ### 3.2 上传代理（边缘函数普通模式，需 `X-Gua-Token`）
 支持单文件直传及 5 MB 分片并发上传/断点续传，边缘函数校验令牌与路径白名单后现场加 OSS V1 `Authorization` 流式转发至 OSS 并将状态码、`ETag`、响应体原样返回：

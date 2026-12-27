@@ -62,7 +62,7 @@
 ```
 
 - `avatar`：预设头像索引 `0..35`（共 36 套，涵盖萌宠、人物、奇幻、美食、潮玩等多元风格，见 `shared/avatars/manifest.json`）。
-- `liveStream`：可选字符串；非空即表示正在直播（无标题字段，各端默认使用自身 `uid`），观众端以此拼接 RTS 拉流地址。
+- `liveStream`：可选字符串；非空即表示正在直播（无标题字段，各端默认使用自身 `uid`），观众端持该 `streamName` 向边缘函数 `POST {BASE}/api/live/play` 请求短期鉴权 RTS 拉流地址。
 
 ### 3.2 `chat`（仅 2 种消息类型，纯内存实时收发）
 
@@ -107,7 +107,7 @@
     "type": "file",
     "body": {
       "kind": "image",
-      "url": "https://bucket.oss-cn-hangzhou.aliyuncs.com/gua/20261215/a1b2.webp",
+      "url": "https://app.example.com/gua/storage/20261215/a1b2c3d4e5f6.webp",
       "fileName": "boss.webp",
       "mime": "image/webp",
       "size": 524280,

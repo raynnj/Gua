@@ -50,7 +50,7 @@
       "type": "file",
       "body": {
         "kind": "image",
-        "url": "https://bucket.oss-cn-hangzhou.aliyuncs.com/gua/20261215/boss.webp",
+        "url": "https://app.example.com/gua/storage/20261215/a1b2c3d4e5f6.webp",
         "fileName": "boss.webp",
         "mime": "image/webp",
         "size": 524280,
