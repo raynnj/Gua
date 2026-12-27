@@ -325,7 +325,7 @@ fun RoomScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "语音连接已断开",
+                    text = state.voiceErrorHint ?: "语音连接已断开",
                     color = Color(0xFFFCA5A5),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium

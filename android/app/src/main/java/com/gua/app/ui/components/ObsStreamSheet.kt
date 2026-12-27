@@ -53,8 +53,9 @@ fun ObsStreamSheet(
     var loading by remember { mutableStateOf(true) }
     var credentials by remember { mutableStateOf<BroadcastCredentials?>(null) }
     var copiedKey by remember { mutableStateOf<String?>(null) }
+    var reloadTrigger by remember { mutableStateOf(0) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(reloadTrigger) {
         loading = true
         credentials = getFreshCredentials()
         loading = false
@@ -97,11 +98,25 @@ fun ObsStreamSheet(
                     )
                 }
             } else if (credentials == null) {
-                Text(
-                    text = "暂未获取推流地址，请稍后重试",
-                    fontSize = 13.sp,
-                    color = GuaColors.TextSecondary
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "暂未获取推流地址，请稍后重试",
+                        fontSize = 13.sp,
+                        color = GuaColors.TextSecondary
+                    )
+                    TextButton(onClick = { reloadTrigger++ }) {
+                        Text(
+                            text = "重试",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = GuaColors.Accent
+                        )
+                    }
+                }
             } else {
                 val activeCreds = credentials!!
                 Text(

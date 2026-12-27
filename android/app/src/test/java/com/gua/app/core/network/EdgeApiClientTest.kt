@@ -139,4 +139,68 @@ class EdgeApiClientTest {
             thread.join(1_000L)
         }
     }
+
+    @Test
+    fun `EdgeApiClient rejects blank credentials payloads and nickname truncation preserves surrogate pairs`() = runTest {
+        val responses = ArrayDeque(
+            listOf(
+                """{"token":"   ","expireAt":1766793600}""",
+                """{"ertmp":{"server":"","streamKey":"k","fullUrl":"f"},"whipUrl":"https://w"}""",
+                """{"playUrl":""}"""
+            )
+        )
+        val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val thread = Thread {
+            repeat(3) {
+                runCatching {
+                    server.accept().use { socket ->
+                        val input = socket.getInputStream()
+                        val headerBuf = ByteArrayOutputStream()
+                        var p3 = 0; var p2 = 0; var p1 = 0
+                        while (true) {
+                            val b = input.read()
+                            if (b < 0) break
+                            headerBuf.write(b)
+                            if (p3 == '\r'.code && p2 == '\n'.code && p1 == '\r'.code && b == '\n'.code) break
+                            p3 = p2; p2 = p1; p1 = b
+                        }
+                        val lines = headerBuf.toString(StandardCharsets.UTF_8.name()).split("\r\n")
+                        val len = lines.drop(1)
+                            .firstOrNull { it.lowercase(Locale.US).startsWith("content-length:") }
+                            ?.substringAfter(':')?.trim()?.toIntOrNull() ?: 0
+                        if (len > 0) input.readNBytes(len)
+                        val bodyBytes = responses.removeFirst().toByteArray(StandardCharsets.UTF_8)
+                        val respHead = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n"
+                        socket.getOutputStream().apply {
+                            write(respHead.toByteArray(StandardCharsets.US_ASCII))
+                            write(bodyBytes)
+                            flush()
+                        }
+                    }
+                }
+            }
+        }.apply { start() }
+
+        try {
+            val client = EdgeApiClient(
+                CloudConfig(
+                    apiBaseUrl = "http://127.0.0.1:${server.localPort}/gua",
+                    appToken = "secret-shared-token"
+                )
+            )
+            assertTrue(client.fetchArtcToken("room_1", "u1").isFailure)
+            assertTrue(client.fetchLivePushCredentials("u1").isFailure)
+            assertTrue(client.fetchLivePlayUrl("u1").isFailure)
+            thread.join(3_000L)
+        } finally {
+            runCatching { server.close() }
+            thread.join(1_000L)
+        }
+
+        // 15 ASCII chars + 1 supplementary Emoji (2 UTF-16 code units) must stay intact as 16 code points
+        val withEmoji = "abcdefghijklmno😀extra"
+        val truncated = com.gua.app.core.storage.UserPrefsRepository.truncateNicknameSafely(withEmoji, 16)
+        assertEquals("abcdefghijklmno😀", truncated)
+        assertTrue(truncated.none { Character.isHighSurrogate(it) && truncated.indexOf(it) == truncated.lastIndex })
+    }
 }

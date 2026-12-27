@@ -64,9 +64,24 @@ class UserPrefsRepository(private val context: Context) {
     }
 
     suspend fun updateNickname(nickname: String) {
-        val clean = nickname.trim().take(16)
+        val clean = truncateNicknameSafely(nickname)
         if (clean.isNotEmpty()) {
             context.guaPrefs.edit { it[Keys.NICKNAME] = clean }
+        }
+    }
+
+    companion object {
+        fun truncateNicknameSafely(raw: String, maxCodePoints: Int = 16): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            var index = 0
+            var count = 0
+            while (index < trimmed.length && count < maxCodePoints) {
+                val cp = trimmed.codePointAt(index)
+                index += Character.charCount(cp)
+                count++
+            }
+            return trimmed.substring(0, index)
         }
     }
 

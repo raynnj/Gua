@@ -128,19 +128,32 @@ class EdgeApiClient(
         postJson<ArtcTokenRequest, ArtcTokenResponse>(
             path = "/api/artc/token",
             body = ArtcTokenRequest(channelId = channelId, userId = userId)
-        ).map { it.token }
+        ).mapCatching { resp ->
+            resp.token.trim().ifEmpty { throw IOException("语音连接凭证为空") }
+        }
 
     suspend fun fetchLivePushCredentials(streamName: String): Result<LivePushCredentialsResponse> =
-        postJson(
+        postJson<LiveStreamRequest, LivePushCredentialsResponse>(
             path = "/api/live/push",
             body = LiveStreamRequest(streamName = streamName)
-        )
+        ).mapCatching { resp ->
+            if (resp.ertmp.server.isBlank() ||
+                resp.ertmp.streamKey.isBlank() ||
+                resp.ertmp.fullUrl.isBlank() ||
+                resp.whipUrl.isBlank()
+            ) {
+                throw IOException("推流地址返回不完整")
+            }
+            resp
+        }
 
     suspend fun fetchLivePlayUrl(streamName: String): Result<String> =
         postJson<LiveStreamRequest, LivePlayResponse>(
             path = "/api/live/play",
             body = LiveStreamRequest(streamName = streamName)
-        ).map { it.playUrl }
+        ).mapCatching { resp ->
+            resp.playUrl.trim().ifEmpty { throw IOException("直播拉流地址为空") }
+        }
 
     private suspend inline fun <reified Req, reified Resp> postJson(
         path: String,

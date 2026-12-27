@@ -132,6 +132,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var notificationPermissionPrompted: Boolean = false
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.ensureVoiceKeepAliveRunning()
+    }
+
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
@@ -142,10 +149,12 @@ class MainActivity : ComponentActivity() {
         if (!hasMicPermission()) {
             needed += Manifest.permission.RECORD_AUDIO
         }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+        if (!notificationPermissionPrompted &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             needed += Manifest.permission.POST_NOTIFICATIONS
+            notificationPermissionPrompted = true
         }
         if (needed.isEmpty()) {
             viewModel.enterRoom(roomCode)

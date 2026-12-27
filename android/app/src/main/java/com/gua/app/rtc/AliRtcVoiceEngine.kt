@@ -43,7 +43,7 @@ class AliRtcVoiceEngine(
         initialVoiceVolume: Int,
         initialDeafened: Boolean,
         listener: RtcVoiceListener
-    ) = withContext(rtcDispatcher) {
+    ): Long = withContext(rtcDispatcher) {
         val token = ++nextSessionToken
         this@AliRtcVoiceEngine.listener = listener
         this@AliRtcVoiceEngine.activeSessionToken = token
@@ -82,12 +82,14 @@ class AliRtcVoiceEngine(
         if (code != 0 && activeSessionToken == token) {
             listener.onJoinResult(false, "进入语音房间失败，请稍后重试")
         }
+        token
     }
 
-    override suspend fun leaveRoom() {
-        activeSessionToken = 0L
-        listener = null
+    override suspend fun leaveRoom(expectedSessionToken: Long?) {
         withContext(NonCancellable + rtcDispatcher) {
+            if (expectedSessionToken != null && activeSessionToken != expectedSessionToken) {
+                return@withContext
+            }
             activeSessionToken = 0L
             listener = null
             engine?.apply {
@@ -109,8 +111,8 @@ class AliRtcVoiceEngine(
     }
 
     override fun setDeafened(deafened: Boolean) {
-        isDeafened = deafened
         controlScope.launch {
+            isDeafened = deafened
             runCatching {
                 engine?.setPlayoutVolume(if (deafened) 0 else savedVoiceVolume)
             }
@@ -119,8 +121,8 @@ class AliRtcVoiceEngine(
 
     override fun setPlayoutVolume(volume: Int) {
         val clamped = volume.coerceIn(0, 200)
-        savedVoiceVolume = clamped
         controlScope.launch {
+            savedVoiceVolume = clamped
             if (!isDeafened) {
                 runCatching { engine?.setPlayoutVolume(clamped) }
             }

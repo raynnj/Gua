@@ -90,6 +90,7 @@ data class GuaUiState(
     ),
     val currentRoomCode: String? = null,
     val voiceConnectionState: VoiceConnectionState = VoiceConnectionState.CONNECTING,
+    val voiceErrorHint: String? = null,
     val micEnabled: Boolean = true,
     val deafened: Boolean = false,
     val localSpeaking: Boolean = false,
@@ -192,6 +193,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private var voiceConnectedAtMs: Long = 0L
     private var watchingHostConfirmedInSession: Boolean = false
     private var currentSurface: Surface? = null
+    private var activeVoiceEngineToken: Long = 0L
 
     @Volatile private var roomSessionSeq: Int = 0
     @Volatile private var voiceSessionSeq: Int = 0
@@ -237,7 +239,16 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     liveVolume = effectiveLiveVol,
                     voiceVolume = effectiveVoiceVol
                 )
-                _uiState.update { it.copy(profile = mergedProfile) }
+                _uiState.update { cur ->
+                    cur.copy(
+                        profile = mergedProfile,
+                        liveMuted = if (cur.lifecycleState == RoomLifecycleState.IDLE) {
+                            mergedProfile.liveVolume <= 0f
+                        } else {
+                            cur.liveMuted
+                        }
+                    )
+                }
                 refreshMembersUi()
             }
         }
@@ -248,6 +259,26 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun ensureVoiceKeepAliveRunning() {
+        val state = _uiState.value
+        val roomCode = state.currentRoomCode ?: return
+        val token = activeVoiceEngineToken
+        if (state.lifecycleState != RoomLifecycleState.IN_ROOM ||
+            state.voiceConnectionState != VoiceConnectionState.CONNECTED ||
+            token == 0L
+        ) {
+            return
+        }
+        if (!VoiceKeepAliveService.isActiveForSession(token)) {
+            VoiceKeepAliveService.start(
+                context = app,
+                roomCode = roomCode,
+                micMuted = !state.micEnabled,
+                sessionToken = token
+            )
+        }
+    }
+
     fun setPendingRoomToJoin(roomCode: String?) {
         pendingRoomToJoin = roomCode
     }
@@ -255,7 +286,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     fun consumePendingRoomToJoin(): String? = pendingRoomToJoin.also { pendingRoomToJoin = null }
 
     fun updateNickname(name: String) {
-        val clean = name.trim().take(16)
+        val clean = com.gua.app.core.storage.UserPrefsRepository.truncateNicknameSafely(name)
         pendingNickname = clean.ifEmpty { null }
         if (clean.isNotEmpty()) {
             _uiState.update { it.copy(profile = it.profile.copy(nickname = clean)) }
@@ -271,7 +302,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun flushPendingNicknameSave() {
         nicknamePersistJob?.cancel()
         nicknamePersistJob = null
-        val target = pendingNickname?.trim()?.take(16)
+        val target = pendingNickname?.let {
+            com.gua.app.core.storage.UserPrefsRepository.truncateNicknameSafely(it)
+        }
         pendingNickname = null
         if (!target.isNullOrEmpty()) {
             prefs.updateNickname(target)
@@ -350,6 +383,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                         profile = updatedProfile,
                         currentRoomCode = cleanRoom,
                         voiceConnectionState = VoiceConnectionState.CONNECTING,
+                        voiceErrorHint = null,
                         micEnabled = updatedProfile.joinMicEnabled,
                         deafened = false,
                         localSpeaking = false,
@@ -357,6 +391,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                         watchingStream = null,
                         watchingHostName = "",
                         livePlaybackError = false,
+                        liveMuted = updatedProfile.liveVolume <= 0f,
                         isLandscapeFullscreen = false,
                         uploadingFile = false,
                         uploadProgress = null,
@@ -420,6 +455,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     VoiceConnectionState.RECONNECTING
                 },
+                voiceErrorHint = null,
                 localSpeaking = false
             )
         }
@@ -499,19 +535,23 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 tokenResult.getOrElse {
-                    handleVoiceJoinFailure(roomCode, sessionSeq, voiceSeq)
+                    handleVoiceJoinFailure(roomCode, sessionSeq, voiceSeq, "语音连接失败，请检查网络后重试")
                     return@launch
                 }
             } else {
                 ""
             }
 
-            engine.joinRoom(
+            // 在 fetchArtcToken 挂起返回后再现读最新 UI 状态，避免覆盖用户在拉 Token 期间的开关麦/闭耳/音量操作
+            val joinState = _uiState.value
+            val joinProfile = joinState.profile
+            var joinedEngineToken = 0L
+            val engineToken = engine.joinRoom(
                 base64Token = base64Token,
-                displayName = profile.nickname,
-                initialMicEnabled = latestState.micEnabled,
-                initialVoiceVolume = profile.voiceVolume,
-                initialDeafened = latestState.deafened,
+                displayName = joinProfile.nickname,
+                initialMicEnabled = joinState.micEnabled,
+                initialVoiceVolume = joinProfile.voiceVolume,
+                initialDeafened = joinState.deafened,
                 listener = object : RtcVoiceListener {
                     override fun onJoinResult(success: Boolean, errorMessage: String?) {
                         vScope.launch {
@@ -519,21 +559,29 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                             if (success) {
                                 voiceRetryAttempt = 0
                                 voiceConnectedAtMs = android.os.SystemClock.elapsedRealtime()
-                                _uiState.update { it.copy(voiceConnectionState = VoiceConnectionState.CONNECTED) }
-                                val cur = _uiState.value
-                                if (cur.deafened) {
-                                    engine.setDeafened(true)
+                                _uiState.update {
+                                    it.copy(
+                                        voiceConnectionState = VoiceConnectionState.CONNECTED,
+                                        voiceErrorHint = null
+                                    )
                                 }
+                                val cur = _uiState.value
+                                // 入会成功后统一重放当前最新麦/闭耳/音量状态，杜绝握手期间操作被旧快照覆盖
+                                engine.setMicMuted(!cur.micEnabled)
+                                engine.setPlayoutVolume(cur.profile.voiceVolume)
+                                engine.setDeafened(cur.deafened)
+                                val tokenForService = joinedEngineToken.takeIf { it != 0L } ?: activeVoiceEngineToken
                                 VoiceKeepAliveService.start(
                                     context = app,
                                     roomCode = roomCode,
-                                    micMuted = !cur.micEnabled
+                                    micMuted = !cur.micEnabled,
+                                    sessionToken = tokenForService
                                 )
                                 sync.start(vScope)
                                 schedulePostConnectLiveReconcile(vScope, sessionSeq, voiceSeq)
                                 refreshMembersUi()
                             } else {
-                                handleVoiceJoinFailure(roomCode, sessionSeq, voiceSeq)
+                                handleVoiceJoinFailure(roomCode, sessionSeq, voiceSeq, errorMessage)
                             }
                         }
                     }
@@ -576,8 +624,15 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                         vScope.launch {
                             if (roomSessionSeq != sessionSeq || voiceSessionSeq != voiceSeq) return@launch
                             if (_uiState.value.voiceConnectionState == VoiceConnectionState.RECONNECTING) {
+                                watchingHostConfirmedInSession = false
                                 voiceConnectedAtMs = android.os.SystemClock.elapsedRealtime()
-                                _uiState.update { it.copy(voiceConnectionState = VoiceConnectionState.CONNECTED) }
+                                _uiState.update {
+                                    it.copy(
+                                        voiceConnectionState = VoiceConnectionState.CONNECTED,
+                                        voiceErrorHint = null
+                                    )
+                                }
+                                ensureVoiceKeepAliveRunning()
                                 schedulePostConnectLiveReconcile(vScope, sessionSeq, voiceSeq)
                             }
                         }
@@ -586,11 +641,20 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     override fun onConnectionLost() {
                         activeRoomScope.launch {
                             if (roomSessionSeq != sessionSeq || voiceSessionSeq != voiceSeq) return@launch
-                            teardownVoiceSessionToFailed(sessionSeq, voiceSeq)
+                            teardownVoiceSessionToFailed(sessionSeq, voiceSeq, "语音连接已断开")
                         }
                     }
                 }
             )
+            joinedEngineToken = engineToken
+            if (roomSessionSeq != sessionSeq ||
+                voiceSessionSeq != voiceSeq ||
+                _uiState.value.lifecycleState != RoomLifecycleState.IN_ROOM
+            ) {
+                runCatching { engine.leaveRoom(engineToken) }
+                return@launch
+            }
+            activeVoiceEngineToken = engineToken
             refreshMembersUi()
         }
     }
@@ -619,9 +683,15 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun handleVoiceJoinFailure(roomCode: String, sessionSeq: Int, voiceSeq: Int) {
+    private fun handleVoiceJoinFailure(
+        roomCode: String,
+        sessionSeq: Int,
+        voiceSeq: Int,
+        errorMessage: String? = null
+    ) {
         val activeRoomScope = roomScope ?: return
         if (roomSessionSeq != sessionSeq || voiceSessionSeq != voiceSeq) return
+        val hint = errorMessage?.takeIf { it.isNotBlank() } ?: "语音连接失败，请检查网络后重试"
         if (voiceRetryAttempt < VOICE_RETRY_DELAYS_MS.size) {
             val delayMs = VOICE_RETRY_DELAYS_MS[voiceRetryAttempt]
             voiceRetryAttempt++
@@ -629,6 +699,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     voiceConnectionState = VoiceConnectionState.RECONNECTING,
+                    voiceErrorHint = null,
                     localSpeaking = false
                 )
             }
@@ -646,7 +717,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 startVoiceSession(roomCode, sessionSeq, resetRetryCount = false)
             }
         } else {
-            teardownVoiceSessionToFailed(sessionSeq, voiceSeq)
+            teardownVoiceSessionToFailed(sessionSeq, voiceSeq, hint)
         }
     }
 
@@ -662,15 +733,23 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         syncEngine = null
         val oldSender = sender
         sender = null
+        val oldEngineToken = activeVoiceEngineToken
+        activeVoiceEngineToken = 0L
 
         oldSync?.stop()
         oldSender?.stopAndJoin()
         oldVoiceScope?.cancel()
-        VoiceKeepAliveService.stop(app)
-        runCatching { rtcEngine.leaveRoom() }
+        if (oldEngineToken != 0L) {
+            VoiceKeepAliveService.stop(app, oldEngineToken)
+            runCatching { rtcEngine.leaveRoom(oldEngineToken) }
+        }
     }
 
-    private fun teardownVoiceSessionToFailed(sessionSeq: Int, voiceSeq: Int) {
+    private fun teardownVoiceSessionToFailed(
+        sessionSeq: Int,
+        voiceSeq: Int,
+        errorHint: String = "语音连接已断开"
+    ) {
         val activeRoomScope = roomScope ?: return
         if (roomSessionSeq != sessionSeq || voiceSessionSeq != voiceSeq) return
         voiceRetryJob?.cancel()
@@ -681,6 +760,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 voiceConnectionState = VoiceConnectionState.FAILED,
+                voiceErrorHint = errorHint,
                 localSpeaking = false
             )
         }
@@ -700,6 +780,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
         enterRoomJob?.cancel()
         enterRoomJob = null
+        livePlayJob?.cancel()
+        livePlayJob = null
         voiceConnectJob = null
         voiceRetryJob = null
         reconcileGraceJob = null
@@ -717,12 +799,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         syncEngine = null
         val oldSender = sender
         sender = null
+        val oldEngineToken = activeVoiceEngineToken
+        activeVoiceEngineToken = 0L
 
         currentSurface = null
         val oldLive = livePlayer
         livePlayer = null
         oldLive?.setListener(null)
         oldLive?.setMuted(true)
+        if (oldEngineToken != 0L) {
+            VoiceKeepAliveService.stop(app, oldEngineToken)
+        }
 
         _uiState.update {
             it.copy(
@@ -734,21 +821,20 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        // 在 L1 进程级 appCleanupScope 上执行底层离房与停服务，即使中途划掉 Activity 也能确保 leaveChannel 执行完
+        // 在 L1 进程级 appCleanupScope 上执行底层离房（带会话令牌，绝不误杀超时后新建的房间）
         val cleanupDeferred = app.appCleanupScope.async {
             runCatching { oldSync?.stop() }
             runCatching { oldSender?.stopAndJoin() }
-            runCatching { rtcEngine.leaveRoom() }
+            if (oldEngineToken != 0L) {
+                runCatching { rtcEngine.leaveRoom(oldEngineToken) }
+            }
             runCatching { oldLive?.release() }
-            VoiceKeepAliveService.stop(app)
         }
 
         leaveRoomJob?.cancel()
         leaveRoomJob = viewModelScope.launch {
             withTimeoutOrNull(LEAVE_CLEANUP_TIMEOUT_MS) {
                 cleanupDeferred.await()
-            } ?: run {
-                VoiceKeepAliveService.stop(app)
             }
 
             _uiState.update {
@@ -756,11 +842,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     lifecycleState = RoomLifecycleState.IDLE,
                     currentRoomCode = null,
                     voiceConnectionState = VoiceConnectionState.CONNECTING,
+                    voiceErrorHint = null,
                     localSpeaking = false,
                     isBroadcastingLive = false,
                     watchingStream = null,
                     watchingHostName = "",
                     livePlaybackError = false,
+                    liveMuted = it.profile.liveVolume <= 0f,
                     isLandscapeFullscreen = false,
                     uploadingFile = false,
                     uploadProgress = null,
@@ -781,7 +869,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val cur = _uiState.value
         if (cur.voiceConnectionState == VoiceConnectionState.CONNECTED) {
             cur.currentRoomCode?.let { room ->
-                VoiceKeepAliveService.updateNotification(app, room, micMuted = !nextEnabled)
+                VoiceKeepAliveService.updateNotification(
+                    app,
+                    room,
+                    micMuted = !nextEnabled,
+                    sessionToken = activeVoiceEngineToken.takeIf { it != 0L }
+                )
             }
         }
         refreshMembersUi()
@@ -833,6 +926,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         reconcileGraceJob?.cancel()
         reconcileGraceJob = null
         cancelAllDanmakuJobs()
+        livePlayer?.setListener(null)
         livePlayer?.stop()
         _uiState.update {
             it.copy(
@@ -1037,6 +1131,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     val cr = app.contentResolver
                     val mime = cr.getType(uri)
                     val (fileName, fileSize) = queryFileMeta(cr, uri)
+                    if (fileSize == 0L) {
+                        throw IOException("无法发送空文件")
+                    }
                     val effectiveMime = OssUploader.inferMimeType(mime, fileName)
                     val kind = OssUploader.resolveFileKind(
                         effectiveMime,
@@ -1078,7 +1175,11 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 if (roomSessionSeq == sessionSeq && _uiState.value.lifecycleState == RoomLifecycleState.IN_ROOM) {
                     val safeMsg = when {
                         err is IllegalStateException && err.message == "暂未启用文件上传功能" -> err.message!!
-                        err is IOException && err.message == "无法读取所选文件" -> err.message!!
+                        err is IOException && err.message == "无法发送空文件" -> err.message!!
+                        err is SecurityException ||
+                            err is java.io.FileNotFoundException ||
+                            (err is IOException && err.message in setOf("无法读取所选文件", "无法打开文件", "读取文件流失败")) ->
+                            "无法读取所选文件"
                         else -> "上传失败，请检查网络后重试"
                     }
                     _uiState.update { it.copy(toastMessage = safeMsg) }
@@ -1181,6 +1282,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             livePlayer = it
             it.attachSurface(currentSurface)
         }
+        player.setListener(null)
+        player.stop()
         player.setListener(object : LiveStreamListener {
             override fun onPlaybackStarted() {
                 activeRoomScope.launch {
@@ -1200,7 +1303,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         })
-        livePlayJob = viewModelScope.launch {
+        livePlayJob = activeRoomScope.launch {
             val playUrl = edgeApiClient.fetchLivePlayUrl(streamName).getOrElse {
                 if (roomSessionSeq == sessionSeq &&
                     liveAttemptSeq == attemptSeq &&
@@ -1391,6 +1494,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
         enterRoomJob?.cancel()
         leaveRoomJob?.cancel()
+        livePlayJob?.cancel()
+        livePlayJob = null
         incomingEventsChannel?.close()
         incomingEventsChannel = null
         cancelAllDanmakuJobs()
@@ -1407,17 +1512,23 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val oldLive = livePlayer
         livePlayer = null
         currentSurface = null
+        val oldEngineToken = activeVoiceEngineToken
+        activeVoiceEngineToken = 0L
 
         oldLive?.setListener(null)
         oldLive?.setMuted(true)
+        if (oldEngineToken != 0L) {
+            VoiceKeepAliveService.stop(app, oldEngineToken)
+        }
 
-        // L1 进程级清理：仅离房（leaveRoom），绝不 destroy() GuaApplication 持有的全局 ARTC 单例
+        // L1 进程级清理：仅离房当前会话 token，绝不误杀新房也不 destroy() 全局 ARTC 单例
         app.appCleanupScope.launch {
             runCatching { oldSync?.stop() }
             runCatching { oldSender?.stopAndJoin() }
-            runCatching { rtcEngine.leaveRoom() }
+            if (oldEngineToken != 0L) {
+                runCatching { rtcEngine.leaveRoom(oldEngineToken) }
+            }
             runCatching { oldLive?.release() }
-            VoiceKeepAliveService.stop(app)
         }
         super.onCleared()
     }

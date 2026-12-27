@@ -18,9 +18,9 @@ interface RtcVoiceEngine {
         initialVoiceVolume: Int,
         initialDeafened: Boolean = false,
         listener: RtcVoiceListener
-    )
+    ): Long
 
-    suspend fun leaveRoom()
+    suspend fun leaveRoom(expectedSessionToken: Long? = null)
     fun setMicMuted(muted: Boolean)
     fun setDeafened(deafened: Boolean)
     fun setPlayoutVolume(volume: Int)
@@ -32,6 +32,8 @@ interface RtcVoiceEngine {
  * 未填阿里云密钥时的本地离线演示实现，保证工程开箱即可运行 UI 与本地测试。
  */
 class NoOpRtcVoiceEngine : RtcVoiceEngine {
+    private var nextToken = 0L
+
     override suspend fun joinRoom(
         base64Token: String,
         displayName: String,
@@ -39,11 +41,13 @@ class NoOpRtcVoiceEngine : RtcVoiceEngine {
         initialVoiceVolume: Int,
         initialDeafened: Boolean,
         listener: RtcVoiceListener
-    ) {
+    ): Long {
+        val token = ++nextToken
         listener.onJoinResult(true, null)
+        return token
     }
 
-    override suspend fun leaveRoom() = Unit
+    override suspend fun leaveRoom(expectedSessionToken: Long?) = Unit
     override fun setMicMuted(muted: Boolean) = Unit
     override fun setDeafened(deafened: Boolean) = Unit
     override fun setPlayoutVolume(volume: Int) = Unit

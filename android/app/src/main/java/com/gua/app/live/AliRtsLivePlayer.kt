@@ -36,6 +36,8 @@ class AliRtsLivePlayer(
     @Volatile private var attachedSurface: Surface? = null
     @Volatile private var listener: LiveStreamListener? = null
     @Volatile private var released: Boolean = false
+    private val playGenCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var activePlayGeneration: Long = 0L
 
     private fun ensurePlayer(): AliPlayer {
         player?.let { return it }
@@ -47,18 +49,6 @@ class AliRtsLivePlayer(
             config = cfg
             scaleMode = IPlayer.ScaleMode.SCALE_ASPECT_FIT
             isAutoPlay = true
-
-            setOnRenderingStartListener {
-                Log.i(TAG, "onRenderingStart")
-                listener?.onPlaybackStarted()
-            }
-            setOnVideoSizeChangedListener { width, height ->
-                Log.i(TAG, "onVideoSizeChanged ${width}x${height}")
-            }
-            setOnErrorListener { errorInfo ->
-                Log.e(TAG, "onError code=${errorInfo.code} msg=${errorInfo.msg}")
-                listener?.onPlaybackError()
-            }
         }
         player = created
         return created
@@ -91,14 +81,33 @@ class AliRtsLivePlayer(
 
     override fun start(url: String, volume: Float, muted: Boolean) {
         val clampedVol = volume.coerceIn(0f, 1f)
+        val gen = playGenCounter.incrementAndGet()
+        activePlayGeneration = gen
         controlScope.launch {
-            if (released) return@launch
+            if (released || activePlayGeneration != gen) return@launch
             val surface = attachedSurface
-            Log.i(TAG, "start url=${sanitizeUrl(url)} vol=$clampedVol muted=$muted hasSurface=${surface != null}")
+            Log.i(TAG, "start gen=$gen url=${sanitizeUrl(url)} vol=$clampedVol muted=$muted hasSurface=${surface != null}")
             runCatching {
                 val p = ensurePlayer()
+                p.setOnRenderingStartListener(null)
+                p.setOnErrorListener(null)
                 p.stop()
                 p.reset()
+                if (released || activePlayGeneration != gen) return@launch
+                p.setOnRenderingStartListener {
+                    if (released || activePlayGeneration != gen) return@setOnRenderingStartListener
+                    Log.i(TAG, "onRenderingStart gen=$gen")
+                    listener?.onPlaybackStarted()
+                }
+                p.setOnVideoSizeChangedListener { width, height ->
+                    if (released || activePlayGeneration != gen) return@setOnVideoSizeChangedListener
+                    Log.i(TAG, "onVideoSizeChanged ${width}x${height}")
+                }
+                p.setOnErrorListener { errorInfo ->
+                    if (released || activePlayGeneration != gen) return@setOnErrorListener
+                    Log.e(TAG, "onError gen=$gen code=${errorInfo.code} msg=${errorInfo.msg}")
+                    listener?.onPlaybackError()
+                }
                 p.volume = clampedVol
                 p.isMute = muted
                 surface?.let { p.setSurface(it) }
@@ -106,16 +115,24 @@ class AliRtsLivePlayer(
                 p.setDataSource(source)
                 p.prepare()
             }.onFailure { err ->
-                Log.e(TAG, "start failed", err)
-                listener?.onPlaybackError()
+                Log.e(TAG, "start failed gen=$gen", err)
+                if (!released && activePlayGeneration == gen) {
+                    listener?.onPlaybackError()
+                }
             }
         }
     }
 
     override fun stop() {
+        val gen = playGenCounter.incrementAndGet()
+        activePlayGeneration = gen
         controlScope.launch {
             if (released) return@launch
-            runCatching { player?.stop() }
+            runCatching {
+                player?.setOnRenderingStartListener(null)
+                player?.setOnErrorListener(null)
+                player?.stop()
+            }
         }
     }
 
@@ -136,6 +153,7 @@ class AliRtsLivePlayer(
 
     override suspend fun release() {
         released = true
+        activePlayGeneration = playGenCounter.incrementAndGet()
         listener = null
         attachedSurface = null
         withContext(NonCancellable + playerDispatcher) {
