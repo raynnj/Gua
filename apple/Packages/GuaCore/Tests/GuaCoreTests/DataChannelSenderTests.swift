@@ -82,13 +82,16 @@ final class DataChannelSenderTests: XCTestCase {
 
         await sender.start()
         // 第一包立即发出，占满本秒 1 包限额
-        XCTAssertTrue(await sender.enqueue(try makeChatPacket(id: "c0", text: "seed"), priority: .high))
+        let seedQueued = await sender.enqueue(try makeChatPacket(id: "c0", text: "seed"), priority: .high)
+        XCTAssertTrue(seedQueued)
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(sent.withLock { $0.count }, 1)
 
         // 在限速窗口等待期间先入队 NORMAL presence，再入队 HIGH chat
-        XCTAssertTrue(await sender.enqueue(try makePresencePacket(ts: 1001), priority: .normal))
-        XCTAssertTrue(await sender.enqueue(try makeChatPacket(id: "c1", text: "urgent"), priority: .high))
+        let presenceQueued = await sender.enqueue(try makePresencePacket(ts: 1001), priority: .normal)
+        let urgentQueued = await sender.enqueue(try makeChatPacket(id: "c1", text: "urgent"), priority: .high)
+        XCTAssertTrue(presenceQueued)
+        XCTAssertTrue(urgentQueued)
 
         // 推进窗口后应先发 HIGH chat，再发 NORMAL presence
         clock.withLock { $0 += 1_100 }
