@@ -52,6 +52,7 @@ export async function handleRequest(request, context, env, injectedDeps = {}) {
     fetch: injectedDeps.fetch ?? globalThis.fetch.bind(globalThis),
     cache: injectedDeps.cache ?? (typeof globalThis.cache !== "undefined" ? globalThis.cache : undefined),
     EdgeKV: injectedDeps.EdgeKV ?? globalThis.EdgeKV,
+    waitUntil: injectedDeps.waitUntil ?? (typeof context?.waitUntil === "function" ? context.waitUntil.bind(context) : undefined),
     nowSec: injectedDeps.nowSec ?? (() => Math.floor(Date.now() / 1000)),
     nowDate: injectedDeps.nowDate ?? (() => new Date()),
   };
@@ -141,7 +142,8 @@ export async function handleRequest(request, context, env, injectedDeps = {}) {
     }
 
     return jsonResponse(404, { error: "NOT_FOUND", message: "Not found" });
-  } catch {
+  } catch (err) {
+    console.error("[gua-edge] Unhandled request error:", request.method, err?.message ?? String(err));
     return jsonResponse(500, { error: "INTERNAL_ERROR", message: "Internal error" });
   }
 }

@@ -97,6 +97,10 @@ export function buildOssTargetUrl(config, objectKey, subResource = "") {
   return `https://${config.ossBucket.trim()}.${endpointHost}/${objectKey}${suffix}`;
 }
 
+function isNullBodyStatus(status) {
+  return status === 204 || status === 205 || status === 304;
+}
+
 async function handleStorageWrite(request, url, storagePath, config, deps) {
   if (!verifyHeaderToken(request, config.appToken)) {
     return jsonError(401, "UNAUTHORIZED", "Missing or invalid token");
@@ -133,12 +137,18 @@ async function handleStorageWrite(request, url, storagePath, config, deps) {
   if (contentType) {
     outHeaders.set("Content-Type", contentType);
   }
-  const contentLength = request.headers.get("Content-Length");
-  if (contentLength !== null && /^[0-9]+$/.test(contentLength.trim())) {
-    outHeaders.set("Content-Length", contentLength.trim());
-  }
 
   const hasBody = request.method === "PUT" || request.method === "POST";
+  if (hasBody) {
+    const contentLength = request.headers.get("Content-Length");
+    if (contentLength !== null && /^[0-9]+$/.test(contentLength.trim())) {
+      outHeaders.set("Content-Length", contentLength.trim());
+    } else if (request.body === null) {
+      // HTTP/2 空体 POST(?uploads) / 0B PUT 显式补 Content-Length: 0，避免 OSS 返回 411 Length Required
+      outHeaders.set("Content-Length", "0");
+    }
+  }
+
   const fetchInit = {
     method: request.method,
     headers: outHeaders,
@@ -154,7 +164,8 @@ async function handleStorageWrite(request, url, storagePath, config, deps) {
   let upstream;
   try {
     upstream = await deps.fetch(ossUrl, fetchInit);
-  } catch {
+  } catch (err) {
+    console.error("[gua-edge] OSS write upstream failed:", request.method, err?.message ?? String(err));
     return jsonError(502, "UPSTREAM_ERROR", "Upstream storage unreachable");
   }
 
@@ -167,7 +178,11 @@ async function handleStorageWrite(request, url, storagePath, config, deps) {
     }
   }
 
-  return new Response(upstream.body, {
+  const nullBody = isNullBodyStatus(upstream.status);
+  if (nullBody && upstream.body !== null) {
+    upstream.body.cancel?.().catch(() => {});
+  }
+  return new Response(nullBody ? null : upstream.body, {
     status: upstream.status,
     headers: respHeaders,
   });
@@ -220,8 +235,9 @@ async function handleStorageRead(request, url, storagePath, config, deps) {
           headers: hitHeaders,
         });
       }
-    } catch {
+    } catch (err) {
       // 缓存读取异常或并发锁直接回源降级
+      console.warn("[gua-edge] Edge cache get failed:", err?.message ?? String(err));
     }
   }
 
@@ -255,7 +271,8 @@ async function handleStorageRead(request, url, storagePath, config, deps) {
       decompress: "manual",
       redirect: "manual",
     });
-  } catch {
+  } catch (err) {
+    console.error("[gua-edge] OSS read upstream failed:", request.method, err?.message ?? String(err));
     return jsonError(502, "UPSTREAM_ERROR", "Upstream storage unreachable");
   }
 
@@ -274,11 +291,16 @@ async function handleStorageRead(request, url, storagePath, config, deps) {
       passHeaders.set(h, val);
     }
   }
-  passHeaders.set("Cache-Control", "private, max-age=1800");
+  const cacheableStatus = upstream.status === 200 || upstream.status === 206 || upstream.status === 304;
+  passHeaders.set("Cache-Control", cacheableStatus ? "private, max-age=1800" : "no-store");
   passHeaders.set("X-Gua-Cache", "MISS");
 
+  const nullBody = request.method === "HEAD" || isNullBodyStatus(upstream.status);
+  if (nullBody && upstream.body !== null) {
+    upstream.body.cancel?.().catch(() => {});
+  }
   const clientResp = new Response(
-    request.method === "HEAD" ? null : upstream.body,
+    nullBody ? null : upstream.body,
     {
       status: upstream.status,
       headers: passHeaders,
@@ -305,9 +327,19 @@ async function handleStorageRead(request, url, storagePath, config, deps) {
         status: 200,
         headers: cacheHeaders,
       });
-      await edgeCache.put(cacheKey, cacheEntry);
-    } catch {
-      // Cache 配额超限或并发写锁不影响正常返回
+      const cacheWrite = Promise.resolve()
+        .then(() => edgeCache.put(cacheKey, cacheEntry))
+        .catch((err) => {
+          // Cache 配额超限或并发写锁不影响正常返回
+          console.warn("[gua-edge] Edge cache put failed:", err?.message ?? String(err));
+        });
+      if (typeof deps.waitUntil === "function") {
+        deps.waitUntil(cacheWrite);
+      } else {
+        await cacheWrite;
+      }
+    } catch (err) {
+      console.warn("[gua-edge] Edge cache clone/put failed:", err?.message ?? String(err));
     }
   }
 

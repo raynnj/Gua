@@ -373,3 +373,159 @@ test("Optional EdgeKV overrides non-sensitive config and falls back safely on er
   const fallbackBody = await fallbackResp.json();
   assert.ok(fallbackBody.playUrl.startsWith("artc://play.example.com/gua/u1?auth_key="));
 });
+
+test("Root-domain mount (GUA_BASE_PATH='/') maps default OSS key prefix to storage/ for 1:1 bypass alignment", async () => {
+  const rootEnv = { ...BASE_ENV, GUA_BASE_PATH: "/" };
+  delete rootEnv.GUA_OSS_KEY_PREFIX;
+
+  let capturedUrl = "";
+  const mockFetch = async (url) => {
+    capturedUrl = url;
+    return new Response(null, { status: 200, headers: { ETag: '"root"' } });
+  };
+
+  const resp = await handleRequest(
+    new Request("https://gua-api.example.com/storage/20261226/a1b2c3d4e5f6.png", {
+      method: "PUT",
+      headers: {
+        "X-Gua-Token": BASE_ENV.GUA_APP_TOKEN,
+        "Content-Type": "image/png",
+      },
+      body: "png",
+    }),
+    {},
+    rootEnv,
+    { ...FIXED_DEPS, fetch: mockFetch }
+  );
+  assert.equal(resp.status, 200);
+  assert.equal(
+    capturedUrl,
+    "https://demo-bucket.oss-cn-hangzhou.aliyuncs.com/storage/20261226/a1b2c3d4e5f6.png"
+  );
+});
+
+test("Storage write sets Content-Length: 0 on empty POST ?uploads, omits it on DELETE, and handles 204 with non-null stream", async () => {
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    const headers = new Headers(init.headers);
+    calls.push({ method: init.method, url, headers });
+    if (init.method === "DELETE") {
+      // Simulate an edge runtime returning a non-null empty ReadableStream on 204
+      return {
+        status: 204,
+        headers: new Headers({ "x-oss-request-id": "req-204" }),
+        body: new ReadableStream({ start(c) { c.close(); } }),
+      };
+    }
+    return new Response("<InitiateMultipartUploadResult><UploadId>UP9</UploadId></InitiateMultipartUploadResult>", {
+      status: 200,
+      headers: { "Content-Type": "application/xml" },
+    });
+  };
+
+  const initResp = await handleRequest(
+    new Request("https://app.example.com/gua/storage/20261226/a1b2c3d4e5f6.bin?uploads", {
+      method: "POST",
+      headers: {
+        "X-Gua-Token": BASE_ENV.GUA_APP_TOKEN,
+        "Content-Type": "application/octet-stream",
+      },
+    }),
+    {},
+    BASE_ENV,
+    { ...FIXED_DEPS, fetch: mockFetch }
+  );
+  assert.equal(initResp.status, 200);
+  assert.equal(calls[0].headers.get("Content-Length"), "0");
+
+  const abortResp = await handleRequest(
+    new Request("https://app.example.com/gua/storage/20261226/a1b2c3d4e5f6.bin?uploadId=UP9", {
+      method: "DELETE",
+      headers: {
+        "X-Gua-Token": BASE_ENV.GUA_APP_TOKEN,
+        "Content-Length": "123",
+      },
+    }),
+    {},
+    BASE_ENV,
+    { ...FIXED_DEPS, fetch: mockFetch }
+  );
+  assert.equal(abortResp.status, 204);
+  assert.equal(abortResp.body, null);
+  assert.equal(calls[1].headers.get("Content-Length"), null);
+});
+
+test("Storage read in proxy mode uses context.waitUntil, handles 304 null-body, and returns no-store for 4xx/5xx", async () => {
+  const proxyEnv = { ...BASE_ENV, GUA_STORAGE_READ_MODE: "proxy" };
+  const storagePath = "20261226/a1b2c3d4e5f6.webp";
+  const exp = FIXED_NOW_SEC + 1800;
+  const sig = await computeMediaSignature(BASE_ENV.GUA_APP_TOKEN, storagePath, exp);
+  const mediaUrl = `https://app.example.com/gua/storage/${storagePath}?exp=${exp}&sig=${sig}`;
+
+  // 1. waitUntil schedules edgeCache.put without blocking response return
+  let cachePutFinished = false;
+  const waitUntilTasks = [];
+  const deferredCache = {
+    async get() { return null; },
+    async put(_key, resp) {
+      await resp.arrayBuffer();
+      await new Promise((r) => setTimeout(r, 20));
+      cachePutFinished = true;
+    },
+  };
+  const okResp = await handleRequest(
+    new Request(mediaUrl),
+    { waitUntil(p) { waitUntilTasks.push(p); } },
+    proxyEnv,
+    {
+      ...FIXED_DEPS,
+      cache: deferredCache,
+      fetch: async () => new Response("hello-edge", {
+        status: 200,
+        headers: { "Content-Type": "image/webp", "Content-Length": "10" },
+      }),
+    }
+  );
+  assert.equal(okResp.status, 200);
+  assert.equal(waitUntilTasks.length, 1);
+  assert.equal(cachePutFinished, false);
+  assert.equal(await okResp.text(), "hello-edge");
+  await Promise.all(waitUntilTasks);
+  assert.equal(cachePutFinished, true);
+
+  // 2. Upstream 304 with non-null empty stream does not throw TypeError
+  const notModified = await handleRequest(
+    new Request(mediaUrl, { headers: { "If-None-Match": '"etag1"' } }),
+    {},
+    proxyEnv,
+    {
+      ...FIXED_DEPS,
+      cache: { async get() { return null; }, async put() {} },
+      fetch: async () => ({
+        status: 304,
+        headers: new Headers({ ETag: '"etag1"' }),
+        body: new ReadableStream({ start(c) { c.close(); } }),
+      }),
+    }
+  );
+  assert.equal(notModified.status, 304);
+  assert.equal(notModified.body, null);
+
+  // 3. Upstream 404 returns Cache-Control: no-store
+  const notFound = await handleRequest(
+    new Request(mediaUrl),
+    {},
+    proxyEnv,
+    {
+      ...FIXED_DEPS,
+      cache: { async get() { return null; }, async put() {} },
+      fetch: async () => new Response("<Error><Code>NoSuchKey</Code></Error>", {
+        status: 404,
+        headers: { "Content-Type": "application/xml" },
+      }),
+    }
+  );
+  assert.equal(notFound.status, 404);
+  assert.equal(notFound.headers.get("Cache-Control"), "no-store");
+});
+

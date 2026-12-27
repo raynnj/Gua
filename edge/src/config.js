@@ -21,7 +21,7 @@ export function normalizeBasePath(raw) {
 
 export function normalizeKeyPrefix(raw, basePath) {
   const explicit = trimStr(raw, "");
-  const chosen = explicit || (basePath ? `${basePath.replace(/^\/+/, "")}/storage/` : "gua/storage/");
+  const chosen = explicit || (basePath ? `${basePath.replace(/^\/+/, "")}/storage/` : "storage/");
   const cleaned = chosen.replace(/^\/+/, "").replace(/\/+$/, "");
   return cleaned ? `${cleaned}/` : "";
 }
@@ -41,7 +41,8 @@ async function readOptionalEdgeKvConfig(namespace, key, EdgeKVClass) {
       timeoutPromise,
     ]);
     return value && typeof value === "object" ? value : null;
-  } catch {
+  } catch (err) {
+    console.warn("[gua-edge] EdgeKV read failed:", err?.message ?? String(err));
     return null;
   } finally {
     if (timer !== null) {
