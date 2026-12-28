@@ -344,7 +344,7 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
 
     // MARK: - AliRtcEngineDelegate
 
-    public func onRemoteUserOnLineNotify(_ uid: String, elapsed: Int32) {
+    public func onRemoteUser(onLineNotify uid: String, elapsed: Int32) {
         guard !uid.isEmpty else { return }
         serialQueue.async { [weak self] in
             guard let self, self.isInRoom else { return }
