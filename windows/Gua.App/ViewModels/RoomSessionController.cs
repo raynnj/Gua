@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Gua.Core.Assets;
 using Gua.Core.Config;
 using Gua.Core.Engines;
@@ -24,7 +26,18 @@ public sealed record RoomMemberItem(
     int AvatarId,
     string? LiveStream,
     bool IsSelf,
-    bool IsSpeaking);
+    bool IsSpeaking,
+    bool InGame = false);
+
+public sealed record ActiveSubRoomState(
+    string Sid,
+    string Gid,
+    string GameName,
+    string EntryPath,
+    string HostUid,
+    string Role,
+    string Phase,
+    bool SfxMuted = false);
 
 public sealed record BroadcastCredentials(
     ErtmpPushTarget Ertmp,
@@ -88,6 +101,14 @@ public sealed class RoomSessionController : IDisposable
     private IReadOnlyList<PeerPresence> _peers = [];
     private IReadOnlyDictionary<string, bool> _speaking = new Dictionary<string, bool>();
     private readonly HashSet<string> _messageIds = new(StringComparer.Ordinal);
+    private volatile PresenceGameData? _selfGamePresence;
+    private ActiveSubRoomState? _activeSubRoom;
+    private readonly List<ActiveGameTable> _activeGameTables = [];
+    private readonly List<RoomMemberItem> _subRoomMembers = [];
+    private readonly List<GameChatItem> _subRoomChatMessages = [];
+    private readonly HashSet<string> _subRoomChatIds = new(StringComparer.Ordinal);
+    private long _gameSendWindowStartMs;
+    private int _gameSendCountInWindow;
     private volatile bool _disposed;
 
     public SharedAssetsCatalog Assets { get; }
@@ -111,6 +132,10 @@ public sealed class RoomSessionController : IDisposable
     public LivePlayerState LiveState { get; private set; } = LivePlayerState.Idle;
     public string? LiveErrorMessage { get; private set; }
     public string? StatusHint { get; private set; }
+    public ActiveSubRoomState? ActiveSubRoom => _activeSubRoom;
+    public IReadOnlyList<ActiveGameTable> ActiveGameTables => _activeGameTables;
+    public IReadOnlyList<RoomMemberItem> SubRoomMembers => _subRoomMembers;
+    public IReadOnlyList<GameChatItem> SubRoomChatMessages => _subRoomChatMessages;
 
     public ObservableCollection<ChatItem> Messages { get; } = [];
     public ObservableCollection<RoomMemberItem> Members { get; } = [];
@@ -120,6 +145,7 @@ public sealed class RoomSessionController : IDisposable
     public event Action<string, string>? DanmakuArrived; // senderName, plainText (strictly type == "text")
     public event Action<UploadProgressInfo?>? UploadProgressChanged;
     public event Action<int, int>? LiveVideoSizeChanged;
+    public event Action<string>? GameWebOutbound;
 
     private sealed class SessionSyncCallbacks(
         RoomSessionController owner,
@@ -138,6 +164,17 @@ public sealed class RoomSessionController : IDisposable
         public void OnPeersChanged(IReadOnlyList<PeerPresence> peers, long peersRevision)
         {
             owner.PostToUi(() => owner.ApplyPeersChanged(sessionSeq, voiceSeq, peers, peersRevision));
+        }
+
+        public Task OnIncomingGameAsync(string fromUid, long ts, GameData data)
+        {
+            owner.PostToUi(() => owner.HandleIncomingGamePacket(sessionSeq, voiceSeq, fromUid, ts, data));
+            return Task.CompletedTask;
+        }
+
+        public void OnGamePresenceRev(string hostUid, string sid, int rev)
+        {
+            owner.PostToUi(() => owner.HandleGamePresenceRev(sessionSeq, voiceSeq, hostUid, sid, rev));
         }
     }
 
@@ -266,6 +303,7 @@ public sealed class RoomSessionController : IDisposable
             LiveErrorMessage = null;
             _peers = [];
             _speaking = new Dictionary<string, bool>();
+            ClearGameSubRoomState();
             StatusHint = "正在连接语音房间...";
             ConnectionState = VoiceConnectionState.Connecting;
 
@@ -340,6 +378,13 @@ public sealed class RoomSessionController : IDisposable
             return;
         }
 
+        // 退房前先向同桌发 leave/close 通知并清理子房间状态
+        if (_activeSubRoom is not null)
+        {
+            SendGameLeaveOrClosePacket(_activeSubRoom);
+            ClearGameSubRoomState();
+        }
+
         SetLifecycleState(RoomLifecycleState.Leaving);
 
         Interlocked.Increment(ref _roomSessionSeq);
@@ -385,6 +430,7 @@ public sealed class RoomSessionController : IDisposable
         _lastAppliedPeersRevision = 0;
         _liveReconcileGraceUntilMs = 0;
         _speaking = new Dictionary<string, bool>();
+        ClearGameSubRoomState();
         _messageIds.Clear();
         Messages.Clear();
         Members.Clear();
@@ -638,6 +684,7 @@ public sealed class RoomSessionController : IDisposable
         _peers = [];
         _lastAppliedPeersRevision = 0;
         _speaking = new Dictionary<string, bool>();
+        ClearGameSubRoomState();
         ConnectionState = VoiceConnectionState.Failed;
         StatusHint = statusHint;
         RebuildMembers();
@@ -1041,7 +1088,7 @@ public sealed class RoomSessionController : IDisposable
         var profile = _profile;
         var joinedAt = Volatile.Read(ref _joinedAt);
         var liveStream = _isBroadcastingLive ? profile.Uid : null;
-        return new PresenceData(profile.Nickname, profile.AvatarId, joinedAt, liveStream);
+        return new PresenceData(profile.Nickname, profile.AvatarId, joinedAt, liveStream, _selfGamePresence);
     }
 
     private void ApplyPeersChanged(int sessionSeq, int voiceSeq, IReadOnlyList<PeerPresence> peers, long peersRevision)
@@ -1175,6 +1222,7 @@ public sealed class RoomSessionController : IDisposable
                     _voice.SetMicMuted(_micMuted);
                     _voice.SetPlayoutVolume(_profile.VoiceVolume);
                     _voice.SetDeafened(_deafened);
+                    ApplyVoiceIsolation();
                     _syncEngine?.SendPresenceHeartbeat();
                     if (!string.IsNullOrWhiteSpace(_watchingStream))
                     {
@@ -1229,7 +1277,21 @@ public sealed class RoomSessionController : IDisposable
         }
     }
 
-    private void OnRemoteUserOffline(string uid) => Volatile.Read(ref _syncEngine)?.OnRemoteUserOffline(uid);
+    private void OnRemoteUserOffline(string uid)
+    {
+        Volatile.Read(ref _syncEngine)?.OnRemoteUserOffline(uid);
+        var sessionSeq = Volatile.Read(ref _roomSessionSeq);
+        PostToUi(() =>
+        {
+            if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+                LifecycleState != RoomLifecycleState.InRoom ||
+                _activeSubRoom is null)
+            {
+                return;
+            }
+            EmitToGameWeb("host_peer_offline", new JsonObject { ["uid"] = uid });
+        });
+    }
 
     private void OnDataChannelReceived(string uid, byte[] data)
     {
@@ -1339,16 +1401,21 @@ public sealed class RoomSessionController : IDisposable
     private void RebuildMembers()
     {
         Members.Clear();
+        _activeGameTables.Clear();
+        _subRoomMembers.Clear();
         if (string.IsNullOrEmpty(_roomId)) return;
 
         var profile = _profile;
-        Members.Add(new RoomMemberItem(
+        var activeSid = _activeSubRoom?.Sid;
+        var selfMember = new RoomMemberItem(
             Uid: profile.Uid,
             Name: profile.Nickname,
             AvatarId: profile.AvatarId,
             LiveStream: _isBroadcastingLive ? profile.Uid : null,
             IsSelf: true,
-            IsSpeaking: !_micMuted && _speaking.TryGetValue(profile.Uid, out var selfSpeak) && selfSpeak));
+            IsSpeaking: !_micMuted && _speaking.TryGetValue(profile.Uid, out var selfSpeak) && selfSpeak,
+            InGame: activeSid is not null);
+        Members.Add(selfMember);
 
         foreach (var peer in _peers)
         {
@@ -1358,8 +1425,460 @@ public sealed class RoomSessionController : IDisposable
                 AvatarId: peer.Avatar,
                 LiveStream: peer.LiveStream,
                 IsSelf: false,
-                IsSpeaking: _speaking.TryGetValue(peer.Uid, out var peerSpeak) && peerSpeak));
+                IsSpeaking: _speaking.TryGetValue(peer.Uid, out var peerSpeak) && peerSpeak,
+                InGame: peer.Game is not null));
         }
+
+        var tables = SharedAssetsCatalog.AggregateActiveTables(
+            profile.Uid,
+            profile.Nickname,
+            profile.AvatarId,
+            _selfGamePresence,
+            _peers,
+            Assets.Games);
+        _activeGameTables.AddRange(tables);
+
+        if (activeSid is not null)
+        {
+            _subRoomMembers.Add(selfMember);
+            foreach (var peer in _peers)
+            {
+                if (string.Equals(peer.Game?.Sid, activeSid, StringComparison.Ordinal))
+                {
+                    _subRoomMembers.Add(new RoomMemberItem(
+                        Uid: peer.Uid,
+                        Name: peer.Name,
+                        AvatarId: peer.Avatar,
+                        LiveStream: null,
+                        IsSelf: false,
+                        IsSpeaking: _speaking.TryGetValue(peer.Uid, out var pSpeak) && pSpeak,
+                        InGame: true));
+                }
+            }
+        }
+
+        ApplyVoiceIsolation();
+
+        if (activeSid is not null)
+        {
+            var subUids = new JsonArray();
+            foreach (var m in _subRoomMembers)
+            {
+                subUids.Add(m.Uid);
+            }
+            EmitToGameWeb("host_members", new JsonObject
+            {
+                ["members"] = BuildMembersJsonArray(),
+                ["subRoomUids"] = subUids,
+            });
+        }
+    }
+
+    public void CreateGameSubRoom(GameManifestEntry game)
+    {
+        if (LifecycleState != RoomLifecycleState.InRoom || _activeSubRoom is not null) return;
+        var profile = _profile;
+        if (string.IsNullOrWhiteSpace(profile.Uid)) return;
+
+        // 进入小游戏子房间前自动收起外层看播，避免直播与游戏音频混叠
+        if (!string.IsNullOrWhiteSpace(_watchingStream))
+        {
+            StopWatchingLive();
+        }
+
+        var sid = $"g_{Guid.NewGuid():N}"[..10];
+        _selfGamePresence = new PresenceGameData(
+            Sid: sid,
+            Gid: game.Id,
+            Role: GameRoles.Host,
+            Phase: GamePhases.Lobby,
+            Rev: 1);
+        _activeSubRoom = new ActiveSubRoomState(
+            Sid: sid,
+            Gid: game.Id,
+            GameName: game.Name,
+            EntryPath: game.Entry,
+            HostUid: profile.Uid,
+            Role: GameRoles.Host,
+            Phase: GamePhases.Lobby,
+            SfxMuted: false);
+        _subRoomChatMessages.Clear();
+        _subRoomChatIds.Clear();
+
+        RebuildMembers();
+        StateChanged?.Invoke();
+    }
+
+    public void JoinGameSubRoom(ActiveGameTable table)
+    {
+        if (LifecycleState != RoomLifecycleState.InRoom || _activeSubRoom is not null) return;
+        var profile = _profile;
+        if (string.IsNullOrWhiteSpace(profile.Uid)) return;
+        var meta = Assets.GetGame(table.Gid);
+        if (meta is null) return;
+
+        if (!string.IsNullOrWhiteSpace(_watchingStream))
+        {
+            StopWatchingLive();
+        }
+
+        var initialRole = table.CanJoinAsPlayer ? GameRoles.Player : GameRoles.Spec;
+        _selfGamePresence = new PresenceGameData(
+            Sid: table.Sid,
+            Gid: table.Gid,
+            Role: initialRole,
+            Phase: table.Phase,
+            Rev: null);
+        _activeSubRoom = new ActiveSubRoomState(
+            Sid: table.Sid,
+            Gid: table.Gid,
+            GameName: meta.Name,
+            EntryPath: meta.Entry,
+            HostUid: table.HostUid,
+            Role: initialRole,
+            Phase: table.Phase,
+            SfxMuted: false);
+        _subRoomChatMessages.Clear();
+        _subRoomChatIds.Clear();
+
+        RebuildMembers();
+        StateChanged?.Invoke();
+    }
+
+    public void LeaveGameSubRoom()
+    {
+        var active = _activeSubRoom;
+        if (active is null) return;
+        SendGameLeaveOrClosePacket(active);
+        ClearGameSubRoomState();
+        RebuildMembers();
+        StateChanged?.Invoke();
+    }
+
+    public void ToggleGameSfxMuted()
+    {
+        var active = _activeSubRoom;
+        if (active is null) return;
+        var nextMuted = !active.SfxMuted;
+        _activeSubRoom = active with { SfxMuted = nextMuted };
+        EmitToGameWeb("host_sfx_muted", new JsonObject { ["muted"] = nextMuted });
+        StateChanged?.Invoke();
+    }
+
+    public bool SendSubRoomChat(string rawText)
+    {
+        var active = _activeSubRoom;
+        var sender = Volatile.Read(ref _sender);
+        if (active is null || sender is null) return false;
+        var trimmed = rawText.Trim();
+        if (!MessageValidator.IsGameChatWithinLimit(trimmed)) return false;
+        var profile = _profile;
+        if (string.IsNullOrWhiteSpace(profile.Uid)) return false;
+
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var msgId = $"gc_{Guid.NewGuid():N}"[..13];
+        var payload = new GameChatPayload(msgId, profile.Nickname, profile.AvatarId, trimmed);
+        var gameData = new GameData(
+            Sid: active.Sid,
+            Gid: active.Gid,
+            T: GameSubTypes.Chat,
+            P: _codec.SerializeToElement(payload));
+        var ok = sender.Enqueue(
+            ProtocolConstants.Version,
+            PacketKinds.Game,
+            profile.Uid,
+            now,
+            gameData,
+            SendPriority.High);
+        if (!ok) return false;
+
+        AppendSubRoomChatItem(new GameChatItem(msgId, profile.Uid, now, payload.Name, payload.Avatar, payload.Text));
+        StateChanged?.Invoke();
+        return true;
+    }
+
+    public void HandleGameWebMessage(string rawJson)
+    {
+        var active = _activeSubRoom;
+        if (active is null || string.IsNullOrWhiteSpace(rawJson)) return;
+
+        JsonDocument? doc = null;
+        try
+        {
+            doc = JsonDocument.Parse(rawJson);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("type", out var typeProp) ||
+                typeProp.ValueKind != JsonValueKind.String)
+            {
+                return;
+            }
+            var type = typeProp.GetString();
+            var hasPayload = root.TryGetProperty("payload", out var payloadEl) &&
+                payloadEl.ValueKind == JsonValueKind.Object;
+
+            switch (type)
+            {
+                case "game_ready":
+                {
+                    var profile = _profile;
+                    EmitToGameWeb("host_init", new JsonObject
+                    {
+                        ["sid"] = active.Sid,
+                        ["gid"] = active.Gid,
+                        ["hostUid"] = active.HostUid,
+                        ["myUid"] = profile.Uid,
+                        ["myName"] = profile.Nickname,
+                        ["myAvatar"] = profile.AvatarId,
+                        ["initialRole"] = active.Role,
+                        ["sfxMuted"] = active.SfxMuted,
+                        ["avatarBaseUrl"] = "https://games.gua.local/avatars",
+                        ["members"] = BuildMembersJsonArray(),
+                    });
+                    break;
+                }
+                case "game_send":
+                {
+                    if (!hasPayload) return;
+                    if (!payloadEl.TryGetProperty("t", out var tProp) ||
+                        tProp.ValueKind != JsonValueKind.String)
+                    {
+                        return;
+                    }
+                    var t = tProp.GetString();
+                    if (string.IsNullOrWhiteSpace(t)) return;
+
+                    var to = payloadEl.TryGetProperty("to", out var toProp) && toProp.ValueKind == JsonValueKind.String
+                        ? toProp.GetString()
+                        : null;
+                    if (string.IsNullOrWhiteSpace(to)) to = null;
+
+                    int? rev = payloadEl.TryGetProperty("rev", out var revProp) && revProp.TryGetInt32(out var revVal)
+                        ? revVal
+                        : null;
+
+                    var aid = payloadEl.TryGetProperty("aid", out var aidProp) && aidProp.ValueKind == JsonValueKind.String
+                        ? aidProp.GetString()
+                        : null;
+                    if (string.IsNullOrWhiteSpace(aid)) aid = null;
+
+                    JsonElement? innerP = payloadEl.TryGetProperty("p", out var pProp) && pProp.ValueKind == JsonValueKind.Object
+                        ? pProp.Clone()
+                        : null;
+
+                    // 单端防洪软限频（15 包/秒）
+                    var nowMono = Environment.TickCount64;
+                    if (nowMono - _gameSendWindowStartMs >= 1_000L)
+                    {
+                        _gameSendWindowStartMs = nowMono;
+                        _gameSendCountInWindow = 0;
+                    }
+                    if (_gameSendCountInWindow >= 15)
+                    {
+                        var errObj = new JsonObject { ["code"] = "RATE_LIMITED" };
+                        if (aid is not null) errObj["aid"] = aid;
+                        EmitToGameWeb("host_send_error", errObj);
+                        return;
+                    }
+                    _gameSendCountInWindow++;
+
+                    var gameData = new GameData(
+                        Sid: active.Sid,
+                        Gid: active.Gid,
+                        T: t,
+                        To: to,
+                        Rev: rev,
+                        Aid: aid,
+                        P: innerP);
+                    var sender = Volatile.Read(ref _sender);
+                    var enqueued = sender?.Enqueue(
+                        ProtocolConstants.Version,
+                        PacketKinds.Game,
+                        _profile.Uid,
+                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        gameData,
+                        SendPriority.High) ?? false;
+                    if (!enqueued)
+                    {
+                        var errObj = new JsonObject { ["code"] = "PACKET_TOO_LARGE" };
+                        if (aid is not null) errObj["aid"] = aid;
+                        EmitToGameWeb("host_send_error", errObj);
+                    }
+                    break;
+                }
+                case "game_meta":
+                {
+                    if (!hasPayload) return;
+                    var role = payloadEl.TryGetProperty("role", out var rProp) && rProp.ValueKind == JsonValueKind.String
+                        ? rProp.GetString() ?? active.Role
+                        : active.Role;
+                    var phase = payloadEl.TryGetProperty("phase", out var phProp) && phProp.ValueKind == JsonValueKind.String
+                        ? phProp.GetString() ?? active.Phase
+                        : active.Phase;
+                    int? rev = payloadEl.TryGetProperty("rev", out var revProp) && revProp.TryGetInt32(out var revVal)
+                        ? revVal
+                        : null;
+                    _selfGamePresence = new PresenceGameData(active.Sid, active.Gid, role, phase, rev);
+                    if (!string.Equals(active.Role, role, StringComparison.Ordinal) ||
+                        !string.Equals(active.Phase, phase, StringComparison.Ordinal))
+                    {
+                        _activeSubRoom = active with { Role = role, Phase = phase };
+                        StateChanged?.Invoke();
+                    }
+                    break;
+                }
+                case "game_leave_request":
+                {
+                    LeaveGameSubRoom();
+                    break;
+                }
+            }
+        }
+        catch
+        {
+            // ignore malformed bridge message
+        }
+        finally
+        {
+            doc?.Dispose();
+        }
+    }
+
+    private void HandleIncomingGamePacket(int sessionSeq, int voiceSeq, string fromUid, long ts, GameData data)
+    {
+        if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+            Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
+            LifecycleState != RoomLifecycleState.InRoom)
+        {
+            return;
+        }
+        var active = _activeSubRoom;
+        if (active is null || !string.Equals(data.Sid, active.Sid, StringComparison.Ordinal)) return;
+        if (!string.IsNullOrWhiteSpace(data.To) && !string.Equals(data.To, _profile.Uid, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (string.Equals(data.T, GameSubTypes.Chat, StringComparison.Ordinal))
+        {
+            if (data.P is null) return;
+            var payload = _codec.DecodePayload<GameChatPayload>(data.P.Value);
+            if (payload is null || string.IsNullOrWhiteSpace(payload.Id) || string.IsNullOrWhiteSpace(payload.Text))
+            {
+                return;
+            }
+            var item = new GameChatItem(
+                Id: payload.Id,
+                Uid: fromUid,
+                Ts: ts,
+                Name: string.IsNullOrWhiteSpace(payload.Name) ? "好友" : payload.Name,
+                Avatar: Math.Clamp(payload.Avatar, 0, ProtocolConstants.MaxAvatarId),
+                Text: payload.Text);
+            if (AppendSubRoomChatItem(item))
+            {
+                StateChanged?.Invoke();
+            }
+            return;
+        }
+
+        var dNode = JsonNode.Parse(JsonSerializer.Serialize(data, JsonPacketCodec.SerializerOptions));
+        EmitToGameWeb("host_packet", new JsonObject
+        {
+            ["fromUid"] = fromUid,
+            ["ts"] = ts,
+            ["d"] = dNode,
+        });
+    }
+
+    private void HandleGamePresenceRev(int sessionSeq, int voiceSeq, string hostUid, string sid, int rev)
+    {
+        if (Volatile.Read(ref _roomSessionSeq) != sessionSeq ||
+            Volatile.Read(ref _voiceSessionSeq) != voiceSeq ||
+            LifecycleState != RoomLifecycleState.InRoom)
+        {
+            return;
+        }
+        var active = _activeSubRoom;
+        if (active is null || !string.Equals(active.Sid, sid, StringComparison.Ordinal)) return;
+        EmitToGameWeb("host_presence_rev", new JsonObject
+        {
+            ["hostUid"] = hostUid,
+            ["rev"] = rev,
+        });
+    }
+
+    private bool AppendSubRoomChatItem(GameChatItem item)
+    {
+        if (!_subRoomChatIds.Add(item.Id)) return false;
+        _subRoomChatMessages.Add(item);
+        if (_subRoomChatMessages.Count > 50)
+        {
+            _subRoomChatMessages.RemoveAt(0);
+        }
+        return true;
+    }
+
+    private void SendGameLeaveOrClosePacket(ActiveSubRoomState active)
+    {
+        var sender = Volatile.Read(ref _sender);
+        var uid = _profile.Uid;
+        if (sender is null || string.IsNullOrWhiteSpace(uid)) return;
+        var isHost = string.Equals(active.Role, GameRoles.Host, StringComparison.Ordinal) ||
+            string.Equals(active.HostUid, uid, StringComparison.Ordinal);
+        var data = new GameData(
+            Sid: active.Sid,
+            Gid: active.Gid,
+            T: isHost ? GameSubTypes.Close : GameSubTypes.Leave,
+            To: isHost ? null : active.HostUid);
+        sender.Enqueue(
+            ProtocolConstants.Version,
+            PacketKinds.Game,
+            uid,
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            data,
+            SendPriority.High);
+    }
+
+    private void ClearGameSubRoomState()
+    {
+        _selfGamePresence = null;
+        _activeSubRoom = null;
+        _activeGameTables.Clear();
+        _subRoomMembers.Clear();
+        _subRoomChatMessages.Clear();
+        _subRoomChatIds.Clear();
+    }
+
+    private void ApplyVoiceIsolation()
+    {
+        var policy = SharedAssetsCatalog.ComputeVoiceIsolation(_activeSubRoom?.Sid, _peers);
+        _voice.SetVoiceIsolation(policy.AllowedUids, policy.MutedUids);
+    }
+
+    private void EmitToGameWeb(string type, JsonObject payload)
+    {
+        var envelope = new JsonObject
+        {
+            ["type"] = type,
+            ["payload"] = payload,
+        };
+        GameWebOutbound?.Invoke(envelope.ToJsonString());
+    }
+
+    private JsonArray BuildMembersJsonArray()
+    {
+        var arr = new JsonArray();
+        foreach (var member in Members)
+        {
+            arr.Add(new JsonObject
+            {
+                ["uid"] = member.Uid,
+                ["name"] = member.Name,
+                ["avatar"] = member.AvatarId,
+                ["speaking"] = member.IsSpeaking,
+            });
+        }
+        return arr;
     }
 
     private void SetLifecycleState(RoomLifecycleState next)

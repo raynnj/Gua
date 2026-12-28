@@ -24,6 +24,7 @@ interface RtcVoiceEngine {
     fun setMicMuted(muted: Boolean)
     fun setDeafened(deafened: Boolean)
     fun setPlayoutVolume(volume: Int)
+    fun setVoiceIsolation(allowedUids: Set<String>? = null, mutedUids: Set<String> = emptySet()) {}
     suspend fun sendDataChannelMessage(bytes: ByteArray): Boolean
     suspend fun release()
 }
@@ -51,6 +52,7 @@ class NoOpRtcVoiceEngine : RtcVoiceEngine {
     override fun setMicMuted(muted: Boolean) = Unit
     override fun setDeafened(deafened: Boolean) = Unit
     override fun setPlayoutVolume(volume: Int) = Unit
+    override fun setVoiceIsolation(allowedUids: Set<String>?, mutedUids: Set<String>) = Unit
     override suspend fun sendDataChannelMessage(bytes: ByteArray): Boolean = true
     override suspend fun release() = Unit
 }

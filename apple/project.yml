@@ -34,9 +34,13 @@ targets:
       - path: Generated/Emojis
         type: folder
         buildPhase: resources
+      - path: Generated/SharedWeb
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: GuaCore
       - sdk: AVFoundation.framework
+      - sdk: WebKit.framework
       - sdk: AudioToolbox.framework
       - sdk: VideoToolbox.framework
       - sdk: CoreMedia.framework
@@ -77,6 +81,9 @@ targets:
       - path: Generated/CloudConfig.generated.swift
       - path: Generated/SharedAssets.xcassets
       - path: Generated/Emojis
+        type: folder
+        buildPhase: resources
+      - path: Generated/SharedWeb
         type: folder
         buildPhase: resources
       - path: Generated/MacResources/aliyun-rts-sdk.js

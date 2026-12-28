@@ -125,7 +125,14 @@ class MainActivity : ComponentActivity() {
                         onCancelUpload = viewModel::cancelUpload,
                         onToggleBroadcast = viewModel::toggleMyLiveBroadcast,
                         getFreshCredentials = viewModel::fetchFreshBroadcastCredentials,
-                        resolveMediaUrl = viewModel::resolveMediaUrl
+                        resolveMediaUrl = viewModel::resolveMediaUrl,
+                        gameWebOutbound = viewModel.gameWebOutbound,
+                        onCreateGame = viewModel::createGameSubRoom,
+                        onJoinGameTable = viewModel::joinGameSubRoom,
+                        onLeaveGameSubRoom = viewModel::leaveGameSubRoom,
+                        onToggleGameSfxMute = viewModel::toggleGameSfxMuted,
+                        onGameWebMessage = viewModel::handleGameWebMessage,
+                        onSendSubRoomChat = viewModel::sendSubRoomChat
                     )
                 }
             }

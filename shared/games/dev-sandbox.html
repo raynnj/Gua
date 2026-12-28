@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gua 小游戏本地多开调试器 (2-5人)</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #090b10; color: #e2e8f0; display: flex; flex-direction: column; height: 100vh; }
+    header { padding: 10px 16px; background: #141722; border-bottom: 1px solid rgba(255,255,255,.08); display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    header h1 { margin: 0; font-size: 14px; font-weight: 700; }
+    select, button { background: #1c2030; color: #f1f5f9; border: 1px solid rgba(255,255,255,.12); border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+    button.primary { background: #5865f2; border: none; }
+    main { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+    #panes { flex: 1; display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 10px; padding: 10px; overflow: auto; }
+    .pane { background: #141722; border: 1px solid rgba(255,255,255,.08); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; min-height: 460px; }
+    .pane-bar { padding: 6px 10px; background: #1c2030; font-size: 12px; display: flex; justify-content: space-between; align-items: center; }
+    .pane iframe { flex: 1; border: none; width: 100%; background: #0d0f16; }
+    #log { width: 320px; border-left: 1px solid rgba(255,255,255,.08); background: #0d0f16; display: flex; flex-direction: column; font-size: 11px; font-family: ui-monospace, monospace; }
+    #log-head { padding: 8px 10px; background: #141722; border-bottom: 1px solid rgba(255,255,255,.08); display: flex; justify-content: space-between; }
+    #log-body { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+    .log-item { padding: 4px 6px; border-radius: 6px; background: rgba(255,255,255,.04); word-break: break-all; }
+    .log-item.warn { background: rgba(239,68,68,.18); color: #fca5a5; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Gua 小游戏本地联调沙盒</h1>
+    <label>游戏 <select id="game-select"></select></label>
+    <label>人数
+      <select id="count-select">
+        <option value="2">2 人</option>
+        <option value="3" selected>3 人</option>
+        <option value="4">4 人</option>
+        <option value="5">5 人</option>
+      </select>
+    </label>
+    <button class="primary" id="btn-start">重启房间</button>
+    <button id="btn-drop-host">模拟房主掉线</button>
+    <button id="btn-clear-log">清空日志</button>
+  </header>
+  <main>
+    <div id="panes"></div>
+    <aside id="log">
+      <div id="log-head"><span>DataChannel 模拟监控 (≤ 900 B)</span><span id="max-bytes">峰值: 0 B</span></div>
+      <div id="log-body"></div>
+    </aside>
+  </main>
+
+  <script type="module">
+    const USERS = [
+      { uid: 'u_host', name: '老王', avatar: 0 },
+      { uid: 'u_p2', name: '阿瓜', avatar: 3 },
+      { uid: 'u_p3', name: '小明', avatar: 7 },
+      { uid: 'u_p4', name: '小红', avatar: 12 },
+      { uid: 'u_p5', name: '阿强', avatar: 19 },
+    ];
+    const encoder = new TextEncoder();
+    let manifest = { games: [] };
+    let panes = [];
+    let currentSid = 'g_dev01';
+    let currentGid = 'liars_dice';
+    let maxBytes = 0;
+
+    const gameSelect = document.getElementById('game-select');
+    const countSelect = document.getElementById('count-select');
+    const panesEl = document.getElementById('panes');
+    const logBody = document.getElementById('log-body');
+    const maxBytesEl = document.getElementById('max-bytes');
+
+    function appendLog(text, warn = false) {
+      const div = document.createElement('div');
+      div.className = 'log-item' + (warn ? ' warn' : '');
+      div.textContent = text;
+      logBody.appendChild(div);
+      logBody.scrollTop = logBody.scrollHeight;
+    }
+
+    function sendToPane(pane, msg) {
+      pane.iframe.contentWindow?.postMessage({ __guaSandbox: true, msg }, '*');
+    }
+
+    function launch() {
+      panesEl.innerHTML = '';
+      panes = [];
+      maxBytes = 0;
+      maxBytesEl.textContent = '峰值: 0 B';
+      currentSid = 'g_' + Math.random().toString(36).slice(2, 8);
+      currentGid = gameSelect.value;
+      const game = manifest.games.find((g) => g.id === currentGid);
+      if (!game) return;
+      const count = Number(countSelect.value);
+      const activeUsers = USERS.slice(0, count);
+
+      activeUsers.forEach((user, idx) => {
+        const wrap = document.createElement('div');
+        wrap.className = 'pane';
+        wrap.innerHTML = `
+          <div class="pane-bar">
+            <span>${user.name} (${idx === 0 ? '房主' : '玩家'}) · ${user.uid}</span>
+            <button data-offline="${user.uid}">模拟掉线</button>
+          </div>
+          <iframe src="./${game.entry}"></iframe>
+        `;
+        panesEl.appendChild(wrap);
+        const iframe = wrap.querySelector('iframe');
+        const pane = { user, iframe, online: true };
+        panes.push(pane);
+
+        wrap.querySelector('[data-offline]').addEventListener('click', () => {
+          pane.online = false;
+          wrap.style.opacity = '0.35';
+          appendLog(`[OFFLINE] ${user.uid}`);
+          for (const other of panes) {
+            if (other.online && other.user.uid !== user.uid) {
+              sendToPane(other, { type: 'host_peer_offline', payload: { uid: user.uid } });
+            }
+          }
+        });
+      });
+    }
+
+    window.addEventListener('message', (event) => {
+      if (!event.data || !event.data.__guaSandbox) return;
+      const sender = panes.find((p) => p.iframe.contentWindow === event.source);
+      if (!sender || !sender.online) return;
+      const { type, payload } = event.data.msg;
+
+      if (type === 'game_ready') {
+        const members = panes.map((p) => ({ ...p.user, speaking: false }));
+        sendToPane(sender, {
+          type: 'host_init',
+          payload: {
+            sid: currentSid,
+            gid: currentGid,
+            hostUid: panes[0].user.uid,
+            myUid: sender.user.uid,
+            myName: sender.user.name,
+            myAvatar: sender.user.avatar,
+            initialRole: sender.user.uid === panes[0].user.uid ? 'host' : 'player',
+            sfxMuted: false,
+            avatarBaseUrl: '../avatars',
+            members,
+          },
+        });
+        return;
+      }
+
+      if (type === 'game_send') {
+        const dcPacket = {
+          v: 1,
+          k: 'game',
+          uid: sender.user.uid,
+          ts: Date.now(),
+          d: { sid: currentSid, gid: currentGid, ...payload },
+        };
+        const bytes = encoder.encode(JSON.stringify(dcPacket)).length;
+        if (bytes > maxBytes) {
+          maxBytes = bytes;
+          maxBytesEl.textContent = `峰值: ${maxBytes} B`;
+        }
+        const over = bytes > 900;
+        appendLog(
+          `${sender.user.uid} -> ${payload.to || 'ALL'} [${payload.t}${payload.rev ? `#${payload.rev}` : ''}] ${bytes} B`,
+          over,
+        );
+        if (over) {
+          sendToPane(sender, { type: 'host_send_error', payload: { code: 'PACKET_TOO_LARGE', aid: payload.aid } });
+          return;
+        }
+        for (const peer of panes) {
+          if (!peer.online || peer.user.uid === sender.user.uid) continue;
+          if (payload.to && payload.to !== peer.user.uid) continue;
+          sendToPane(peer, {
+            type: 'host_packet',
+            payload: { fromUid: sender.user.uid, ts: dcPacket.ts, d: dcPacket.d },
+          });
+        }
+      }
+    });
+
+    document.getElementById('btn-start').addEventListener('click', launch);
+    document.getElementById('btn-clear-log').addEventListener('click', () => (logBody.innerHTML = ''));
+    document.getElementById('btn-drop-host').addEventListener('click', () => {
+      const host = panes[0];
+      if (!host || !host.online) return;
+      host.online = false;
+      appendLog(`[OFFLINE] HOST ${host.user.uid}`, true);
+      for (const peer of panes.slice(1)) {
+        if (peer.online) sendToPane(peer, { type: 'host_peer_offline', payload: { uid: host.user.uid } });
+      }
+    });
+
+    fetch('./manifest.json')
+      .then((r) => r.json())
+      .then((m) => {
+        manifest = m;
+        gameSelect.innerHTML = m.games.map((g) => `<option value="${g.id}">${g.name} (${g.minPlayers}-${g.maxPlayers}人)</option>`).join('');
+        launch();
+      });
+  </script>
+</body>
+</html>

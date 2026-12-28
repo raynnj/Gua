@@ -22,6 +22,9 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
     private var joinGeneration: UInt64 = 0
     private var savedVoiceVolume: Int = 100
     private var isDeafened: Bool = false
+    private var isolatedAllowedUids: Set<String>?
+    private var isolatedMutedUids: Set<String> = []
+    private var knownRemoteUids: Set<String> = []
     #if os(iOS)
     private var interruptionObserver: NSObjectProtocol?
     #endif
@@ -103,6 +106,23 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
         }
     }
 
+    public func setVoiceIsolation(allowedUids: Set<String>?, mutedUids: Set<String>) {
+        serialQueue.async { [weak self] in
+            guard let self else { return }
+            self.isolatedAllowedUids = allowedUids
+            self.isolatedMutedUids = mutedUids
+            if let allowedUids {
+                self.knownRemoteUids.formUnion(allowedUids)
+            }
+            self.knownRemoteUids.formUnion(mutedUids)
+            guard self.isInRoom, let rtc = self.engine else { return }
+            for uid in self.knownRemoteUids {
+                let shouldMute = self.shouldMuteRemoteUidOnQueue(uid)
+                rtc.muteRemoteAudioPlaying(uid, mute: shouldMute)
+            }
+        }
+    }
+
     @discardableResult
     public func sendDataChannelMessage(_ data: Data) -> Bool {
         serialQueue.sync {
@@ -128,6 +148,13 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
 
     // MARK: - Serialized queue operations
 
+    private func shouldMuteRemoteUidOnQueue(_ uid: String) -> Bool {
+        if let allowed = isolatedAllowedUids {
+            return !allowed.contains(uid)
+        }
+        return isolatedMutedUids.contains(uid)
+    }
+
     private func joinRoomOnQueue(
         base64Token: String,
         displayName: String,
@@ -146,6 +173,9 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
         isInRoom = true
         savedVoiceVolume = min(max(initialVoiceVolume, 0), 200)
         isDeafened = initialDeafened
+        isolatedAllowedUids = nil
+        isolatedMutedUids.removeAll()
+        knownRemoteUids.removeAll()
         let effectiveVolume = isDeafened ? 0 : savedVoiceVolume
         setListener(listener)
 
@@ -205,6 +235,9 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
         joinGeneration &+= 1
         let wasInRoom = isInRoom
         isInRoom = false
+        isolatedAllowedUids = nil
+        isolatedMutedUids.removeAll()
+        knownRemoteUids.removeAll()
         setListener(nil)
         stopObservingAudioInterruptionsOnQueue()
         if wasInRoom, let rtc = engine {
@@ -216,6 +249,9 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
     private func releaseEngineOnQueue() {
         joinGeneration &+= 1
         isInRoom = false
+        isolatedAllowedUids = nil
+        isolatedMutedUids.removeAll()
+        knownRemoteUids.removeAll()
         setListener(nil)
         stopObservingAudioInterruptionsOnQueue()
         if let rtc = engine {
@@ -308,8 +344,22 @@ public final class AliRtcVoiceEngine: NSObject, RtcVoiceEngine, AliRtcEngineDele
 
     // MARK: - AliRtcEngineDelegate
 
+    public func onRemoteUserOnLineNotify(_ uid: String, elapsed: Int32) {
+        guard !uid.isEmpty else { return }
+        serialQueue.async { [weak self] in
+            guard let self, self.isInRoom else { return }
+            self.knownRemoteUids.insert(uid)
+            if self.shouldMuteRemoteUidOnQueue(uid) {
+                self.engine?.muteRemoteAudioPlaying(uid, mute: true)
+            }
+        }
+    }
+
     public func onRemoteUserOffLineNotify(_ uid: String, offlineReason reason: AliRtcUserOfflineReason) {
         guard !uid.isEmpty else { return }
+        serialQueue.async { [weak self] in
+            self?.knownRemoteUids.remove(uid)
+        }
         currentListener()?.onRemoteUserOffline(uid: uid)
     }
 

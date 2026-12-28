@@ -233,20 +233,7 @@ public sealed class WebView2RtsLivePlayer : ILiveStreamPlayer
         var webView = _webView;
         if (_disposed || webView is null) return;
 
-        var userDataFolder = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Gua",
-            "WebView2");
-        Directory.CreateDirectory(userDataFolder);
-
-        var options = new CoreWebView2EnvironmentOptions
-        {
-            AdditionalBrowserArguments = "--autoplay-policy=no-user-gesture-required",
-        };
-        var env = await CoreWebView2Environment.CreateWithOptionsAsync(
-            string.Empty,
-            userDataFolder,
-            options);
+        var env = await GuaWebView2Environment.GetSharedAsync();
 
         if (_disposed || !ReferenceEquals(_webView, webView)) return;
 

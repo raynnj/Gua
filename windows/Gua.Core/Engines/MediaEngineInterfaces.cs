@@ -34,6 +34,7 @@ public interface IVoiceEngine : IDisposable
     void SetMicMuted(bool muted);
     void SetDeafened(bool deafened);
     void SetPlayoutVolume(float volume); // 0.0 .. 2.0
+    void SetVoiceIsolation(IReadOnlySet<string>? allowedUids, IReadOnlySet<string> mutedUids) { }
 
     bool SendDataChannelMessage(byte[] payload);
 

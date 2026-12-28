@@ -145,7 +145,7 @@ public:
         }
         ActiveCallGuard guard(this);
         // 释放 mu_ 后再调用 SDK 接口，避免析构/回调竞争，同时由 control_mu_ 保证进退房与调音顺序一致
-        engine->MuteAllRemoteAudio(initial_deafened);
+        engine->MuteAllRemoteAudio(false);
         engine->SetPlayoutVolume(initial_deafened ? 0 : volume);
         // 进房前保持推音频流开启，闭麦仅通过 MuteLocalMic(true) 推静音帧以维持 DataChannel 活跃
         engine->PublishLocalAudioStream(true);
@@ -195,7 +195,7 @@ public:
             ++active_calls_;
         }
         ActiveCallGuard guard(this);
-        engine->MuteAllRemoteAudio(deafened);
+        // 与 Android/Apple 对齐：闭耳仅调节总播放音量，不调用 MuteAllRemoteAudio 以免破坏子房间单人静音表
         return engine->SetPlayoutVolume(deafened ? 0 : volume);
     }
 
@@ -214,6 +214,21 @@ public:
         }
         ActiveCallGuard guard(this);
         return engine->SetPlayoutVolume(volume);
+    }
+
+    int32_t MuteRemoteAudio(const char* uid, bool muted) {
+        if (!uid || uid[0] == '\0') return -1;
+        std::lock_guard<std::mutex> control_lock(control_mu_);
+        AliRTCSdk::AliEngine* engine = nullptr;
+        const std::string target(uid);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (destroyed_.load() || !engine_) return -1;
+            engine = engine_;
+            ++active_calls_;
+        }
+        ActiveCallGuard guard(this);
+        return engine->MuteRemoteAudio(target.c_str(), muted);
     }
 
     int32_t SendDataChannel(const uint8_t* data, int32_t length) {
@@ -500,6 +515,18 @@ GUA_API int32_t GUA_CALL gua_artc_set_playout_volume(void* handle, int32_t volum
     return ctx->SetPlayoutVolume(volume_percent);
 #else
     (void)volume_percent;
+    return 0;
+#endif
+}
+
+GUA_API int32_t GUA_CALL gua_artc_mute_remote_audio(void* handle, const char* uid, int32_t muted) {
+    auto* ctx = static_cast<GuaArtcContext*>(handle);
+    if (!ctx) return -1;
+#if GUA_HAS_ARTC_SDK
+    return ctx->MuteRemoteAudio(uid, muted != 0);
+#else
+    (void)uid;
+    (void)muted;
     return 0;
 #endif
 }

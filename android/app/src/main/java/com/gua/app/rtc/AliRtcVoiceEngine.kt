@@ -35,6 +35,9 @@ class AliRtcVoiceEngine(
     private var nextSessionToken: Long = 0L
     @Volatile private var savedVoiceVolume: Int = 100
     @Volatile private var isDeafened: Boolean = false
+    private var isolatedAllowedUids: Set<String>? = null
+    private var isolatedMutedUids: Set<String> = emptySet()
+    private val knownRemoteUids = mutableSetOf<String>()
 
     override suspend fun joinRoom(
         base64Token: String,
@@ -49,6 +52,9 @@ class AliRtcVoiceEngine(
         this@AliRtcVoiceEngine.activeSessionToken = token
         this@AliRtcVoiceEngine.savedVoiceVolume = initialVoiceVolume.coerceIn(0, 200)
         this@AliRtcVoiceEngine.isDeafened = initialDeafened
+        this@AliRtcVoiceEngine.isolatedAllowedUids = null
+        this@AliRtcVoiceEngine.isolatedMutedUids = emptySet()
+        this@AliRtcVoiceEngine.knownRemoteUids.clear()
 
         val rtc = ensureEngine()
         // 必须在入会前设置音频模式与场景：固定媒体通道高音质
@@ -92,6 +98,9 @@ class AliRtcVoiceEngine(
             }
             activeSessionToken = 0L
             listener = null
+            isolatedAllowedUids = null
+            isolatedMutedUids = emptySet()
+            knownRemoteUids.clear()
             engine?.apply {
                 runCatching { unRegisterAudioVolumeObserver() }
                 runCatching { leaveChannel() }
@@ -127,6 +136,27 @@ class AliRtcVoiceEngine(
                 runCatching { engine?.setPlayoutVolume(clamped) }
             }
         }
+    }
+
+    override fun setVoiceIsolation(allowedUids: Set<String>?, mutedUids: Set<String>) {
+        val allowedSnap = allowedUids?.toSet()
+        val mutedSnap = mutedUids.toSet()
+        controlScope.launch {
+            isolatedAllowedUids = allowedSnap
+            isolatedMutedUids = mutedSnap
+            if (allowedSnap != null) knownRemoteUids.addAll(allowedSnap)
+            knownRemoteUids.addAll(mutedSnap)
+            val rtc = engine ?: return@launch
+            if (activeSessionToken == 0L) return@launch
+            for (uid in knownRemoteUids) {
+                runCatching { rtc.muteRemoteAudioPlaying(uid, shouldMuteRemoteUid(uid)) }
+            }
+        }
+    }
+
+    private fun shouldMuteRemoteUid(uid: String): Boolean {
+        val allowed = isolatedAllowedUids
+        return if (allowed != null) uid !in allowed else uid in isolatedMutedUids
     }
 
     override suspend fun sendDataChannelMessage(bytes: ByteArray): Boolean =
@@ -201,8 +231,20 @@ class AliRtcVoiceEngine(
     }
 
     private val engineNotify = object : AliRtcEngineNotify() {
+        override fun onRemoteUserOnLineNotify(uid: String?, elapsed: Int) {
+            if (uid.isNullOrBlank()) return
+            controlScope.launch {
+                if (activeSessionToken == 0L) return@launch
+                knownRemoteUids += uid
+                if (shouldMuteRemoteUid(uid)) {
+                    runCatching { engine?.muteRemoteAudioPlaying(uid, true) }
+                }
+            }
+        }
+
         override fun onRemoteUserOffLineNotify(uid: String?, reason: AliRtcEngine.AliRtcUserOfflineReason?) {
             if (!uid.isNullOrBlank()) {
+                controlScope.launch { knownRemoteUids -= uid }
                 currentListener()?.onRemoteUserOffline(uid)
             }
         }

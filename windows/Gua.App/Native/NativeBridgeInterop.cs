@@ -81,6 +81,9 @@ internal static class NativeBridgeDll
     public static extern int gua_artc_set_playout_volume(nint handle, int volumePercent);
 
     [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
+    public static extern int gua_artc_mute_remote_audio(nint handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string uid, int muted);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
     public static extern int gua_artc_send_data_channel(nint handle, byte[] data, int length);
 
     [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
@@ -133,6 +136,9 @@ public sealed class NativeVoiceEngine : IVoiceEngine
     private readonly TaskCompletionSource _initTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Dictionary<string, bool> _speaking = new(StringComparer.Ordinal);
     private readonly Dictionary<string, bool> _pendingSpeaking = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _knownRemoteUids = new(StringComparer.Ordinal);
+    private HashSet<string>? _isolatedAllowedUids;
+    private HashSet<string> _isolatedMutedUids = new(StringComparer.Ordinal);
 
     // 强引用委托，防止 Native 回调期间被 GC 回收
     private readonly NativeBridgeDll.ArtcJoinCb _joinCb;
@@ -391,6 +397,9 @@ public sealed class NativeVoiceEngine : IVoiceEngine
                 {
                     _speaking.Clear();
                     _pendingSpeaking.Clear();
+                    _knownRemoteUids.Clear();
+                    _isolatedAllowedUids = null;
+                    _isolatedMutedUids.Clear();
                 }
             }
             finally
@@ -466,6 +475,50 @@ public sealed class NativeVoiceEngine : IVoiceEngine
             }
         });
     }
+
+    public void SetVoiceIsolation(IReadOnlySet<string>? allowedUids, IReadOnlySet<string> mutedUids)
+    {
+        if (_disposed) return;
+        var allowedCopy = allowedUids is null ? null : new HashSet<string>(allowedUids, StringComparer.Ordinal);
+        var mutedCopy = new HashSet<string>(mutedUids, StringComparer.Ordinal);
+        EnqueueVoiceWork(() =>
+        {
+            List<(string Uid, bool Muted)> actions;
+            lock (_gate)
+            {
+                _isolatedAllowedUids = allowedCopy;
+                _isolatedMutedUids = mutedCopy;
+                if (allowedCopy is not null) _knownRemoteUids.UnionWith(allowedCopy);
+                _knownRemoteUids.UnionWith(mutedCopy);
+                actions = new List<(string, bool)>(_knownRemoteUids.Count);
+                foreach (var uid in _knownRemoteUids)
+                {
+                    actions.Add((uid, ShouldMuteRemoteUidLocked(uid)));
+                }
+            }
+
+            _handleLock.EnterReadLock();
+            try
+            {
+                if (!_disposed && _handle != nint.Zero && IsNativeAvailable && Volatile.Read(ref _nativeActiveJoinGen) != 0)
+                {
+                    foreach (var (uid, muted) in actions)
+                    {
+                        NativeBridgeDll.gua_artc_mute_remote_audio(_handle, uid, muted ? 1 : 0);
+                    }
+                }
+            }
+            finally
+            {
+                _handleLock.ExitReadLock();
+            }
+        });
+    }
+
+    private bool ShouldMuteRemoteUidLocked(string uid) =>
+        _isolatedAllowedUids is not null
+            ? !_isolatedAllowedUids.Contains(uid)
+            : _isolatedMutedUids.Contains(uid);
 
     public bool SendDataChannelMessage(byte[] payload)
     {
@@ -626,8 +679,39 @@ public sealed class NativeVoiceEngine : IVoiceEngine
     {
         var activeGen = Volatile.Read(ref _nativeActiveJoinGen);
         if (_disposed || activeGen == 0 || string.IsNullOrWhiteSpace(uid)) return;
-        if (isOnline != 0) RemoteUserOnline?.Invoke(uid);
-        else RemoteUserOffline?.Invoke(uid);
+        if (isOnline != 0)
+        {
+            var shouldMute = false;
+            lock (_gate)
+            {
+                _knownRemoteUids.Add(uid);
+                shouldMute = ShouldMuteRemoteUidLocked(uid);
+            }
+            if (shouldMute)
+            {
+                EnqueueVoiceWork(() =>
+                {
+                    _handleLock.EnterReadLock();
+                    try
+                    {
+                        if (!_disposed && _handle != nint.Zero && IsNativeAvailable && Volatile.Read(ref _nativeActiveJoinGen) == activeGen)
+                        {
+                            NativeBridgeDll.gua_artc_mute_remote_audio(_handle, uid, 1);
+                        }
+                    }
+                    finally
+                    {
+                        _handleLock.ExitReadLock();
+                    }
+                });
+            }
+            RemoteUserOnline?.Invoke(uid);
+        }
+        else
+        {
+            lock (_gate) _knownRemoteUids.Remove(uid);
+            RemoteUserOffline?.Invoke(uid);
+        }
     }
 
     private void OnDataChannelMsg(nint _, string uid, nint data, int length)

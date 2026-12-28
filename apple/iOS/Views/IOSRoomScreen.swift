@@ -62,6 +62,7 @@ public struct IOSRoomScreen: View {
     @State private var railCollapsed: Bool = false
     @State private var mixerExpanded: Bool = false
     @State private var showObsSheet: Bool = false
+    @State private var showGamePicker: Bool = false
     @State private var showPhotoPicker: Bool = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var showFileImporter: Bool = false
@@ -72,7 +73,9 @@ public struct IOSRoomScreen: View {
         let isLeaving = viewModel.lifecycleState == .leaving
         ZStack {
             Group {
-                if viewModel.isLandscapeFullscreen && viewModel.watchingStream != nil {
+                if let subRoom = viewModel.activeSubRoom {
+                    GameSubRoomView(viewModel: viewModel, subRoom: subRoom)
+                } else if viewModel.isLandscapeFullscreen && viewModel.watchingStream != nil {
                     IOSLandscapeLiveOverlay(viewModel: viewModel)
                 } else {
                     portraitBody
@@ -90,6 +93,24 @@ public struct IOSRoomScreen: View {
                 isBroadcasting: viewModel.isBroadcastingLive,
                 onToggleBroadcast: { viewModel.toggleMyLiveBroadcast() },
                 onDismiss: { showObsSheet = false }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(GuaColors.surface)
+        }
+        .sheet(isPresented: $showGamePicker) {
+            GamePickerSheetView(
+                activeTables: viewModel.activeGameTables,
+                catalog: viewModel.gameCatalog,
+                onJoinTable: { table in
+                    showGamePicker = false
+                    viewModel.joinGameSubRoom(table)
+                },
+                onCreateGame: { game in
+                    showGamePicker = false
+                    viewModel.createGameSubRoom(game)
+                },
+                onDismiss: { showGamePicker = false }
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
@@ -149,6 +170,7 @@ public struct IOSRoomScreen: View {
         .onChange(of: viewModel.lifecycleState) { _, newState in
             if newState == .leaving {
                 showObsSheet = false
+                showGamePicker = false
             }
         }
         .fullScreenCover(item: $previewImageFile) { file in
@@ -229,17 +251,23 @@ public struct IOSRoomScreen: View {
                     }
                 }
 
-                FloatingVoiceRailView(
-                    members: viewModel.members,
-                    activeLiveStream: viewModel.watchingStream,
-                    collapsed: railCollapsed,
-                    onToggleCollapse: { railCollapsed.toggle() },
-                    onMemberClick: { member in
-                        if member.liveStream != nil {
-                            viewModel.watchStreamer(member)
-                        }
+                VStack(alignment: .trailing, spacing: 8) {
+                    FloatingGameCapsuleView(tables: viewModel.activeGameTables) {
+                        showGamePicker = true
                     }
-                )
+
+                    FloatingVoiceRailView(
+                        members: viewModel.members,
+                        activeLiveStream: viewModel.watchingStream,
+                        collapsed: railCollapsed,
+                        onToggleCollapse: { railCollapsed.toggle() },
+                        onMemberClick: { member in
+                            if member.liveStream != nil {
+                                viewModel.watchStreamer(member)
+                            }
+                        }
+                    )
+                }
                 .padding(.top, 10)
                 .padding(.trailing, 8)
                 .padding(.bottom, 10)
@@ -350,6 +378,12 @@ public struct IOSRoomScreen: View {
                                 .frame(width: 7, height: 7)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                                 .padding(5)
+                        } else if !viewModel.activeGameTables.isEmpty {
+                            Circle()
+                                .fill(GuaColors.accentEnd)
+                                .frame(width: 7, height: 7)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                                .padding(5)
                         }
                     }
                     .frame(width: 34, height: 34)
@@ -439,8 +473,18 @@ public struct IOSRoomScreen: View {
                 showObsSheet = true
             }
             Spacer()
+            plusTile(
+                icon: "gamecontroller.fill",
+                tint: GuaColors.accentEnd,
+                label: "小游戏",
+                showDot: !viewModel.activeGameTables.isEmpty
+            ) {
+                bottomPanel = .none
+                showGamePicker = true
+            }
+            Spacer()
         }
-        .padding(.horizontal, 24)
+        .padding(.horizontal, 20)
         .padding(.vertical, 18)
         .background(GuaColors.surface)
         .overlay(alignment: .top) {

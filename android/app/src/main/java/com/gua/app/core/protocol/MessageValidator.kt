@@ -12,6 +12,7 @@ sealed interface TextSegment {
  */
 object MessageValidator {
     const val MAX_TEXT_UTF8_BYTES = 680
+    const val MAX_GAME_CHAT_UTF8_BYTES = 500
     const val MAX_PACKET_BYTES = 900
 
     val EMOJI_REGEX = Regex("::([a-zA-Z0-9_-]{1,24})::")
@@ -23,6 +24,11 @@ object MessageValidator {
     fun isTextWithinLimit(text: String): Boolean {
         val trimmed = text.trim()
         return trimmed.isNotEmpty() && utf8ByteLength(trimmed) <= MAX_TEXT_UTF8_BYTES
+    }
+
+    fun isGameChatWithinLimit(text: String): Boolean {
+        val trimmed = text.trim()
+        return trimmed.isNotEmpty() && utf8ByteLength(trimmed) <= MAX_GAME_CHAT_UTF8_BYTES
     }
 
     /**

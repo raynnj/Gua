@@ -107,6 +107,13 @@ import com.gua.app.ui.components.VideoFullscreenDialog
 import com.gua.app.ui.components.VoiceMemberUi
 import com.gua.app.ui.theme.GuaColors
 import java.text.SimpleDateFormat
+import androidx.compose.material.icons.rounded.SportsEsports
+import com.gua.app.core.game.ActiveGameTableUi
+import com.gua.app.core.game.GameManifestEntry
+import com.gua.app.ui.game.GamePickerSheet
+import com.gua.app.ui.game.GameSubRoomScreen
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import java.util.Date
 import java.util.Locale
 
@@ -135,9 +142,35 @@ fun RoomScreen(
     onCancelUpload: () -> Unit,
     onToggleBroadcast: () -> Unit,
     getFreshCredentials: suspend () -> BroadcastCredentials? = { null },
-    resolveMediaUrl: (String) -> String = { it }
+    resolveMediaUrl: (String) -> String = { it },
+    gameWebOutbound: SharedFlow<String> = MutableSharedFlow(),
+    onCreateGame: (GameManifestEntry) -> Unit = {},
+    onJoinGameTable: (ActiveGameTableUi) -> Unit = {},
+    onLeaveGameSubRoom: () -> Unit = {},
+    onToggleGameSfxMute: () -> Unit = {},
+    onGameWebMessage: (String) -> Unit = {},
+    onSendSubRoomChat: (String) -> Boolean = { false }
 ) {
     val isLeaving = state.lifecycleState == RoomLifecycleState.LEAVING
+
+    val activeSubRoom = state.activeSubRoom
+    if (!isLeaving && activeSubRoom != null) {
+        GameSubRoomScreen(
+            subRoom = activeSubRoom,
+            subRoomMembers = state.subRoomMembers,
+            chatMessages = state.subRoomChatMessages,
+            micEnabled = state.micEnabled,
+            deafened = state.deafened,
+            outboundToWeb = gameWebOutbound,
+            onWebMessage = onGameWebMessage,
+            onSendSubRoomChat = onSendSubRoomChat,
+            onToggleMic = onToggleMic,
+            onToggleDeafen = onToggleDeafen,
+            onToggleSfxMute = onToggleGameSfxMute,
+            onLeaveSubRoom = onLeaveGameSubRoom
+        )
+        return
+    }
 
     if (!isLeaving && state.isLandscapeFullscreen && state.watchingStream != null) {
         BackHandler { onSetFullscreen(false) }
@@ -162,12 +195,14 @@ fun RoomScreen(
     var railCollapsed by remember { mutableStateOf(false) }
     var mixerExpanded by remember { mutableStateOf(false) }
     var showObsSheet by remember { mutableStateOf(false) }
+    var showGamePicker by remember { mutableStateOf(false) }
     var fullscreenVideo by remember { mutableStateOf<FileBody?>(null) }
 
     LaunchedEffect(isLeaving) {
         if (isLeaving) {
             bottomPanel = BottomPanel.NONE
             showObsSheet = false
+            showGamePicker = false
             fullscreenVideo = null
         }
     }
@@ -176,6 +211,7 @@ fun RoomScreen(
         if (isLeaving) return@BackHandler
         when {
             fullscreenVideo != null -> fullscreenVideo = null
+            showGamePicker -> showGamePicker = false
             showObsSheet -> showObsSheet = false
             bottomPanel != BottomPanel.NONE -> bottomPanel = BottomPanel.NONE
             else -> onLeaveRoom()
@@ -400,16 +436,53 @@ fun RoomScreen(
                 }
             }
 
-            FloatingVoiceRail(
-                members = state.members,
-                activeLiveStream = state.watchingStream,
-                collapsed = railCollapsed,
-                onToggleCollapse = { railCollapsed = !railCollapsed },
-                onMemberClick = onMemberClick,
+            Column(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = 10.dp, end = 8.dp, bottom = 10.dp)
-            )
+                    .padding(top = 10.dp, end = 8.dp, bottom = 10.dp),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (state.activeGameTables.isNotEmpty()) {
+                    val capsuleLabel = if (state.activeGameTables.size == 1) {
+                        val t = state.activeGameTables.first()
+                        "${t.gameName} ${t.players.size}/${t.maxPlayers}"
+                    } else {
+                        "${state.activeGameTables.size}桌进行中"
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(GuaColors.Glass)
+                            .border(1.dp, GuaColors.AccentEnd.copy(alpha = 0.5f), RoundedCornerShape(18.dp))
+                            .clickable { showGamePicker = true }
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SportsEsports,
+                            contentDescription = "小游戏",
+                            tint = GuaColors.AccentEnd,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = capsuleLabel,
+                            color = GuaColors.TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+
+                FloatingVoiceRail(
+                    members = state.members,
+                    activeLiveStream = state.watchingStream,
+                    collapsed = railCollapsed,
+                    onToggleCollapse = { railCollapsed = !railCollapsed },
+                    onMemberClick = onMemberClick
+                )
+            }
         }
 
         // 底部输入条（按 trim 后 UTF-8 字节计数，与协议校验严格一致）
@@ -536,14 +609,16 @@ fun RoomScreen(
                             .size(20.dp)
                             .rotate(if (bottomPanel == BottomPanel.PLUS) 45f else 0f)
                     )
-                    if (state.isBroadcastingLive) {
+                    if (state.isBroadcastingLive || state.activeGameTables.isNotEmpty()) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .padding(5.dp)
                                 .size(7.dp)
                                 .clip(CircleShape)
-                                .background(GuaColors.LiveRed)
+                                .background(
+                                    if (state.isBroadcastingLive) GuaColors.LiveRed else GuaColors.AccentEnd
+                                )
                         )
                     }
                 }
@@ -625,14 +700,14 @@ fun RoomScreen(
             }
         }
 
-        // 「+」折叠面板：图片 / 文件 / 开播
+        // 「+」折叠面板：图片 / 文件 / 开播 / 小游戏
         if (bottomPanel == BottomPanel.PLUS) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(GuaColors.Surface)
                     .border(0.5.dp, GuaColors.Border)
-                    .padding(horizontal = 24.dp, vertical = 18.dp),
+                    .padding(horizontal = 16.dp, vertical = 18.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
                 PlusActionTile(
@@ -665,6 +740,16 @@ fun RoomScreen(
                     onClick = {
                         bottomPanel = BottomPanel.NONE
                         showObsSheet = true
+                    }
+                )
+                PlusActionTile(
+                    icon = Icons.Rounded.SportsEsports,
+                    tint = GuaColors.AccentEnd,
+                    label = "小游戏",
+                    showDot = state.activeGameTables.isNotEmpty(),
+                    onClick = {
+                        bottomPanel = BottomPanel.NONE
+                        showGamePicker = true
                     }
                 )
             }
@@ -747,6 +832,16 @@ fun RoomScreen(
             isBroadcasting = state.isBroadcastingLive,
             onToggleBroadcast = onToggleBroadcast,
             onDismiss = { showObsSheet = false }
+        )
+    }
+
+    if (!isLeaving && showGamePicker) {
+        GamePickerSheet(
+            catalog = state.gameCatalog,
+            activeTables = state.activeGameTables,
+            onCreateGame = onCreateGame,
+            onJoinTable = onJoinGameTable,
+            onDismiss = { showGamePicker = false }
         )
     }
 

@@ -23,6 +23,25 @@
       "liveStream": null
     }
   },
+  "presence_in_game": {
+    "v": 1,
+    "k": "presence",
+    "uid": "u_8f3a",
+    "ts": 1765800006000,
+    "d": {
+      "name": "老王",
+      "avatar": 0,
+      "joinedAt": 1765799100000,
+      "liveStream": null,
+      "game": {
+        "sid": "g_a1b2c3",
+        "gid": "liars_dice",
+        "role": "host",
+        "phase": "playing",
+        "rev": 4
+      }
+    }
+  },
   "chat_text": {
     "v": 1,
     "k": "chat",
@@ -57,6 +76,63 @@
         "w": 1920,
         "h": 1080,
         "dur": 0
+      }
+    }
+  },
+  "game_open": {
+    "v": 1,
+    "k": "game",
+    "uid": "u_8f3a",
+    "ts": 1765800030000,
+    "d": {
+      "sid": "g_a1b2c3",
+      "gid": "liars_dice",
+      "t": "open",
+      "to": null,
+      "rev": 1,
+      "aid": null,
+      "p": {
+        "cfg": {
+          "diceCount": 5,
+          "onesWild": true
+        }
+      }
+    }
+  },
+  "game_priv": {
+    "v": 1,
+    "k": "game",
+    "uid": "u_8f3a",
+    "ts": 1765800035000,
+    "d": {
+      "sid": "g_a1b2c3",
+      "gid": "liars_dice",
+      "t": "priv",
+      "to": "u_2c91",
+      "rev": 3,
+      "aid": null,
+      "p": {
+        "dice": [1, 3, 5, 5, 6]
+      }
+    }
+  },
+  "game_chat": {
+    "v": 1,
+    "k": "game",
+    "uid": "u_2c91",
+    "ts": 1765800040000,
+    "d": {
+      "sid": "g_a1b2c3",
+      "gid": "liars_dice",
+      "t": "chat",
+      "to": null,
+      "rev": null,
+      "aid": null,
+      "p": {
+        "id": "gc_01a2b3",
+        "name": "阿瓜",
+        "avatar": 3,
+        "text": "这把肯定吹牛::doge::"
       }
     }
   }

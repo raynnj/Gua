@@ -8,6 +8,7 @@ public enum TextSegment: Sendable, Equatable, Hashable {
 /// Unicode / UTF-8 字节长度校验、行内 ::emoji:: 解析与弹幕类型过滤器。
 public enum MessageValidator {
     public static let maxTextUtf8Bytes = 680
+    public static let maxGameChatUtf8Bytes = 500
     public static let maxPacketBytes = 900
 
     private static let emojiPattern = #"::([a-zA-Z0-9_-]{1,24})::"#
@@ -23,6 +24,11 @@ public enum MessageValidator {
     public static func isTextWithinLimit(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return !trimmed.isEmpty && utf8ByteLength(trimmed) <= maxTextUtf8Bytes
+    }
+
+    public static func isGameChatWithinLimit(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && utf8ByteLength(trimmed) <= maxGameChatUtf8Bytes
     }
 
     /// 安全按 UTF-8 字节上限截断，绝不劈裂多字节 Unicode 码点或 ZWJ 组合表情。

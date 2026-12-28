@@ -35,7 +35,8 @@ data class VoiceMemberUi(
     val isSelf: Boolean,
     val isSpeaking: Boolean,
     val isMuted: Boolean,
-    val liveStream: String?
+    val liveStream: String?,
+    val inGame: Boolean = false
 )
 
 /**
@@ -75,12 +76,14 @@ fun FloatingVoiceRail(
         } else {
             members.forEach { member ->
                 val isWatching = member.liveStream != null && member.liveStream == activeLiveStream
+                val showSpeaking = member.isSpeaking && !member.isMuted && !member.inGame
                 val ringColor = when {
                     isWatching -> GuaColors.LiveRed
-                    member.isSpeaking && !member.isMuted -> GuaColors.Speaking
+                    showSpeaking -> GuaColors.Speaking
+                    member.inGame -> GuaColors.AccentEnd.copy(alpha = 0.7f)
                     else -> Color(0x26FFFFFF)
                 }
-                val ringWidth = if (isWatching || (member.isSpeaking && !member.isMuted)) 2.dp else 1.dp
+                val ringWidth = if (isWatching || showSpeaking) 2.dp else 1.dp
 
                 Box(
                     modifier = Modifier
@@ -101,6 +104,15 @@ fun FloatingVoiceRail(
                                 .size(9.dp)
                                 .clip(CircleShape)
                                 .background(GuaColors.LiveRed)
+                                .border(1.5.dp, GuaColors.Surface, CircleShape)
+                        )
+                    } else if (member.inGame) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(GuaColors.AccentEnd)
                                 .border(1.5.dp, GuaColors.Surface, CircleShape)
                         )
                     }

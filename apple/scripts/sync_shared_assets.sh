@@ -8,13 +8,15 @@ SHARED_DIR="$REPO_ROOT/shared"
 
 AVATAR_SRC="$SHARED_DIR/avatars"
 EMOJI_SRC="$SHARED_DIR/emojis"
+GAMES_SRC="$SHARED_DIR/games"
 
 GEN_DIR="$IOS_DIR/Generated"
 XCASSETS_DIR="$GEN_DIR/SharedAssets.xcassets"
 EMOJIS_OUT="$GEN_DIR/Emojis"
+SHARED_WEB_OUT="$GEN_DIR/SharedWeb"
 
-rm -rf "$XCASSETS_DIR" "$EMOJIS_OUT"
-mkdir -p "$XCASSETS_DIR" "$EMOJIS_OUT"
+rm -rf "$XCASSETS_DIR" "$EMOJIS_OUT" "$SHARED_WEB_OUT"
+mkdir -p "$XCASSETS_DIR" "$EMOJIS_OUT" "$SHARED_WEB_OUT/avatars" "$SHARED_WEB_OUT/games"
 
 cat > "$XCASSETS_DIR/Contents.json" <<'EOF'
 {
@@ -32,6 +34,7 @@ for svg in "$AVATAR_SRC"/avatar_*.svg; do
   imageset="$XCASSETS_DIR/${base}.imageset"
   mkdir -p "$imageset"
   cp "$svg" "$imageset/${base}.svg"
+  cp "$svg" "$SHARED_WEB_OUT/avatars/${base}.svg"
   cat > "$imageset/Contents.json" <<EOF
 {
   "images" : [
@@ -60,6 +63,13 @@ for webp in "$EMOJI_SRC"/*.webp; do
   emoji_count=$((emoji_count + 1))
 done
 
+if [ ! -f "$GAMES_SRC/manifest.json" ] || [ ! -f "$GAMES_SRC/sdk/gua-game-sdk.js" ]; then
+  echo "ERROR: Missing mini-game manifest or SDK in ${GAMES_SRC}" >&2
+  exit 1
+fi
+cp -R "$GAMES_SRC/." "$SHARED_WEB_OUT/games/"
+rm -rf "$SHARED_WEB_OUT/games/test" "$SHARED_WEB_OUT/games/dev-sandbox.html"
+
 EXPECTED_AVATARS=36
 EXPECTED_EMOJIS=68
 if [ "$avatar_count" -ne "$EXPECTED_AVATARS" ]; then
@@ -71,4 +81,4 @@ if [ "$emoji_count" -ne "$EXPECTED_EMOJIS" ]; then
   exit 1
 fi
 
-echo "Synced ${avatar_count} vector avatars and ${emoji_count} animated WebP emojis into apple/Generated/"
+echo "Synced ${avatar_count} vector avatars, ${emoji_count} animated WebP emojis, and mini-games into apple/Generated/"

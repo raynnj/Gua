@@ -9,6 +9,7 @@ public struct VoiceMemberUi: Identifiable, Equatable, Sendable {
     public let isSpeaking: Bool
     public let isMuted: Bool
     public let liveStream: String?
+    public let inGame: Bool
 
     public init(
         uid: String,
@@ -17,7 +18,8 @@ public struct VoiceMemberUi: Identifiable, Equatable, Sendable {
         isSelf: Bool,
         isSpeaking: Bool,
         isMuted: Bool,
-        liveStream: String?
+        liveStream: String?,
+        inGame: Bool = false
     ) {
         self.uid = uid
         self.name = name
@@ -26,6 +28,7 @@ public struct VoiceMemberUi: Identifiable, Equatable, Sendable {
         self.isSpeaking = isSpeaking
         self.isMuted = isMuted
         self.liveStream = liveStream
+        self.inGame = inGame
     }
 }
 
@@ -103,12 +106,13 @@ public struct FloatingVoiceRailView: View {
 
     private func memberButton(_ member: VoiceMemberUi) -> some View {
         let isWatching = member.liveStream != nil && member.liveStream == activeLiveStream
+        let showSpeaking = member.isSpeaking && !member.isMuted && !member.inGame
         let ringColor: Color = {
             if isWatching { return GuaColors.liveRed }
-            if member.isSpeaking && !member.isMuted { return GuaColors.speaking }
+            if showSpeaking { return GuaColors.speaking }
             return Color.white.opacity(0.15)
         }()
-        let ringWidth: CGFloat = (isWatching || (member.isSpeaking && !member.isMuted)) ? 2 : 1
+        let ringWidth: CGFloat = (isWatching || showSpeaking) ? 2 : 1
 
         return Button {
             onMemberClick(member)
@@ -123,6 +127,15 @@ public struct FloatingVoiceRailView: View {
                 if member.liveStream != nil {
                     Circle()
                         .fill(GuaColors.liveRed)
+                        .frame(width: 9, height: 9)
+                        .overlay(
+                            Circle()
+                                .stroke(GuaColors.surface, lineWidth: 1.5)
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                } else if member.inGame {
+                    Circle()
+                        .fill(GuaColors.accentEnd)
                         .frame(width: 9, height: 9)
                         .overlay(
                             Circle()

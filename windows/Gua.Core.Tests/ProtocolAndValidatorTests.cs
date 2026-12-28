@@ -48,6 +48,13 @@ public sealed class ProtocolAndValidatorTests
                     Assert.NotNull(c);
                     Assert.False(string.IsNullOrWhiteSpace(c.Id));
                     break;
+                case PacketKinds.Game:
+                    var g = codec.DecodePayload<GameData>(packet.D);
+                    Assert.NotNull(g);
+                    Assert.False(string.IsNullOrWhiteSpace(g.Sid));
+                    Assert.False(string.IsNullOrWhiteSpace(g.Gid));
+                    Assert.False(string.IsNullOrWhiteSpace(g.T));
+                    break;
                 default:
                     Assert.Fail($"Unexpected fixture packet kind: {packet.K}");
                     break;

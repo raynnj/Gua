@@ -23,6 +23,7 @@ public sealed record EmojiSegment(string Code, string Raw) : RichTextSegment;
 public static partial class MessageValidator
 {
     public const int MaxTextUtf8Bytes = 680;
+    public const int MaxGameChatUtf8Bytes = 500;
     public const int SilentCounterThresholdBytes = 500;
     public const int MaxPacketUtf8Bytes = 900;
 
@@ -58,7 +59,13 @@ public static partial class MessageValidator
         return sb.ToString();
     }
 
-    public static TextValidationResult ValidateTextMessage(string? text)
+    public static TextValidationResult ValidateTextMessage(string? text) =>
+        ValidateWithLimit(text, MaxTextUtf8Bytes);
+
+    public static TextValidationResult ValidateGameChatMessage(string? text) =>
+        ValidateWithLimit(text, MaxGameChatUtf8Bytes);
+
+    private static TextValidationResult ValidateWithLimit(string? text, int maxBytes)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
@@ -67,7 +74,7 @@ public static partial class MessageValidator
 
         var trimmed = text.Trim();
         var byteLen = GetUtf8ByteLength(trimmed);
-        if (byteLen > MaxTextUtf8Bytes)
+        if (byteLen > maxBytes)
         {
             return new TextValidationResult(false, TextValidationError.TooLong, byteLen);
         }

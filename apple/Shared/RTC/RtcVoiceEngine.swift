@@ -31,6 +31,7 @@ public protocol RtcVoiceEngine: AnyObject, Sendable {
     func setMicMuted(_ muted: Bool)
     func setDeafened(_ deafened: Bool)
     func setPlayoutVolume(_ volume: Int)
+    func setVoiceIsolation(allowedUids: Set<String>?, mutedUids: Set<String>)
     @discardableResult
     func sendDataChannelMessage(_ data: Data) -> Bool
     func releaseEngine()
@@ -46,6 +47,7 @@ public protocol RtcVoiceEngine: AnyObject, Sendable {
 }
 
 public extension RtcVoiceEngine {
+    func setVoiceIsolation(allowedUids: Set<String>?, mutedUids: Set<String>) {}
     func listAudioInputDevices() async -> [AudioDeviceOption] { [] }
     func listAudioOutputDevices() async -> [AudioDeviceOption] { [] }
     func currentAudioInputDeviceId() async -> String? { nil }

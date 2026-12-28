@@ -21,6 +21,7 @@ public struct MacRoomScreen: View {
     @State private var showPlusPopover: Bool = false
     @State private var showEmojiPopover: Bool = false
     @State private var showObsSheet: Bool = false
+    @State private var showGamePicker: Bool = false
     @State private var activeImportMode: MacImportMode?
     @State private var isDropTargeted: Bool = false
     @State private var fullscreenVideo: FileBody?
@@ -30,7 +31,25 @@ public struct MacRoomScreen: View {
         let isLeaving = viewModel.lifecycleState == .leaving
         ZStack {
             Group {
-                if viewModel.isLandscapeFullscreen && viewModel.watchingStream != nil {
+                if let subRoom = viewModel.activeSubRoom {
+                    GameSubRoomView(viewModel: viewModel, subRoom: subRoom) {
+                        Button {
+                            showAudioPopover.toggle()
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 13))
+                                .foregroundStyle(showAudioPopover ? Color(hex: 0xC7D2FE) : GuaColors.textPrimary)
+                                .frame(width: 32, height: 32)
+                                .background(GuaColors.elevated)
+                                .clipShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("音频设备与音量")
+                        .popover(isPresented: $showAudioPopover, arrowEdge: .bottom) {
+                            MacAudioDevicePopover(viewModel: viewModel)
+                        }
+                    }
+                } else if viewModel.isLandscapeFullscreen && viewModel.watchingStream != nil {
                     MacTheaterLiveOverlay(viewModel: viewModel)
                 } else {
                     standardDesktopBody
@@ -50,6 +69,22 @@ public struct MacRoomScreen: View {
                 onDismiss: { showObsSheet = false }
             )
             .frame(width: 500)
+        }
+        .sheet(isPresented: $showGamePicker) {
+            GamePickerSheetView(
+                activeTables: viewModel.activeGameTables,
+                catalog: viewModel.gameCatalog,
+                onJoinTable: { table in
+                    showGamePicker = false
+                    viewModel.joinGameSubRoom(table)
+                },
+                onCreateGame: { game in
+                    showGamePicker = false
+                    viewModel.createGameSubRoom(game)
+                },
+                onDismiss: { showGamePicker = false }
+            )
+            .frame(width: 440, height: 460)
         }
         .fileImporter(
             isPresented: Binding(
@@ -76,6 +111,7 @@ public struct MacRoomScreen: View {
         .onChange(of: viewModel.lifecycleState) { _, newState in
             if newState == .leaving {
                 showObsSheet = false
+                showGamePicker = false
             }
         }
         .sheet(item: $previewImageFile) { file in
@@ -262,17 +298,23 @@ public struct MacRoomScreen: View {
                     }
                 }
 
-                FloatingVoiceRailView(
-                    members: viewModel.members,
-                    activeLiveStream: viewModel.watchingStream,
-                    collapsed: railCollapsed,
-                    onToggleCollapse: { railCollapsed.toggle() },
-                    onMemberClick: { member in
-                        if member.liveStream != nil {
-                            viewModel.watchStreamer(member)
-                        }
+                VStack(alignment: .trailing, spacing: 8) {
+                    FloatingGameCapsuleView(tables: viewModel.activeGameTables) {
+                        showGamePicker = true
                     }
-                )
+
+                    FloatingVoiceRailView(
+                        members: viewModel.members,
+                        activeLiveStream: viewModel.watchingStream,
+                        collapsed: railCollapsed,
+                        onToggleCollapse: { railCollapsed.toggle() },
+                        onMemberClick: { member in
+                            if member.liveStream != nil {
+                                viewModel.watchStreamer(member)
+                            }
+                        }
+                    )
+                }
                 .padding(.top, 10)
                 .padding(.trailing, 10)
                 .padding(.bottom, 10)
@@ -344,11 +386,16 @@ public struct MacRoomScreen: View {
                                 .fill(GuaColors.liveRed)
                                 .frame(width: 7, height: 7)
                                 .padding(3)
+                        } else if !viewModel.activeGameTables.isEmpty {
+                            Circle()
+                                .fill(GuaColors.accentEnd)
+                                .frame(width: 7, height: 7)
+                                .padding(3)
                         }
                     }
                 }
                 .buttonStyle(.plain)
-                .help("发送图片、文件或开播")
+                .help("更多功能")
                 .popover(isPresented: $showPlusPopover, arrowEdge: .top) {
                     desktopPlusPopover
                 }
@@ -430,6 +477,15 @@ public struct MacRoomScreen: View {
             ) {
                 showPlusPopover = false
                 showObsSheet = true
+            }
+            desktopMenuRow(
+                icon: "gamecontroller.fill",
+                tint: GuaColors.accentEnd,
+                title: "小游戏",
+                badgeLive: !viewModel.activeGameTables.isEmpty
+            ) {
+                showPlusPopover = false
+                showGamePicker = true
             }
         }
         .padding(8)

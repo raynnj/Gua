@@ -16,6 +16,35 @@ object AvatarSpec {
 object PacketKinds {
     const val PRESENCE = "presence"
     const val CHAT = "chat"
+    const val GAME = "game"
+}
+
+object GameSubTypes {
+    const val OPEN = "open"
+    const val JOIN = "join"
+    const val LEAVE = "leave"
+    const val READY = "ready"
+    const val START = "start"
+    const val CLOSE = "close"
+    const val CHAT = "chat"
+    const val ACT = "act"
+    const val STATE = "state"
+    const val PRIV = "priv"
+    const val EVT = "evt"
+    const val SYNC_REQ = "sync_req"
+    const val STREAM = "stream"
+}
+
+object GameRoles {
+    const val HOST = "host"
+    const val PLAYER = "player"
+    const val SPEC = "spec"
+}
+
+object GamePhases {
+    const val LOBBY = "lobby"
+    const val PLAYING = "playing"
+    const val ENDED = "ended"
 }
 
 object ChatTypes {
@@ -40,11 +69,49 @@ data class DcPacket(
 )
 
 @Serializable
+data class PresenceGameData(
+    val sid: String,
+    val gid: String,
+    val role: String = GameRoles.PLAYER,
+    val phase: String = GamePhases.LOBBY,
+    val rev: Int? = null
+)
+
+@Serializable
 data class PresenceData(
     val name: String,
     val avatar: Int = 0,
     val joinedAt: Long,
-    val liveStream: String? = null
+    val liveStream: String? = null,
+    val game: PresenceGameData? = null
+)
+
+@Serializable
+data class GameData(
+    val sid: String,
+    val gid: String,
+    val t: String,
+    val to: String? = null,
+    val rev: Int? = null,
+    val aid: String? = null,
+    val p: JsonObject? = null
+)
+
+@Serializable
+data class GameChatPayload(
+    val id: String,
+    val name: String,
+    val avatar: Int = 0,
+    val text: String
+)
+
+data class GameChatItem(
+    val id: String,
+    val uid: String,
+    val ts: Long,
+    val name: String,
+    val avatar: Int,
+    val text: String
 )
 
 @Serializable

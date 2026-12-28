@@ -33,6 +33,37 @@ public enum VoiceConnectionState: Sendable, Equatable {
     case failed
 }
 
+public struct ActiveSubRoomUi: Sendable, Equatable {
+    public let sid: String
+    public let gid: String
+    public let gameName: String
+    public let entryPath: String
+    public let hostUid: String
+    public let role: String
+    public let phase: String
+    public let sfxMuted: Bool
+
+    public init(
+        sid: String,
+        gid: String,
+        gameName: String,
+        entryPath: String,
+        hostUid: String,
+        role: String,
+        phase: String,
+        sfxMuted: Bool = false
+    ) {
+        self.sid = sid
+        self.gid = gid
+        self.gameName = gameName
+        self.entryPath = entryPath
+        self.hostUid = hostUid
+        self.role = role
+        self.phase = phase
+        self.sfxMuted = sfxMuted
+    }
+}
+
 @MainActor
 @Observable
 public final class RoomViewModel {
@@ -64,6 +95,11 @@ public final class RoomViewModel {
     public var audioOutputDevices: [AudioDeviceOption] = []
     public var selectedAudioInputId: String?
     public var selectedAudioOutputId: String?
+    public var gameCatalog: [GameManifestEntry] = []
+    public var activeGameTables: [ActiveGameTable] = []
+    public var activeSubRoom: ActiveSubRoomUi?
+    public var subRoomMembers: [VoiceMemberUi] = []
+    public var subRoomChatMessages: [GameChatItem] = []
 
     // MARK: - Internal dependencies & non-UI state
     @ObservationIgnored private let config: CloudConfig
@@ -82,6 +118,10 @@ public final class RoomViewModel {
     @ObservationIgnored private var lastPeersRevision: UInt64 = 0
     @ObservationIgnored private var suppressHostEndReconcileUntil: Date?
     @ObservationIgnored private var signedUrlCache: [String: (window: Int64, url: String)] = [:]
+    @ObservationIgnored private var selfGamePresence: PresenceGameData?
+    @ObservationIgnored private var gameSendWindowStartMs: Int64 = 0
+    @ObservationIgnored private var gameSendCountInWindow: Int = 0
+    @ObservationIgnored private var gameWebOutboundHandlers: [UUID: (String) -> Void] = [:]
 
     @ObservationIgnored private var enterTask: Task<Void, Never>?
     @ObservationIgnored private var leaveTask: Task<Void, Never>?
@@ -121,6 +161,10 @@ public final class RoomViewModel {
         let loaded = prefs.loadProfile()
         self.profile = loaded
         self.liveMuted = loaded.liveVolume <= 0
+        if let manifestUrl = Bundle.main.resourceURL?
+            .appendingPathComponent("SharedWeb/games/manifest.json") {
+            self.gameCatalog = GameCatalog.loadManifest(from: manifestUrl)
+        }
     }
 
     public func updateNickname(_ name: String) {
@@ -207,6 +251,7 @@ public final class RoomViewModel {
         lastPeersRevision = 0
         suppressHostEndReconcileUntil = nil
         signedUrlCache.removeAll(keepingCapacity: true)
+        clearGameSubRoomState()
         members = []
         messages = []
 
@@ -263,6 +308,10 @@ public final class RoomViewModel {
 
     public func leaveRoom() {
         guard lifecycleState == .inRoom else { return }
+        if let activeGame = activeSubRoom {
+            sendGameLeaveOrClosePacket(activeGame)
+            clearGameSubRoomState()
+        }
         lifecycleState = .leaving
         roomSessionSeq += 1
         voiceSessionSeq += 1
@@ -328,6 +377,7 @@ public final class RoomViewModel {
             self.suppressHostEndReconcileUntil = nil
             self.signedUrlCache.removeAll()
             self.peersSnapshot = [:]
+            self.clearGameSubRoomState()
             self.members = []
             self.messages = []
             self.danmakuQueue = []
@@ -338,6 +388,7 @@ public final class RoomViewModel {
 
     /// 供 applicationWillTerminate 调用的终态清理：立即停止任务并同步销毁全局 AliRtcEngine 单例。
     public func leaveRoomOnTerminate() {
+        clearGameSubRoomState()
         roomSessionSeq += 1
         voiceSessionSeq += 1
         liveAttemptSeq += 1
@@ -838,7 +889,8 @@ public final class RoomViewModel {
                         name: self.profile.nickname,
                         avatar: self.profile.avatarId,
                         joinedAt: self.joinedAtMs,
-                        liveStream: self.isBroadcastingLive ? uid : nil
+                        liveStream: self.isBroadcastingLive ? uid : nil,
+                        game: self.selfGamePresence
                     )
                 }
             },
@@ -866,6 +918,26 @@ public final class RoomViewModel {
                     self.peersSnapshot = updatedPeers
                     self.reconcileWatchingHost()
                     self.refreshMembersUi()
+                }
+            },
+            onGamePacketReceived: { [weak self] fromUid, ts, gameData in
+                await MainActor.run {
+                    guard let self,
+                          self.roomSessionSeq == sessionSeq,
+                          self.voiceSessionSeq == voiceSeq,
+                          self.currentRoomCode == roomCode,
+                          self.lifecycleState == .inRoom else { return }
+                    self.handleIncomingGamePacket(fromUid: fromUid, ts: ts, data: gameData)
+                }
+            },
+            onGamePresenceRev: { [weak self] hostUid, sid, rev in
+                await MainActor.run {
+                    guard let self,
+                          self.roomSessionSeq == sessionSeq,
+                          self.voiceSessionSeq == voiceSeq,
+                          self.currentRoomCode == roomCode,
+                          self.lifecycleState == .inRoom else { return }
+                    self.handleGamePresenceRev(hostUid: hostUid, sid: sid, rev: rev)
                 }
             }
         )
@@ -930,6 +1002,7 @@ public final class RoomViewModel {
                         self.rtcEngine.setMicMuted(!self.micEnabled)
                         self.rtcEngine.setPlayoutVolume(self.profile.voiceVolume)
                         self.rtcEngine.setDeafened(self.deafened)
+                        self.applyVoiceIsolation()
                         if isReconnect && self.watchingStream != nil {
                             self.scheduleHostEndReconcileAfterGrace(
                                 sessionSeq: sessionSeq,
@@ -951,6 +1024,9 @@ public final class RoomViewModel {
                     await sync.handleIncomingData(data)
                 case .offline(let remoteUid):
                     await sync.onRemoteUserOffline(remoteUid)
+                    if self.activeSubRoom != nil {
+                        self.emitToGameWeb(type: "host_peer_offline", payload: ["uid": .string(remoteUid)])
+                    }
                 case .speaking(let speakingUids, let localSpeak):
                     await sync.updateSpeakingStates(speakingUids)
                     guard !Task.isCancelled,
@@ -1053,10 +1129,12 @@ public final class RoomViewModel {
                     )
                 }
             } else {
+                self.clearGameSubRoomState()
                 let hint = errorHint ?? "语音连接失败，请检查网络后重试"
                 self.voiceConnectionState = .failed
                 self.voiceErrorHint = hint
                 self.toastMessage = hint
+                self.refreshMembersUi()
             }
         }
     }
@@ -1088,6 +1166,7 @@ public final class RoomViewModel {
                   self.currentRoomCode == roomCode,
                   self.lifecycleState == .inRoom else { return }
 
+            self.clearGameSubRoomState()
             // 断线时保留正在观看的直播（由用户点击关闭或重连恢复），仅释放语音会话
             await self.teardownVoiceSessionOnly(
                 expectedRoomSeq: sessionSeq,
@@ -1348,6 +1427,9 @@ public final class RoomViewModel {
 
     private func refreshMembersUi() {
         guard currentRoomCode != nil else { return }
+        let activeSid = activeSubRoom?.sid
+        let peerValues = Array(peersSnapshot.values)
+
         let selfMember = VoiceMemberUi(
             uid: profile.uid,
             name: profile.nickname,
@@ -1355,25 +1437,474 @@ public final class RoomViewModel {
             isSelf: true,
             isSpeaking: localSpeaking,
             isMuted: !micEnabled,
-            liveStream: isBroadcastingLive ? profile.uid : nil
+            liveStream: isBroadcastingLive ? profile.uid : nil,
+            inGame: activeSid != nil
         )
-        let remotes = peersSnapshot.values
-            .sorted { lhs, rhs in
-                if lhs.joinedAt != rhs.joinedAt { return lhs.joinedAt < rhs.joinedAt }
-                return lhs.uid < rhs.uid
+        let sortedPeers = peerValues.sorted { lhs, rhs in
+            if lhs.joinedAt != rhs.joinedAt { return lhs.joinedAt < rhs.joinedAt }
+            return lhs.uid < rhs.uid
+        }
+        let remotes = sortedPeers.map { peer in
+            VoiceMemberUi(
+                uid: peer.uid,
+                name: peer.name,
+                avatarId: peer.avatar,
+                isSelf: false,
+                isSpeaking: peer.speaking,
+                isMuted: false,
+                liveStream: peer.liveStream,
+                inGame: peer.game != nil
+            )
+        }
+        members = [selfMember] + remotes
+
+        activeGameTables = GameCatalog.aggregateActiveTables(
+            selfUid: profile.uid,
+            selfName: profile.nickname,
+            selfAvatar: profile.avatarId,
+            selfGame: selfGamePresence,
+            peers: peerValues,
+            catalog: gameCatalog
+        )
+
+        if let activeSid {
+            let sameTablePeers = sortedPeers
+                .filter { $0.game?.sid == activeSid }
+                .map { peer in
+                    VoiceMemberUi(
+                        uid: peer.uid,
+                        name: peer.name,
+                        avatarId: peer.avatar,
+                        isSelf: false,
+                        isSpeaking: peer.speaking,
+                        isMuted: false,
+                        liveStream: nil,
+                        inGame: true
+                    )
+                }
+            subRoomMembers = [selfMember] + sameTablePeers
+        } else {
+            subRoomMembers = []
+        }
+
+        applyVoiceIsolation()
+
+        if activeSid != nil {
+            let subUids: [JSONValue] = subRoomMembers.map { .string($0.uid) }
+            emitToGameWeb(
+                type: "host_members",
+                payload: [
+                    "members": .array(buildMembersJSONArray()),
+                    "subRoomUids": .array(subUids)
+                ]
+            )
+        }
+    }
+
+    // MARK: - Mini-game sub-room & WKWebView bridge
+
+    @discardableResult
+    public func addGameWebOutboundHandler(_ handler: @escaping (String) -> Void) -> UUID {
+        let token = UUID()
+        gameWebOutboundHandlers[token] = handler
+        return token
+    }
+
+    public func removeGameWebOutboundHandler(_ token: UUID) {
+        gameWebOutboundHandlers.removeValue(forKey: token)
+    }
+
+    public func createGameSubRoom(_ game: GameManifestEntry) {
+        guard lifecycleState == .inRoom, activeSubRoom == nil, !profile.uid.isEmpty else { return }
+        if watchingStream != nil {
+            stopWatchingLive()
+        }
+        let sid = "g_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
+        selfGamePresence = PresenceGameData(
+            sid: sid,
+            gid: game.id,
+            role: GameRoles.host,
+            phase: GamePhases.lobby,
+            rev: 1
+        )
+        activeSubRoom = ActiveSubRoomUi(
+            sid: sid,
+            gid: game.id,
+            gameName: game.name,
+            entryPath: game.entry,
+            hostUid: profile.uid,
+            role: GameRoles.host,
+            phase: GamePhases.lobby,
+            sfxMuted: false
+        )
+        subRoomChatMessages = []
+        refreshMembersUi()
+    }
+
+    public func joinGameSubRoom(_ table: ActiveGameTable) {
+        guard lifecycleState == .inRoom, activeSubRoom == nil, !profile.uid.isEmpty else { return }
+        guard let meta = gameCatalog.first(where: { $0.id == table.gid }) else { return }
+        if watchingStream != nil {
+            stopWatchingLive()
+        }
+        let initialRole = table.canJoinAsPlayer ? GameRoles.player : GameRoles.spec
+        selfGamePresence = PresenceGameData(
+            sid: table.sid,
+            gid: table.gid,
+            role: initialRole,
+            phase: table.phase,
+            rev: nil
+        )
+        activeSubRoom = ActiveSubRoomUi(
+            sid: table.sid,
+            gid: table.gid,
+            gameName: meta.name,
+            entryPath: meta.entry,
+            hostUid: table.hostUid,
+            role: initialRole,
+            phase: table.phase,
+            sfxMuted: false
+        )
+        subRoomChatMessages = []
+        refreshMembersUi()
+    }
+
+    public func leaveGameSubRoom() {
+        guard let active = activeSubRoom else { return }
+        sendGameLeaveOrClosePacket(active)
+        clearGameSubRoomState()
+        refreshMembersUi()
+    }
+
+    public func toggleGameSfxMuted() {
+        guard let active = activeSubRoom else { return }
+        let nextMuted = !active.sfxMuted
+        activeSubRoom = ActiveSubRoomUi(
+            sid: active.sid,
+            gid: active.gid,
+            gameName: active.gameName,
+            entryPath: active.entryPath,
+            hostUid: active.hostUid,
+            role: active.role,
+            phase: active.phase,
+            sfxMuted: nextMuted
+        )
+        emitToGameWeb(type: "host_sfx_muted", payload: ["muted": .bool(nextMuted)])
+    }
+
+    @discardableResult
+    public func sendSubRoomChat(_ rawText: String) -> Bool {
+        guard let active = activeSubRoom,
+              let currentSender = sender,
+              !profile.uid.isEmpty else { return false }
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard MessageValidator.isGameChatWithinLimit(trimmed) else { return false }
+
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let msgId = "gc_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10).lowercased()
+        let payload = GameChatPayload(
+            id: msgId,
+            name: profile.nickname,
+            avatar: profile.avatarId,
+            text: trimmed
+        )
+        guard let payloadObj = try? ProtocolJSON.toJSONObject(payload) else { return false }
+        let gameData = GameData(
+            sid: active.sid,
+            gid: active.gid,
+            t: GameSubTypes.chat,
+            p: payloadObj
+        )
+        guard let dObj = try? ProtocolJSON.toJSONObject(gameData) else { return false }
+        let packet = DcPacket(
+            v: RoomSyncEngine.protocolVersion,
+            k: PacketKinds.game,
+            uid: profile.uid,
+            ts: now,
+            d: dObj
+        )
+        guard let encoded = try? codec.encode(packet),
+              encoded.count <= MessageValidator.maxPacketBytes else {
+            toastMessage = "消息过长，发送失败"
+            return false
+        }
+
+        Task {
+            _ = await currentSender.enqueue(packet, priority: .high)
+        }
+        appendSubRoomChatItem(
+            GameChatItem(
+                id: msgId,
+                uid: profile.uid,
+                ts: now,
+                name: payload.name,
+                avatar: payload.avatar,
+                text: payload.text
+            )
+        )
+        return true
+    }
+
+    public func handleGameWebMessage(_ rawJson: String) {
+        guard let active = activeSubRoom,
+              let rawData = rawJson.data(using: .utf8),
+              let root = try? ProtocolJSON.makeDecoder().decode(JSONObject.self, from: rawData),
+              case .string(let type) = root["type"] else {
+            return
+        }
+        let payload = root["payload"]?.objectValue
+
+        switch type {
+        case "game_ready":
+            emitToGameWeb(
+                type: "host_init",
+                payload: [
+                    "sid": .string(active.sid),
+                    "gid": .string(active.gid),
+                    "hostUid": .string(active.hostUid),
+                    "myUid": .string(profile.uid),
+                    "myName": .string(profile.nickname),
+                    "myAvatar": .int(Int64(profile.avatarId)),
+                    "initialRole": .string(active.role),
+                    "sfxMuted": .bool(active.sfxMuted),
+                    "avatarBaseUrl": .string("gua-local://app/avatars"),
+                    "members": .array(buildMembersJSONArray())
+                ]
+            )
+
+        case "game_send":
+            guard let payload,
+                  case .string(let t) = payload["t"],
+                  !t.isEmpty else { return }
+            let to: String? = {
+                if case .string(let s) = payload["to"], !s.isEmpty { return s }
+                return nil
+            }()
+            let rev: Int? = {
+                switch payload["rev"] {
+                case .int(let v): return Int(v)
+                case .double(let d) where d.isFinite: return Int(d)
+                default: return nil
+                }
+            }()
+            let aid: String? = {
+                if case .string(let s) = payload["aid"], !s.isEmpty { return s }
+                return nil
+            }()
+            let innerP = payload["p"]?.objectValue
+
+            // 单端防洪软限频（15 包/秒）
+            let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+            if nowMs - gameSendWindowStartMs >= 1_000 {
+                gameSendWindowStartMs = nowMs
+                gameSendCountInWindow = 0
             }
-            .map { peer in
-                VoiceMemberUi(
-                    uid: peer.uid,
-                    name: peer.name,
-                    avatarId: peer.avatar,
-                    isSelf: false,
-                    isSpeaking: peer.speaking,
-                    isMuted: false,
-                    liveStream: peer.liveStream
+            if gameSendCountInWindow >= 15 {
+                var err: JSONObject = ["code": .string("RATE_LIMITED")]
+                if let aid { err["aid"] = .string(aid) }
+                emitToGameWeb(type: "host_send_error", payload: err)
+                return
+            }
+            gameSendCountInWindow += 1
+
+            let gameData = GameData(
+                sid: active.sid,
+                gid: active.gid,
+                t: t,
+                to: to,
+                rev: rev,
+                aid: aid,
+                p: innerP
+            )
+            guard let dObj = try? ProtocolJSON.toJSONObject(gameData) else { return }
+            let packet = DcPacket(
+                v: RoomSyncEngine.protocolVersion,
+                k: PacketKinds.game,
+                uid: profile.uid,
+                ts: Int64(Date().timeIntervalSince1970 * 1000),
+                d: dObj
+            )
+            guard let encoded = try? codec.encode(packet),
+                  encoded.count <= MessageValidator.maxPacketBytes,
+                  let currentSender = sender else {
+                var err: JSONObject = ["code": .string("PACKET_TOO_LARGE")]
+                if let aid { err["aid"] = .string(aid) }
+                emitToGameWeb(type: "host_send_error", payload: err)
+                return
+            }
+            Task {
+                _ = await currentSender.enqueue(packet, priority: .high)
+            }
+
+        case "game_meta":
+            guard let payload else { return }
+            let role: String = {
+                if case .string(let s) = payload["role"], !s.isEmpty { return s }
+                return active.role
+            }()
+            let phase: String = {
+                if case .string(let s) = payload["phase"], !s.isEmpty { return s }
+                return active.phase
+            }()
+            let rev: Int? = {
+                switch payload["rev"] {
+                case .int(let v): return Int(v)
+                case .double(let d) where d.isFinite: return Int(d)
+                default: return nil
+                }
+            }()
+            selfGamePresence = PresenceGameData(
+                sid: active.sid,
+                gid: active.gid,
+                role: role,
+                phase: phase,
+                rev: rev
+            )
+            if active.role != role || active.phase != phase {
+                activeSubRoom = ActiveSubRoomUi(
+                    sid: active.sid,
+                    gid: active.gid,
+                    gameName: active.gameName,
+                    entryPath: active.entryPath,
+                    hostUid: active.hostUid,
+                    role: role,
+                    phase: phase,
+                    sfxMuted: active.sfxMuted
                 )
             }
-        members = [selfMember] + remotes
+
+        case "game_sfx":
+            if let payload, case .string(let name) = payload["name"], !name.isEmpty {
+                GameSfxPlayer.shared.play(name, muted: active.sfxMuted)
+            }
+
+        case "game_leave_request":
+            leaveGameSubRoom()
+
+        default:
+            break
+        }
+    }
+
+    private func handleIncomingGamePacket(fromUid: String, ts: Int64, data: GameData) {
+        guard let active = activeSubRoom, data.sid == active.sid else { return }
+        if let to = data.to, !to.isEmpty, to != profile.uid {
+            return
+        }
+
+        if data.t == GameSubTypes.chat {
+            guard let pObj = data.p,
+                  let payload = try? ProtocolJSON.decode(GameChatPayload.self, from: pObj),
+                  !payload.id.isEmpty,
+                  !payload.text.isEmpty else {
+                return
+            }
+            appendSubRoomChatItem(
+                GameChatItem(
+                    id: payload.id,
+                    uid: fromUid,
+                    ts: ts,
+                    name: payload.name.isEmpty ? "好友" : payload.name,
+                    avatar: min(max(payload.avatar, 0), AvatarSpec.maxAvatarId),
+                    text: payload.text
+                )
+            )
+            return
+        }
+
+        guard let dObj = try? ProtocolJSON.toJSONObject(data) else { return }
+        emitToGameWeb(
+            type: "host_packet",
+            payload: [
+                "fromUid": .string(fromUid),
+                "ts": .int(ts),
+                "d": .object(dObj)
+            ]
+        )
+    }
+
+    private func handleGamePresenceRev(hostUid: String, sid: String, rev: Int) {
+        guard let active = activeSubRoom, active.sid == sid else { return }
+        emitToGameWeb(
+            type: "host_presence_rev",
+            payload: [
+                "hostUid": .string(hostUid),
+                "rev": .int(Int64(rev))
+            ]
+        )
+    }
+
+    private func appendSubRoomChatItem(_ item: GameChatItem) {
+        guard !subRoomChatMessages.contains(where: { $0.id == item.id }) else { return }
+        var updated = subRoomChatMessages
+        updated.append(item)
+        if updated.count > 50 {
+            updated.removeFirst(updated.count - 50)
+        }
+        subRoomChatMessages = updated
+    }
+
+    private func sendGameLeaveOrClosePacket(_ active: ActiveSubRoomUi) {
+        guard let currentSender = sender, !profile.uid.isEmpty else { return }
+        let isHost = active.role == GameRoles.host || active.hostUid == profile.uid
+        let data = GameData(
+            sid: active.sid,
+            gid: active.gid,
+            t: isHost ? GameSubTypes.close : GameSubTypes.leave,
+            to: isHost ? nil : active.hostUid
+        )
+        guard let dObj = try? ProtocolJSON.toJSONObject(data) else { return }
+        let packet = DcPacket(
+            v: RoomSyncEngine.protocolVersion,
+            k: PacketKinds.game,
+            uid: profile.uid,
+            ts: Int64(Date().timeIntervalSince1970 * 1000),
+            d: dObj
+        )
+        Task {
+            _ = await currentSender.enqueue(packet, priority: .high)
+        }
+    }
+
+    private func clearGameSubRoomState() {
+        selfGamePresence = nil
+        activeSubRoom = nil
+        activeGameTables = []
+        subRoomMembers = []
+        subRoomChatMessages = []
+    }
+
+    private func applyVoiceIsolation() {
+        let policy = GameCatalog.computeVoiceIsolation(
+            activeSid: activeSubRoom?.sid,
+            peers: Array(peersSnapshot.values)
+        )
+        rtcEngine.setVoiceIsolation(allowedUids: policy.allowedUids, mutedUids: policy.mutedUids)
+    }
+
+    private func emitToGameWeb(type: String, payload: JSONObject) {
+        let envelope: JSONObject = [
+            "type": .string(type),
+            "payload": .object(payload)
+        ]
+        guard let data = try? ProtocolJSON.makeEncoder().encode(envelope),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        for handler in gameWebOutboundHandlers.values {
+            handler(json)
+        }
+    }
+
+    private func buildMembersJSONArray() -> [JSONValue] {
+        members.map { m in
+            .object([
+                "uid": .string(m.uid),
+                "name": .string(m.name),
+                "avatar": .int(Int64(m.avatarId)),
+                "speaking": .bool(m.isSpeaking && !m.isMuted)
+            ])
+        }
     }
 
     private func pushDanmakuIfEligible(_ item: ChatItem) {

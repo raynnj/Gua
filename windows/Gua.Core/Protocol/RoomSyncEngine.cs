@@ -1,17 +1,26 @@
 namespace Gua.Core.Protocol;
 
+public sealed record PeerGameUi(
+    string Sid,
+    string Gid,
+    string Role,
+    string Phase);
+
 public sealed record PeerPresence(
     string Uid,
     string Name,
     int Avatar,
     long JoinedAt,
-    string? LiveStream);
+    string? LiveStream,
+    PeerGameUi? Game = null);
 
 public interface IRoomSyncCallbacks
 {
     PresenceData GetSelfPresence();
     Task OnIncomingChatAsync(ChatItem item);
     void OnPeersChanged(IReadOnlyList<PeerPresence> peers, long peersRevision);
+    Task OnIncomingGameAsync(string fromUid, long ts, GameData data) => Task.CompletedTask;
+    void OnGamePresenceRev(string hostUid, string sid, int rev) { }
 }
 
 /// <summary>
@@ -179,6 +188,9 @@ public sealed class RoomSyncEngine : IDisposable
             case PacketKinds.Chat:
                 await HandleChatAsync(packet).ConfigureAwait(false);
                 break;
+            case PacketKinds.Game:
+                await HandleGameAsync(packet).ConfigureAwait(false);
+                break;
             default:
                 // 未知报文类型静默忽略，保持前向兼容
                 break;
@@ -216,13 +228,19 @@ public sealed class RoomSyncEngine : IDisposable
 
         var safeAvatar = Math.Clamp(d.Avatar, 0, ProtocolConstants.MaxAvatarId);
         var liveStream = string.IsNullOrWhiteSpace(d.LiveStream) ? null : d.LiveStream;
+        PeerGameUi? gameUi = null;
+        if (d.Game is not null && !string.IsNullOrWhiteSpace(d.Game.Sid) && !string.IsNullOrWhiteSpace(d.Game.Gid))
+        {
+            gameUi = new PeerGameUi(d.Game.Sid, d.Game.Gid, d.Game.Role, d.Game.Phase);
+        }
 
         var nextPeer = new PeerPresence(
             Uid: packet.Uid,
             Name: d.Name,
             Avatar: safeAvatar,
             JoinedAt: d.JoinedAt,
-            LiveStream: liveStream);
+            LiveStream: liveStream,
+            Game: gameUi);
 
         IReadOnlyList<PeerPresence>? snapshot = null;
         long revision = 0;
@@ -240,6 +258,12 @@ public sealed class RoomSyncEngine : IDisposable
         if (snapshot is not null)
         {
             _callbacks.OnPeersChanged(snapshot, revision);
+        }
+        if (d.Game is not null &&
+            string.Equals(d.Game.Role, GameRoles.Host, StringComparison.Ordinal) &&
+            d.Game.Rev is > 0)
+        {
+            _callbacks.OnGamePresenceRev(packet.Uid, d.Game.Sid, d.Game.Rev.Value);
         }
     }
 
@@ -265,6 +289,51 @@ public sealed class RoomSyncEngine : IDisposable
             Body: d.Body.Clone());
 
         await _callbacks.OnIncomingChatAsync(item).ConfigureAwait(false);
+    }
+
+    private async Task HandleGameAsync(DcPacket packet)
+    {
+        var d = _codec.DecodePayload<GameData>(packet.D);
+        if (d is null ||
+            string.IsNullOrWhiteSpace(d.Sid) ||
+            string.IsNullOrWhiteSpace(d.Gid) ||
+            string.IsNullOrWhiteSpace(d.T))
+        {
+            return;
+        }
+
+        if (d.T is GameSubTypes.Open or GameSubTypes.Join or GameSubTypes.Leave or GameSubTypes.Close)
+        {
+            IReadOnlyList<PeerPresence>? snapshot = null;
+            long revision = 0;
+            lock (_gate)
+            {
+                if (!_stopped && _peers.TryGetValue(packet.Uid, out var existing))
+                {
+                    PeerGameUi? nextGame = d.T switch
+                    {
+                        GameSubTypes.Open => new PeerGameUi(d.Sid, d.Gid, GameRoles.Host, GamePhases.Lobby),
+                        GameSubTypes.Join => new PeerGameUi(d.Sid, d.Gid, GameRoles.Player, existing.Game?.Phase ?? GamePhases.Lobby),
+                        GameSubTypes.Leave or GameSubTypes.Close =>
+                            string.Equals(existing.Game?.Sid, d.Sid, StringComparison.Ordinal) ? null : existing.Game,
+                        _ => existing.Game,
+                    };
+                    if (existing.Game != nextGame)
+                    {
+                        _peers[packet.Uid] = existing with { Game = nextGame };
+                        revision = ++_peersRevision;
+                        snapshot = GetPeersSnapshotLocked();
+                    }
+                }
+            }
+            if (snapshot is not null)
+            {
+                _callbacks.OnPeersChanged(snapshot, revision);
+            }
+        }
+
+        var cloned = d with { P = d.P?.Clone() };
+        await _callbacks.OnIncomingGameAsync(packet.Uid, packet.Ts, cloned).ConfigureAwait(false);
     }
 
     private IReadOnlyList<PeerPresence> GetPeersSnapshotLocked()

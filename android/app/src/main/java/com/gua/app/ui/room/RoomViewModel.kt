@@ -10,6 +10,9 @@ import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.gua.app.GuaApplication
+import com.gua.app.core.game.ActiveGameTableUi
+import com.gua.app.core.game.GameCatalog
+import com.gua.app.core.game.GameManifestEntry
 import com.gua.app.core.media.OssUploader
 import com.gua.app.core.media.UploadProgress
 import com.gua.app.core.protocol.AvatarSpec
@@ -20,13 +23,21 @@ import com.gua.app.core.protocol.DataChannelSender
 import com.gua.app.core.protocol.DcPacket
 import com.gua.app.core.protocol.FileBody
 import com.gua.app.core.protocol.FileKinds
+import com.gua.app.core.protocol.GameChatItem
+import com.gua.app.core.protocol.GameChatPayload
+import com.gua.app.core.protocol.GameData
+import com.gua.app.core.protocol.GamePhases
+import com.gua.app.core.protocol.GameRoles
+import com.gua.app.core.protocol.GameSubTypes
 import com.gua.app.core.protocol.JsonPacketCodec
 import com.gua.app.core.protocol.MessageValidator
 import com.gua.app.core.protocol.PacketKinds
 import com.gua.app.core.protocol.PresenceData
+import com.gua.app.core.protocol.PresenceGameData
 import com.gua.app.core.protocol.RoomSyncEngine
 import com.gua.app.core.protocol.SendPriority
 import com.gua.app.core.protocol.TextBody
+import com.gua.app.core.protocol.fromJsonObject
 import com.gua.app.core.protocol.toJsonObject
 import com.gua.app.core.network.EdgeApiClient
 import com.gua.app.core.network.ErtmpPushTarget
@@ -38,6 +49,7 @@ import com.gua.app.rtc.RtcVoiceEngine
 import com.gua.app.rtc.RtcVoiceListener
 import com.gua.app.service.VoiceKeepAliveService
 import com.gua.app.ui.components.VoiceMemberUi
+import com.gua.app.ui.game.ActiveSubRoomUi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -48,14 +60,23 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import java.io.IOException
 import java.util.UUID
 
@@ -106,6 +127,11 @@ data class GuaUiState(
     val danmakuQueue: List<ChatItem> = emptyList(),
     val uploadingFile: Boolean = false,
     val uploadProgress: UploadProgress? = null,
+    val gameCatalog: List<GameManifestEntry> = emptyList(),
+    val activeGameTables: List<ActiveGameTableUi> = emptyList(),
+    val activeSubRoom: ActiveSubRoomUi? = null,
+    val subRoomMembers: List<VoiceMemberUi> = emptyList(),
+    val subRoomChatMessages: List<GameChatItem> = emptyList(),
     val toastMessage: String? = null
 )
 
@@ -153,9 +179,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private val ossUploader: OssUploader by lazy { app.ossUploader }
     private val rtcEngine: RtcVoiceEngine by lazy { app.rtcVoiceEngine }
     private val codec = JsonPacketCodec()
+    private val loadedGameCatalog: List<GameManifestEntry> = GameCatalog.loadFromAssets(app)
 
-    private val _uiState = MutableStateFlow(GuaUiState())
+    private val _uiState = MutableStateFlow(GuaUiState(gameCatalog = loadedGameCatalog))
     val uiState: StateFlow<GuaUiState> = _uiState.asStateFlow()
+
+    private val _gameWebOutbound = MutableSharedFlow<String>(extraBufferCapacity = 64)
+    val gameWebOutbound: SharedFlow<String> = _gameWebOutbound.asSharedFlow()
+
+    @Volatile private var selfGamePresence: PresenceGameData? = null
+    @Volatile private var lastGameSendWindowStartMs: Long = 0L
+    @Volatile private var gameSendCountInWindow: Int = 0
 
     // L3 房间会话作用域（进房建、退房/onCleared 整组取消）与语音子会话作用域（重连整组重建）
     private var roomScope: CoroutineScope? = null
@@ -493,7 +527,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                         name = cur.profile.nickname,
                         avatar = cur.profile.avatarId,
                         joinedAt = joinedAtMs,
-                        liveStream = if (cur.isBroadcastingLive) profile.uid else null
+                        liveStream = if (cur.isBroadcastingLive) profile.uid else null,
+                        game = selfGamePresence
                     )
                 },
                 onChatMessageReceived = { item ->
@@ -502,6 +537,23 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                         cur.copy(messages = mergeMessagesInOrder(cur.messages, listOf(item)))
                     }
                     pushDanmakuIfEligible(item)
+                },
+                onGamePacketReceived = { fromUid, ts, data ->
+                    if (roomSessionSeq != sessionSeq || voiceSessionSeq != voiceSeq) return@RoomSyncEngine
+                    handleIncomingGamePacket(fromUid, ts, data)
+                },
+                onGamePresenceRev = { hostUid, sid, rev ->
+                    if (roomSessionSeq != sessionSeq || voiceSessionSeq != voiceSeq) return@RoomSyncEngine
+                    val active = _uiState.value.activeSubRoom
+                    if (active != null && active.sid == sid && active.hostUid == hostUid) {
+                        emitToGameWeb(
+                            "host_presence_rev",
+                            buildJsonObject {
+                                put("hostUid", hostUid)
+                                put("rev", rev)
+                            }
+                        )
+                    }
                 }
             )
             syncEngine = sync
@@ -570,6 +622,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                                 engine.setMicMuted(!cur.micEnabled)
                                 engine.setPlayoutVolume(cur.profile.voiceVolume)
                                 engine.setDeafened(cur.deafened)
+                                applyVoiceIsolation()
                                 val tokenForService = joinedEngineToken.takeIf { it != 0L } ?: activeVoiceEngineToken
                                 VoiceKeepAliveService.start(
                                     context = app,
@@ -677,6 +730,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             watching != state.profile.uid &&
             (uid == watching || peerBeforeRemove?.liveStream == watching)
         sync.onRemoteUserOffline(uid)
+        if (state.activeSubRoom != null) {
+            emitToGameWeb("host_peer_offline", buildJsonObject { put("uid", uid) })
+        }
         if (wasWatchedHost) {
             stopWatchingLive()
             _uiState.update { it.copy(toastMessage = "主播已结束直播") }
@@ -757,11 +813,16 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         voiceConnectJob?.cancel()
         voiceConnectJob = null
         voiceSessionSeq++
+        selfGamePresence = null
         _uiState.update {
             it.copy(
                 voiceConnectionState = VoiceConnectionState.FAILED,
                 voiceErrorHint = errorHint,
-                localSpeaking = false
+                localSpeaking = false,
+                activeGameTables = emptyList(),
+                activeSubRoom = null,
+                subRoomMembers = emptyList(),
+                subRoomChatMessages = emptyList()
             )
         }
         refreshMembersUi()
@@ -772,6 +833,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun leaveRoom() {
         if (_uiState.value.lifecycleState != RoomLifecycleState.IN_ROOM) return
+
+        // 退房前先向同桌发 leave/close 通知并清理子房间状态
+        val activeGame = _uiState.value.activeSubRoom
+        if (activeGame != null) {
+            sendGameLeaveOrClosePacket(activeGame)
+            selfGamePresence = null
+        }
 
         roomSessionSeq++
         voiceSessionSeq++
@@ -817,7 +885,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 isLandscapeFullscreen = false,
                 uploadingFile = false,
                 uploadProgress = null,
-                danmakuQueue = emptyList()
+                danmakuQueue = emptyList(),
+                activeSubRoom = null,
+                subRoomMembers = emptyList(),
+                subRoomChatMessages = emptyList()
             )
         }
 
@@ -854,7 +925,11 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     uploadProgress = null,
                     members = emptyList(),
                     messages = emptyList(),
-                    danmakuQueue = emptyList()
+                    danmakuQueue = emptyList(),
+                    activeGameTables = emptyList(),
+                    activeSubRoom = null,
+                    subRoomMembers = emptyList(),
+                    subRoomChatMessages = emptyList()
                 )
             }
         }
@@ -1370,9 +1445,366 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ---- 小游戏子房间管理（支持单房多桌并行、语音与聊天独立隔离）----
+
+    fun createGameSubRoom(entry: GameManifestEntry) {
+        val state = _uiState.value
+        if (state.lifecycleState != RoomLifecycleState.IN_ROOM) return
+        val uid = state.profile.uid
+        if (uid.isBlank()) return
+
+        if (state.activeSubRoom != null) {
+            leaveGameSubRoom()
+        }
+        if (state.watchingStream != null) {
+            stopWatchingLive()
+        }
+
+        val sid = "g_${UUID.randomUUID().toString().replace("-", "").take(6)}"
+        val subRoom = ActiveSubRoomUi(
+            sid = sid,
+            gid = entry.id,
+            gameName = entry.name,
+            entryPath = entry.entry,
+            hostUid = uid,
+            role = GameRoles.HOST,
+            phase = GamePhases.LOBBY,
+            sfxMuted = false
+        )
+        selfGamePresence = PresenceGameData(
+            sid = sid,
+            gid = entry.id,
+            role = GameRoles.HOST,
+            phase = GamePhases.LOBBY,
+            rev = 1
+        )
+        _uiState.update {
+            it.copy(
+                activeSubRoom = subRoom,
+                subRoomChatMessages = emptyList()
+            )
+        }
+        refreshMembersUi()
+    }
+
+    fun joinGameSubRoom(table: ActiveGameTableUi) {
+        val state = _uiState.value
+        if (state.lifecycleState != RoomLifecycleState.IN_ROOM) return
+        val entry = state.gameCatalog.firstOrNull { it.id == table.gid }
+        if (entry == null) {
+            _uiState.update { it.copy(toastMessage = "当前版本暂不支持该小游戏") }
+            return
+        }
+        if (state.activeSubRoom?.sid == table.sid) return
+        if (state.activeSubRoom != null) {
+            leaveGameSubRoom()
+        }
+        if (state.watchingStream != null) {
+            stopWatchingLive()
+        }
+
+        val initialRole = if (table.canJoinAsPlayer) GameRoles.PLAYER else GameRoles.SPEC
+        val subRoom = ActiveSubRoomUi(
+            sid = table.sid,
+            gid = entry.id,
+            gameName = entry.name,
+            entryPath = entry.entry,
+            hostUid = table.hostUid,
+            role = initialRole,
+            phase = table.phase,
+            sfxMuted = false
+        )
+        selfGamePresence = PresenceGameData(
+            sid = table.sid,
+            gid = entry.id,
+            role = initialRole,
+            phase = table.phase,
+            rev = null
+        )
+        _uiState.update {
+            it.copy(
+                activeSubRoom = subRoom,
+                subRoomChatMessages = emptyList()
+            )
+        }
+        refreshMembersUi()
+    }
+
+    fun leaveGameSubRoom() {
+        val active = _uiState.value.activeSubRoom ?: return
+        sendGameLeaveOrClosePacket(active)
+        selfGamePresence = null
+        _uiState.update {
+            it.copy(
+                activeSubRoom = null,
+                subRoomMembers = emptyList(),
+                subRoomChatMessages = emptyList()
+            )
+        }
+        refreshMembersUi()
+    }
+
+    fun toggleGameSfxMuted() {
+        val active = _uiState.value.activeSubRoom ?: return
+        val nextMuted = !active.sfxMuted
+        _uiState.update { it.copy(activeSubRoom = active.copy(sfxMuted = nextMuted)) }
+        emitToGameWeb("host_sfx_muted", buildJsonObject { put("muted", nextMuted) })
+    }
+
+    fun sendSubRoomChat(rawText: String): Boolean {
+        val state = _uiState.value
+        val active = state.activeSubRoom ?: return false
+        val trimmed = rawText.trim()
+        if (!MessageValidator.isGameChatWithinLimit(trimmed)) return false
+        val uid = state.profile.uid
+        if (uid.isBlank()) return false
+
+        val now = System.currentTimeMillis()
+        val msgId = "gc_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val payload = GameChatPayload(
+            id = msgId,
+            name = state.profile.nickname,
+            avatar = state.profile.avatarId,
+            text = trimmed
+        )
+        val gameData = GameData(
+            sid = active.sid,
+            gid = active.gid,
+            t = GameSubTypes.CHAT,
+            p = codec.json.toJsonObject(payload)
+        )
+        val packet = DcPacket(
+            v = RoomSyncEngine.PROTOCOL_VERSION,
+            k = PacketKinds.GAME,
+            uid = uid,
+            ts = now,
+            d = codec.json.toJsonObject(gameData)
+        )
+        val ok = sender?.enqueue(packet, SendPriority.HIGH) ?: false
+        if (!ok) {
+            _uiState.update { it.copy(toastMessage = "消息过长，发送失败") }
+            return false
+        }
+        appendSubRoomChatItem(
+            GameChatItem(
+                id = msgId,
+                uid = uid,
+                ts = now,
+                name = payload.name,
+                avatar = payload.avatar,
+                text = payload.text
+            )
+        )
+        return true
+    }
+
+    fun handleGameWebMessage(rawJson: String) {
+        val state = _uiState.value
+        val active = state.activeSubRoom ?: return
+        val root = runCatching { codec.json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return
+        val type = (root["type"] as? JsonPrimitive)?.content ?: return
+        val payload = root["payload"] as? JsonObject
+
+        when (type) {
+            "game_ready" -> {
+                val initPayload = buildJsonObject {
+                    put("sid", active.sid)
+                    put("gid", active.gid)
+                    put("hostUid", active.hostUid)
+                    put("myUid", state.profile.uid)
+                    put("myName", state.profile.nickname)
+                    put("myAvatar", state.profile.avatarId)
+                    put("initialRole", active.role)
+                    put("sfxMuted", active.sfxMuted)
+                    put("avatarBaseUrl", "https://games.gua.local/avatars")
+                    put("members", buildMembersJsonArray(state))
+                }
+                emitToGameWeb("host_init", initPayload)
+            }
+            "game_send" -> {
+                if (payload == null) return
+                val t = (payload["t"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() } ?: return
+                val to = (payload["to"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+                val rev = (payload["rev"] as? JsonPrimitive)?.content?.toIntOrNull()
+                val aid = (payload["aid"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+                val innerP = payload["p"] as? JsonObject
+
+                // 单端防洪软限频（15 包/秒，避免异常小游戏挤占语音心跳）
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastGameSendWindowStartMs >= 1_000L) {
+                    lastGameSendWindowStartMs = now
+                    gameSendCountInWindow = 0
+                }
+                if (gameSendCountInWindow >= 15) {
+                    emitToGameWeb(
+                        "host_send_error",
+                        buildJsonObject {
+                            put("code", "RATE_LIMITED")
+                            if (aid != null) put("aid", aid)
+                        }
+                    )
+                    return
+                }
+                gameSendCountInWindow++
+
+                val gameData = GameData(
+                    sid = active.sid,
+                    gid = active.gid,
+                    t = t,
+                    to = to,
+                    rev = rev,
+                    aid = aid,
+                    p = innerP
+                )
+                val packet = DcPacket(
+                    v = RoomSyncEngine.PROTOCOL_VERSION,
+                    k = PacketKinds.GAME,
+                    uid = state.profile.uid,
+                    ts = System.currentTimeMillis(),
+                    d = codec.json.toJsonObject(gameData)
+                )
+                val enqueued = sender?.enqueue(packet, SendPriority.HIGH) ?: false
+                if (!enqueued) {
+                    emitToGameWeb(
+                        "host_send_error",
+                        buildJsonObject {
+                            put("code", "PACKET_TOO_LARGE")
+                            if (aid != null) put("aid", aid)
+                        }
+                    )
+                }
+            }
+            "game_meta" -> {
+                if (payload == null) return
+                val role = (payload["role"] as? JsonPrimitive)?.content ?: active.role
+                val phase = (payload["phase"] as? JsonPrimitive)?.content ?: active.phase
+                val rev = (payload["rev"] as? JsonPrimitive)?.content?.toIntOrNull()
+                selfGamePresence = PresenceGameData(
+                    sid = active.sid,
+                    gid = active.gid,
+                    role = role,
+                    phase = phase,
+                    rev = rev
+                )
+                if (active.role != role || active.phase != phase) {
+                    _uiState.update { it.copy(activeSubRoom = active.copy(role = role, phase = phase)) }
+                }
+            }
+            "game_leave_request" -> {
+                leaveGameSubRoom()
+            }
+        }
+    }
+
+    private fun handleIncomingGamePacket(fromUid: String, ts: Long, data: GameData) {
+        val active = _uiState.value.activeSubRoom ?: return
+        if (data.sid != active.sid) return
+        val myUid = _uiState.value.profile.uid
+        if (data.to != null && data.to != myUid) return
+
+        if (data.t == GameSubTypes.CHAT) {
+            val chatPayload = data.p?.let {
+                runCatching { codec.json.fromJsonObject<GameChatPayload>(it) }.getOrNull()
+            } ?: return
+            if (chatPayload.id.isBlank() || chatPayload.text.isBlank()) return
+            appendSubRoomChatItem(
+                GameChatItem(
+                    id = chatPayload.id,
+                    uid = fromUid,
+                    ts = ts,
+                    name = chatPayload.name.ifBlank { "好友" },
+                    avatar = chatPayload.avatar.coerceIn(0, AvatarSpec.MAX_AVATAR_ID),
+                    text = chatPayload.text
+                )
+            )
+            return
+        }
+
+        emitToGameWeb(
+            "host_packet",
+            buildJsonObject {
+                put("fromUid", fromUid)
+                put("ts", ts)
+                put("d", codec.json.toJsonObject(data))
+            }
+        )
+    }
+
+    private fun appendSubRoomChatItem(item: GameChatItem) {
+        _uiState.update { cur ->
+            if (cur.subRoomChatMessages.any { it.id == item.id }) {
+                cur
+            } else {
+                cur.copy(subRoomChatMessages = (cur.subRoomChatMessages + item).takeLast(50))
+            }
+        }
+    }
+
+    private fun sendGameLeaveOrClosePacket(active: ActiveSubRoomUi) {
+        val uid = _uiState.value.profile.uid
+        if (uid.isBlank()) return
+        val isHost = active.role == GameRoles.HOST || active.hostUid == uid
+        val data = GameData(
+            sid = active.sid,
+            gid = active.gid,
+            t = if (isHost) GameSubTypes.CLOSE else GameSubTypes.LEAVE,
+            to = if (isHost) null else active.hostUid
+        )
+        val packet = DcPacket(
+            v = RoomSyncEngine.PROTOCOL_VERSION,
+            k = PacketKinds.GAME,
+            uid = uid,
+            ts = System.currentTimeMillis(),
+            d = codec.json.toJsonObject(data)
+        )
+        sender?.enqueue(packet, SendPriority.HIGH)
+    }
+
+    private fun emitToGameWeb(type: String, payload: JsonObject) {
+        val envelope = buildJsonObject {
+            put("type", type)
+            put("payload", payload)
+        }
+        _gameWebOutbound.tryEmit(envelope.toString())
+    }
+
+    private fun buildMembersJsonArray(state: GuaUiState) = buildJsonArray {
+        val selfMember = state.members.firstOrNull { it.isSelf }
+        if (selfMember != null) {
+            add(
+                buildJsonObject {
+                    put("uid", selfMember.uid)
+                    put("name", selfMember.name)
+                    put("avatar", selfMember.avatarId)
+                    put("speaking", selfMember.isSpeaking && !selfMember.isMuted)
+                }
+            )
+        }
+        for (peer in syncEngine?.peers?.value?.values.orEmpty()) {
+            add(
+                buildJsonObject {
+                    put("uid", peer.uid)
+                    put("name", peer.name)
+                    put("avatar", peer.avatar)
+                    put("speaking", peer.speaking)
+                }
+            )
+        }
+    }
+
+    private fun applyVoiceIsolation() {
+        val activeSid = _uiState.value.activeSubRoom?.sid
+        val peers = syncEngine?.peers?.value?.values.orEmpty()
+        val policy = GameCatalog.computeVoiceIsolation(activeSid, peers)
+        rtcEngine.setVoiceIsolation(policy.allowedUids, policy.mutedUids)
+    }
+
     private fun refreshMembersUi() {
         val state = _uiState.value
         if (state.lifecycleState != RoomLifecycleState.IN_ROOM || state.currentRoomCode == null) return
+        val activeSid = state.activeSubRoom?.sid
+        val peerValues = syncEngine?.peers?.value?.values.orEmpty()
+
         val self = VoiceMemberUi(
             uid = state.profile.uid,
             name = state.profile.nickname,
@@ -1380,22 +1812,74 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             isSelf = true,
             isSpeaking = state.localSpeaking,
             isMuted = !state.micEnabled,
-            liveStream = if (state.isBroadcastingLive) state.profile.uid else null
+            liveStream = if (state.isBroadcastingLive) state.profile.uid else null,
+            inGame = activeSid != null
         )
-        val remotes = syncEngine?.peers?.value?.values
-            ?.sortedWith(compareBy({ it.joinedAt }, { it.uid }))
-            ?.map { peer ->
-                VoiceMemberUi(
-                    uid = peer.uid,
-                    name = peer.name,
-                    avatarId = peer.avatar,
-                    isSelf = false,
-                    isSpeaking = peer.speaking,
-                    isMuted = false,
-                    liveStream = peer.liveStream
-                )
-            }.orEmpty()
-        _uiState.update { it.copy(members = listOf(self) + remotes) }
+        val sortedPeers = peerValues.sortedWith(compareBy({ it.joinedAt }, { it.uid }))
+        val remotes = sortedPeers.map { peer ->
+            VoiceMemberUi(
+                uid = peer.uid,
+                name = peer.name,
+                avatarId = peer.avatar,
+                isSelf = false,
+                isSpeaking = peer.speaking,
+                isMuted = false,
+                liveStream = peer.liveStream,
+                inGame = peer.game != null
+            )
+        }
+        val activeTables = GameCatalog.aggregateActiveTables(
+            selfUid = state.profile.uid,
+            selfName = state.profile.nickname,
+            selfAvatar = state.profile.avatarId,
+            selfGame = selfGamePresence,
+            peers = peerValues,
+            catalog = state.gameCatalog
+        )
+        val subRoomMembers = if (activeSid != null) {
+            val peerSameTable = sortedPeers
+                .filter { it.game?.sid == activeSid }
+                .map { peer ->
+                    VoiceMemberUi(
+                        uid = peer.uid,
+                        name = peer.name,
+                        avatarId = peer.avatar,
+                        isSelf = false,
+                        isSpeaking = peer.speaking,
+                        isMuted = false,
+                        liveStream = null,
+                        inGame = true
+                    )
+                }
+            listOf(self) + peerSameTable
+        } else {
+            emptyList()
+        }
+
+        _uiState.update {
+            it.copy(
+                members = listOf(self) + remotes,
+                activeGameTables = activeTables,
+                subRoomMembers = subRoomMembers
+            )
+        }
+        applyVoiceIsolation()
+
+        if (activeSid != null) {
+            val updatedState = _uiState.value
+            emitToGameWeb(
+                "host_members",
+                buildJsonObject {
+                    put("members", buildMembersJsonArray(updatedState))
+                    put(
+                        "subRoomUids",
+                        buildJsonArray {
+                            subRoomMembers.forEach { add(JsonPrimitive(it.uid)) }
+                        }
+                    )
+                }
+            )
+        }
     }
 
     private fun pushDanmakuIfEligible(item: ChatItem) {

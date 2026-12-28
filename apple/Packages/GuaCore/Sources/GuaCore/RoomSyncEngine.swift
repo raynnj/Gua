@@ -1,5 +1,19 @@
 import Foundation
 
+public struct PeerGameUi: Sendable, Equatable, Hashable {
+    public let sid: String
+    public let gid: String
+    public let role: String
+    public let phase: String
+
+    public init(sid: String, gid: String, role: String, phase: String) {
+        self.sid = sid
+        self.gid = gid
+        self.role = role
+        self.phase = phase
+    }
+}
+
 public struct PeerState: Sendable, Equatable, Hashable {
     public let uid: String
     public let name: String
@@ -8,6 +22,7 @@ public struct PeerState: Sendable, Equatable, Hashable {
     public let liveStream: String?
     public let lastSeenAt: Int64
     public let speaking: Bool
+    public let game: PeerGameUi?
 
     public init(
         uid: String,
@@ -16,7 +31,8 @@ public struct PeerState: Sendable, Equatable, Hashable {
         joinedAt: Int64,
         liveStream: String?,
         lastSeenAt: Int64,
-        speaking: Bool = false
+        speaking: Bool = false,
+        game: PeerGameUi? = nil
     ) {
         self.uid = uid
         self.name = name
@@ -25,6 +41,7 @@ public struct PeerState: Sendable, Equatable, Hashable {
         self.liveStream = liveStream
         self.lastSeenAt = lastSeenAt
         self.speaking = speaking
+        self.game = game
     }
 
     public func withSpeaking(_ speaking: Bool) -> PeerState {
@@ -35,7 +52,21 @@ public struct PeerState: Sendable, Equatable, Hashable {
             joinedAt: joinedAt,
             liveStream: liveStream,
             lastSeenAt: lastSeenAt,
-            speaking: speaking
+            speaking: speaking,
+            game: game
+        )
+    }
+
+    public func withGame(_ game: PeerGameUi?) -> PeerState {
+        PeerState(
+            uid: uid,
+            name: name,
+            avatar: avatar,
+            joinedAt: joinedAt,
+            liveStream: liveStream,
+            lastSeenAt: lastSeenAt,
+            speaking: speaking,
+            game: game
         )
     }
 }
@@ -43,7 +74,7 @@ public struct PeerState: Sendable, Equatable, Hashable {
 /// 房间级无后端协议引擎：
 /// - 单一 3 秒定时 presence 心跳广播（不做额外事件补发）
 /// - 超过 10 秒未收到心跳或远端离房自动清理
-/// - 纯内存实时 chat 报文分发，未知报文类型静默忽略
+/// - 纯内存实时 chat 与 game 报文分发，未知报文类型静默忽略
 /// - 附带单调递增 peersRevision，防止 Actor 重入导致的旧快照覆盖新状态
 public actor RoomSyncEngine {
     public static let protocolVersion = 1
@@ -57,6 +88,8 @@ public actor RoomSyncEngine {
     private let selfPresenceProvider: @Sendable () async -> PresenceData
     private let onChatMessageReceived: @Sendable (ChatItem) async -> Void
     private let onPeersChanged: @Sendable ([String: PeerState], UInt64) async -> Void
+    private let onGamePacketReceived: @Sendable (String, Int64, GameData) async -> Void
+    private let onGamePresenceRev: @Sendable (String, String, Int) async -> Void
 
     private var peers: [String: PeerState] = [:]
     private var peersRevision: UInt64 = 0
@@ -72,7 +105,9 @@ public actor RoomSyncEngine {
         clockMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
         selfPresenceProvider: @escaping @Sendable () async -> PresenceData,
         onChatMessageReceived: @escaping @Sendable (ChatItem) async -> Void,
-        onPeersChanged: @escaping @Sendable ([String: PeerState], UInt64) async -> Void = { _, _ in }
+        onPeersChanged: @escaping @Sendable ([String: PeerState], UInt64) async -> Void = { _, _ in },
+        onGamePacketReceived: @escaping @Sendable (String, Int64, GameData) async -> Void = { _, _, _ in },
+        onGamePresenceRev: @escaping @Sendable (String, String, Int) async -> Void = { _, _, _ in }
     ) {
         self.myUid = myUid
         self.sender = sender
@@ -81,6 +116,8 @@ public actor RoomSyncEngine {
         self.selfPresenceProvider = selfPresenceProvider
         self.onChatMessageReceived = onChatMessageReceived
         self.onPeersChanged = onPeersChanged
+        self.onGamePacketReceived = onGamePacketReceived
+        self.onGamePresenceRev = onGamePresenceRev
     }
 
     deinit {
@@ -169,6 +206,8 @@ public actor RoomSyncEngine {
             await handlePresence(packet)
         case PacketKinds.chat:
             await handleChat(packet)
+        case PacketKinds.game:
+            await handleGame(packet)
         default:
             break
         }
@@ -238,16 +277,34 @@ public actor RoomSyncEngine {
             let trimmed = stream.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }()
-        peers[packet.uid] = PeerState(
+        let gameUi: PeerGameUi? = {
+            guard let g = data.game, !g.sid.isEmpty, !g.gid.isEmpty else { return nil }
+            return PeerGameUi(sid: g.sid, gid: g.gid, role: g.role, phase: g.phase)
+        }()
+        let nextState = PeerState(
             uid: packet.uid,
             name: data.name,
             avatar: clampedAvatar,
             joinedAt: data.joinedAt,
             liveStream: cleanLiveStream,
             lastSeenAt: now,
-            speaking: existing?.speaking ?? false
+            speaking: existing?.speaking ?? false,
+            game: gameUi
         )
-        await emitPeersChanged()
+        let businessChanged = existing == nil ||
+            existing?.name != nextState.name ||
+            existing?.avatar != nextState.avatar ||
+            existing?.joinedAt != nextState.joinedAt ||
+            existing?.liveStream != nextState.liveStream ||
+            existing?.game != nextState.game
+
+        peers[packet.uid] = nextState
+        if businessChanged {
+            await emitPeersChanged()
+        }
+        if let g = data.game, g.role == GameRoles.host, let rev = g.rev, !g.sid.isEmpty {
+            await onGamePresenceRev(packet.uid, g.sid, rev)
+        }
     }
 
     private func handleChat(_ packet: DcPacket) async {
@@ -259,5 +316,54 @@ public actor RoomSyncEngine {
         let normalizedTs = item.ts > 0 ? item.ts : packet.ts
         let normalized = item.withNormalized(uid: normalizedUid, ts: normalizedTs)
         await onChatMessageReceived(normalized)
+    }
+
+    private func handleGame(_ packet: DcPacket) async {
+        guard !isStopped else { return }
+        guard let data = try? ProtocolJSON.decode(GameData.self, from: packet.d),
+              !data.sid.isEmpty,
+              !data.gid.isEmpty,
+              !data.t.isEmpty else {
+            return
+        }
+
+        // 即时更新远端成员的桌态，避免等待下一个 3 秒心跳才切换语音隔离
+        if let existing = peers[packet.uid] {
+            var updatedGame: PeerGameUi? = existing.game
+            var shouldUpdate = false
+            switch data.t {
+            case GameSubTypes.open:
+                updatedGame = PeerGameUi(sid: data.sid, gid: data.gid, role: GameRoles.host, phase: GamePhases.lobby)
+                shouldUpdate = true
+            case GameSubTypes.join:
+                updatedGame = PeerGameUi(sid: data.sid, gid: data.gid, role: GameRoles.player, phase: existing.game?.phase ?? GamePhases.lobby)
+                shouldUpdate = true
+            case GameSubTypes.leave:
+                if existing.game?.sid == data.sid {
+                    updatedGame = nil
+                    shouldUpdate = true
+                }
+            case GameSubTypes.close:
+                if existing.game?.sid == data.sid {
+                    updatedGame = nil
+                    shouldUpdate = true
+                }
+                // 房主关闭该桌时同步清理已知同桌成员的残留桌态
+                for (uid, peer) in peers where uid != packet.uid && peer.game?.sid == data.sid {
+                    peers[uid] = peer.withGame(nil)
+                    shouldUpdate = true
+                }
+            default:
+                break
+            }
+            if shouldUpdate && existing.game != updatedGame {
+                peers[packet.uid] = existing.withGame(updatedGame)
+                await emitPeersChanged()
+            } else if shouldUpdate {
+                await emitPeersChanged()
+            }
+        }
+
+        await onGamePacketReceived(packet.uid, packet.ts, data)
     }
 }

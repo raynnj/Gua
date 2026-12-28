@@ -14,6 +14,38 @@ public static class PacketKinds
 {
     public const string Presence = "presence";
     public const string Chat = "chat";
+    public const string Game = "game";
+}
+
+public static class GameSubTypes
+{
+    public const string Open = "open";
+    public const string Join = "join";
+    public const string Leave = "leave";
+    public const string Ready = "ready";
+    public const string Start = "start";
+    public const string Close = "close";
+    public const string Chat = "chat";
+    public const string Act = "act";
+    public const string State = "state";
+    public const string Priv = "priv";
+    public const string Evt = "evt";
+    public const string SyncReq = "sync_req";
+    public const string Stream = "stream";
+}
+
+public static class GameRoles
+{
+    public const string Host = "host";
+    public const string Player = "player";
+    public const string Spec = "spec";
+}
+
+public static class GamePhases
+{
+    public const string Lobby = "lobby";
+    public const string Playing = "playing";
+    public const string Ended = "ended";
 }
 
 public static class ChatTypes
@@ -37,11 +69,42 @@ public sealed record DcPacket(
     [property: JsonPropertyName("ts")] long Ts,
     [property: JsonPropertyName("d")] JsonElement D);
 
+public sealed record PresenceGameData(
+    [property: JsonPropertyName("sid")] string Sid,
+    [property: JsonPropertyName("gid")] string Gid,
+    [property: JsonPropertyName("role")] string Role = GameRoles.Player,
+    [property: JsonPropertyName("phase")] string Phase = GamePhases.Lobby,
+    [property: JsonPropertyName("rev"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Rev = null);
+
 public sealed record PresenceData(
     [property: JsonPropertyName("name")] string Name,
     [property: JsonPropertyName("avatar")] int Avatar,
     [property: JsonPropertyName("joinedAt")] long JoinedAt,
-    [property: JsonPropertyName("liveStream")] string? LiveStream = null);
+    [property: JsonPropertyName("liveStream")] string? LiveStream = null,
+    [property: JsonPropertyName("game"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] PresenceGameData? Game = null);
+
+public sealed record GameData(
+    [property: JsonPropertyName("sid")] string Sid,
+    [property: JsonPropertyName("gid")] string Gid,
+    [property: JsonPropertyName("t")] string T,
+    [property: JsonPropertyName("to"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? To = null,
+    [property: JsonPropertyName("rev"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Rev = null,
+    [property: JsonPropertyName("aid"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Aid = null,
+    [property: JsonPropertyName("p"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonElement? P = null);
+
+public sealed record GameChatPayload(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("avatar")] int Avatar,
+    [property: JsonPropertyName("text")] string Text);
+
+public sealed record GameChatItem(
+    string Id,
+    string Uid,
+    long Ts,
+    string Name,
+    int Avatar,
+    string Text);
 
 public sealed record TextBody(
     [property: JsonPropertyName("text")] string Text);

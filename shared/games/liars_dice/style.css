@@ -1,0 +1,354 @@
+.ld-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px 10px;
+  gap: 10px;
+  max-width: 680px;
+  width: 100%;
+  margin: 0 auto;
+  overflow: hidden;
+}
+
+/* 顶部玩家横条 */
+.ld-players {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  flex-shrink: 0;
+}
+
+.ld-player {
+  flex: 1;
+  min-width: 72px;
+  max-width: 124px;
+  background: var(--gua-surface);
+  border: 1px solid var(--gua-border);
+  border-radius: 12px;
+  padding: 7px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  position: relative;
+  transition: border-color 0.15s ease, transform 0.15s ease, opacity 0.15s ease;
+}
+
+.ld-player.turn {
+  border-color: var(--gua-accent-end);
+  box-shadow: 0 0 0 2px rgba(124, 92, 255, 0.25);
+}
+
+.ld-player.eliminated {
+  opacity: 0.42;
+}
+
+.ld-player .gua-avatar {
+  width: 32px;
+  height: 32px;
+}
+
+.ld-player-name {
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ld-player-meta {
+  font-size: 10px;
+  color: var(--gua-text-secondary);
+}
+
+.ld-turn-tag {
+  position: absolute;
+  top: -7px;
+  right: 6px;
+  background: linear-gradient(135deg, var(--gua-accent), var(--gua-accent-end));
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+/* 中央桌面区 */
+.ld-table {
+  flex: 1;
+  min-height: 0;
+  background: radial-gradient(circle at 50% 35%, #1d2336 0%, #131622 72%);
+  border: 1px solid var(--gua-border);
+  border-radius: 16px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.ld-status-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--gua-text-secondary);
+}
+
+.ld-bid-display {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+  padding: 6px 0;
+}
+
+.ld-bid-big {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: 0.5px;
+}
+
+.ld-bid-who {
+  font-size: 12px;
+  color: var(--gua-text-secondary);
+}
+
+/* SVG 骰子 */
+.ld-die {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  background: linear-gradient(145deg, #ffffff, #e2e8f0);
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ld-die.sm {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+}
+
+.ld-die.match {
+  box-shadow: 0 0 0 2.5px var(--gua-speaking), 0 4px 12px rgba(34, 197, 94, 0.35);
+}
+
+.ld-die.wild {
+  box-shadow: 0 0 0 2.5px var(--gua-amber), 0 4px 12px rgba(245, 158, 11, 0.35);
+}
+
+.ld-die.shake {
+  animation: ld-shake 0.35s ease;
+}
+
+@keyframes ld-shake {
+  0%, 100% { transform: rotate(0deg) scale(1); }
+  25% { transform: rotate(-10deg) scale(1.06); }
+  65% { transform: rotate(9deg) scale(1.04); }
+}
+
+/* 我的暗骰盅 */
+.ld-cup {
+  width: 100%;
+  background: rgba(13, 15, 22, 0.65);
+  border: 1px solid var(--gua-border);
+  border-radius: 14px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ld-cup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--gua-text-secondary);
+}
+
+.ld-cup-dice {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  flex-wrap: wrap;
+  min-height: 40px;
+  align-items: center;
+}
+
+.ld-cup-hidden {
+  font-size: 12px;
+  color: var(--gua-text-muted);
+  padding: 8px 0;
+}
+
+/* 揭晓开盅视图 */
+.ld-reveal-box {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ld-reveal-banner {
+  background: rgba(88, 101, 242, 0.16);
+  border: 1px solid rgba(124, 92, 255, 0.4);
+  border-radius: 12px;
+  padding: 10px 12px;
+  text-align: center;
+}
+
+.ld-reveal-banner.win {
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.4);
+}
+
+.ld-reveal-banner.lose {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.4);
+}
+
+.ld-reveal-title {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.ld-reveal-sub {
+  font-size: 12px;
+  color: var(--gua-text-secondary);
+  margin-top: 2px;
+}
+
+.ld-reveal-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ld-reveal-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: rgba(13, 15, 22, 0.55);
+  border: 1px solid var(--gua-border);
+  border-radius: 10px;
+  padding: 6px 10px;
+}
+
+.ld-reveal-user {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ld-reveal-user .gua-avatar {
+  width: 22px;
+  height: 22px;
+}
+
+.ld-reveal-dice {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+/* 底部操作面板 */
+.ld-controls {
+  flex-shrink: 0;
+  background: var(--gua-surface);
+  border: 1px solid var(--gua-border);
+  border-radius: 14px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ld-picker-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ld-qty-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ld-qty-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  font-size: 16px;
+}
+
+.ld-qty-val {
+  min-width: 44px;
+  text-align: center;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.ld-face-group {
+  display: inline-flex;
+  gap: 5px;
+}
+
+.ld-face-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 9px;
+  border: 1.5px solid var(--gua-border);
+  background: var(--gua-bg);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ld-face-btn.active {
+  border-color: var(--gua-accent-end);
+  background: rgba(124, 92, 255, 0.25);
+}
+
+.ld-action-row {
+  display: flex;
+  gap: 8px;
+}
+
+.ld-action-row .gua-btn {
+  flex: 1;
+  padding: 9px 12px;
+}
+
+.ld-wait-tip {
+  text-align: center;
+  font-size: 13px;
+  color: var(--gua-text-secondary);
+  padding: 6px 0;
+}

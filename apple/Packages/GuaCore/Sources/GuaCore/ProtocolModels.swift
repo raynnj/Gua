@@ -8,6 +8,35 @@ public enum AvatarSpec {
 public enum PacketKinds {
     public static let presence = "presence"
     public static let chat = "chat"
+    public static let game = "game"
+}
+
+public enum GameSubTypes {
+    public static let open = "open"
+    public static let join = "join"
+    public static let leave = "leave"
+    public static let ready = "ready"
+    public static let start = "start"
+    public static let close = "close"
+    public static let chat = "chat"
+    public static let act = "act"
+    public static let state = "state"
+    public static let priv = "priv"
+    public static let evt = "evt"
+    public static let syncReq = "sync_req"
+    public static let stream = "stream"
+}
+
+public enum GameRoles {
+    public static let host = "host"
+    public static let player = "player"
+    public static let spec = "spec"
+}
+
+public enum GamePhases {
+    public static let lobby = "lobby"
+    public static let playing = "playing"
+    public static let ended = "ended"
 }
 
 public enum ChatTypes {
@@ -112,21 +141,73 @@ public struct DcPacket: Codable, Sendable, Equatable {
     }
 }
 
+public struct PresenceGameData: Codable, Sendable, Equatable, Hashable {
+    public let sid: String
+    public let gid: String
+    public let role: String
+    public let phase: String
+    public let rev: Int?
+
+    public init(
+        sid: String,
+        gid: String,
+        role: String = GameRoles.player,
+        phase: String = GamePhases.lobby,
+        rev: Int? = nil
+    ) {
+        self.sid = sid
+        self.gid = gid
+        self.role = role
+        self.phase = phase
+        self.rev = rev
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sid, gid, role, phase, rev
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.sid = try container.decode(String.self, forKey: .sid)
+        self.gid = try container.decode(String.self, forKey: .gid)
+        self.role = try container.decodeIfPresent(String.self, forKey: .role) ?? GameRoles.player
+        self.phase = try container.decodeIfPresent(String.self, forKey: .phase) ?? GamePhases.lobby
+        self.rev = try container.decodeIfPresent(Int.self, forKey: .rev)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(sid, forKey: .sid)
+        try container.encode(gid, forKey: .gid)
+        try container.encode(role, forKey: .role)
+        try container.encode(phase, forKey: .phase)
+        try container.encodeIfPresent(rev, forKey: .rev)
+    }
+}
+
 public struct PresenceData: Codable, Sendable, Equatable {
     public let name: String
     public let avatar: Int
     public let joinedAt: Int64
     public let liveStream: String?
+    public let game: PresenceGameData?
 
-    public init(name: String, avatar: Int = 0, joinedAt: Int64, liveStream: String? = nil) {
+    public init(
+        name: String,
+        avatar: Int = 0,
+        joinedAt: Int64,
+        liveStream: String? = nil,
+        game: PresenceGameData? = nil
+    ) {
         self.name = name
         self.avatar = avatar
         self.joinedAt = joinedAt
         self.liveStream = liveStream
+        self.game = game
     }
 
     private enum CodingKeys: String, CodingKey {
-        case name, avatar, joinedAt, liveStream
+        case name, avatar, joinedAt, liveStream, game
     }
 
     public init(from decoder: Decoder) throws {
@@ -135,6 +216,7 @@ public struct PresenceData: Codable, Sendable, Equatable {
         self.avatar = try container.decodeIfPresent(Int.self, forKey: .avatar) ?? 0
         self.joinedAt = try container.decode(Int64.self, forKey: .joinedAt)
         self.liveStream = try container.decodeIfPresent(String.self, forKey: .liveStream)
+        self.game = try container.decodeIfPresent(PresenceGameData.self, forKey: .game)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -143,6 +225,94 @@ public struct PresenceData: Codable, Sendable, Equatable {
         try container.encode(avatar, forKey: .avatar)
         try container.encode(joinedAt, forKey: .joinedAt)
         try container.encode(liveStream, forKey: .liveStream)
+        try container.encodeIfPresent(game, forKey: .game)
+    }
+}
+
+public struct GameData: Codable, Sendable, Equatable {
+    public let sid: String
+    public let gid: String
+    public let t: String
+    public let to: String?
+    public let rev: Int?
+    public let aid: String?
+    public let p: JSONObject?
+
+    public init(
+        sid: String,
+        gid: String,
+        t: String,
+        to: String? = nil,
+        rev: Int? = nil,
+        aid: String? = nil,
+        p: JSONObject? = nil
+    ) {
+        self.sid = sid
+        self.gid = gid
+        self.t = t
+        self.to = to
+        self.rev = rev
+        self.aid = aid
+        self.p = p
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sid, gid, t, to, rev, aid, p
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(sid, forKey: .sid)
+        try container.encode(gid, forKey: .gid)
+        try container.encode(t, forKey: .t)
+        try container.encodeIfPresent(to, forKey: .to)
+        try container.encodeIfPresent(rev, forKey: .rev)
+        try container.encodeIfPresent(aid, forKey: .aid)
+        try container.encodeIfPresent(p, forKey: .p)
+    }
+}
+
+public struct GameChatPayload: Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let avatar: Int
+    public let text: String
+
+    public init(id: String, name: String, avatar: Int = 0, text: String) {
+        self.id = id
+        self.name = name
+        self.avatar = avatar
+        self.text = text
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, avatar, text
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.avatar = try container.decodeIfPresent(Int.self, forKey: .avatar) ?? 0
+        self.text = try container.decode(String.self, forKey: .text)
+    }
+}
+
+public struct GameChatItem: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let uid: String
+    public let ts: Int64
+    public let name: String
+    public let avatar: Int
+    public let text: String
+
+    public init(id: String, uid: String, ts: Int64, name: String, avatar: Int, text: String) {
+        self.id = id
+        self.uid = uid
+        self.ts = ts
+        self.name = name
+        self.avatar = avatar
+        self.text = text
     }
 }
 

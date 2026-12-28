@@ -2,6 +2,7 @@ using System.Collections.Specialized;
 using System.Diagnostics;
 using Gua.App.Helpers;
 using Gua.App.ViewModels;
+using Gua.Core.Assets;
 using Gua.Core.Engines;
 using Gua.Core.Protocol;
 using Microsoft.UI;
@@ -53,6 +54,7 @@ public sealed partial class RoomView : UserControl
     private int _sendErrorSeq;
     private int _audioMenuRequestSeq;
     private int _renderedMessageCount;
+    private GameSubRoomView? _gameSubRoomView;
     private readonly List<MemberRailEntry> _voiceRailEntries = [];
     private readonly List<MemberRailEntry> _fullscreenHostEntries = [];
     private readonly List<(MediaPlayerElement Element, MediaSource Source)> _chatVideoPlayers = [];
@@ -67,10 +69,12 @@ public sealed partial class RoomView : UserControl
         public required Button Button { get; init; }
         public required Border AvatarBorder { get; init; }
         public required Border LiveBadge { get; init; }
+        public required Border GameBadge { get; init; }
         public int AvatarId { get; set; }
         public string Name { get; set; } = string.Empty;
         public string? LiveStream { get; set; }
         public bool IsSpeaking { get; set; }
+        public bool InGame { get; set; }
         public RoomMemberItem Member { get; set; } = null!;
     }
 
@@ -172,6 +176,7 @@ public sealed partial class RoomView : UserControl
         {
             SetFullscreenMode(false);
         }
+        TearDownGameSubRoomView();
         FullscreenDanmakuErrorBanner.Visibility = Visibility.Collapsed;
         SendErrorBanner.Visibility = Visibility.Collapsed;
         ReleaseChatVideoPlayers();
@@ -315,6 +320,25 @@ public sealed partial class RoomView : UserControl
 
         BroadcastMenuItem.Text = _controller.IsBroadcastingLive ? "直播设置（直播中）" : "开播";
         PlusBroadcastDot.Visibility = _controller.IsBroadcastingLive ? Visibility.Visible : Visibility.Collapsed;
+        var activeTables = _controller.ActiveGameTables;
+        PlusGameDot.Visibility = (!_controller.IsBroadcastingLive && activeTables.Count > 0)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        // 外层右侧浮动小游戏胶囊（无活跃对局时完全隐藏）
+        if (activeTables.Count > 0 && _controller.ActiveSubRoom is null)
+        {
+            GameCapsuleButton.Visibility = Visibility.Visible;
+            GameCapsuleText.Text = activeTables.Count == 1
+                ? $"{activeTables[0].GameName} {activeTables[0].Players.Count}/{activeTables[0].MaxPlayers}"
+                : $"{activeTables.Count} 桌进行中";
+        }
+        else
+        {
+            GameCapsuleButton.Visibility = Visibility.Collapsed;
+        }
+
+        SyncGameSubRoomHost();
 
         // 直播看播区
         var isWatching = !string.IsNullOrWhiteSpace(_controller.WatchingStream);
@@ -356,6 +380,46 @@ public sealed partial class RoomView : UserControl
         _updatingSliders = false;
 
         RenderVoiceRail();
+    }
+
+    private void SyncGameSubRoomHost()
+    {
+        if (_controller.ActiveSubRoom is not null)
+        {
+            if (_isFullscreen)
+            {
+                SetFullscreenMode(false);
+            }
+            if (_gameSubRoomView is null)
+            {
+                _gameSubRoomView = new GameSubRoomView(_controller, target =>
+                {
+                    if (target is FrameworkElement fe)
+                    {
+                        _ = ShowAudioDeviceMenuAsync(fe);
+                    }
+                });
+                GameSubRoomHost.Children.Clear();
+                GameSubRoomHost.Children.Add(_gameSubRoomView);
+            }
+            GameSubRoomHost.Visibility = Visibility.Visible;
+            _gameSubRoomView.SyncAndLoad();
+        }
+        else
+        {
+            GameSubRoomHost.Visibility = Visibility.Collapsed;
+            TearDownGameSubRoomView();
+        }
+    }
+
+    private void TearDownGameSubRoomView()
+    {
+        if (_gameSubRoomView is not null)
+        {
+            _gameSubRoomView.Teardown();
+            _gameSubRoomView = null;
+        }
+        GameSubRoomHost.Children.Clear();
     }
 
     private void RenderVoiceRail()
@@ -432,7 +496,8 @@ public sealed partial class RoomView : UserControl
     private MemberRailEntry CreateMemberRailEntry(RoomMemberItem member, double size)
     {
         var grid = new Grid { Width = size + 6, Height = size + 6 };
-        var avatar = AvatarImageHelper.CreateAvatarCircle(_controller.Assets, member.AvatarId, size, member.IsSpeaking);
+        var showSpeaking = member.IsSpeaking && !member.InGame;
+        var avatar = AvatarImageHelper.CreateAvatarCircle(_controller.Assets, member.AvatarId, size, showSpeaking);
         grid.Children.Add(avatar);
 
         var isLive = !string.IsNullOrWhiteSpace(member.LiveStream);
@@ -450,6 +515,20 @@ public sealed partial class RoomView : UserControl
         };
         grid.Children.Add(badge);
 
+        var gameBadge = new Border
+        {
+            Width = 10,
+            Height = 10,
+            CornerRadius = new CornerRadius(5),
+            Background = new SolidColorBrush(Color.FromArgb(255, 0x8B, 0x5C, 0xF6)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(255, 0x0D, 0x0F, 0x16)),
+            BorderThickness = new Thickness(1.5),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Visibility = (!isLive && member.InGame) ? Visibility.Visible : Visibility.Collapsed,
+        };
+        grid.Children.Add(gameBadge);
+
         var btn = new Button
         {
             Padding = new Thickness(0),
@@ -465,14 +544,22 @@ public sealed partial class RoomView : UserControl
             Button = btn,
             AvatarBorder = avatar,
             LiveBadge = badge,
+            GameBadge = gameBadge,
             AvatarId = member.AvatarId,
             Name = member.Name,
             LiveStream = member.LiveStream,
-            IsSpeaking = member.IsSpeaking,
+            IsSpeaking = showSpeaking,
+            InGame = member.InGame,
             Member = member,
         };
 
-        ToolTipService.SetToolTip(btn, isLive ? $"{member.Name}（直播中，点击观看）" : member.Name);
+        ToolTipService.SetToolTip(
+            btn,
+            isLive
+                ? $"{member.Name}（直播中，点击观看）"
+                : member.InGame
+                    ? $"{member.Name}（小游戏中）"
+                    : member.Name);
         btn.Click += (_, _) =>
         {
             if (!string.IsNullOrWhiteSpace(entry.Member.LiveStream))
@@ -486,27 +573,38 @@ public sealed partial class RoomView : UserControl
     private void UpdateMemberRailEntry(MemberRailEntry entry, RoomMemberItem member)
     {
         entry.Member = member;
+        var showSpeaking = member.IsSpeaking && !member.InGame;
 
         if (entry.AvatarId != member.AvatarId)
         {
             entry.AvatarId = member.AvatarId;
-            entry.IsSpeaking = member.IsSpeaking;
-            AvatarImageHelper.UpdateAvatarCircle(entry.AvatarBorder, _controller.Assets, member.AvatarId, member.IsSpeaking);
+            entry.IsSpeaking = showSpeaking;
+            AvatarImageHelper.UpdateAvatarCircle(entry.AvatarBorder, _controller.Assets, member.AvatarId, showSpeaking);
         }
-        else if (entry.IsSpeaking != member.IsSpeaking)
+        else if (entry.IsSpeaking != showSpeaking)
         {
-            entry.IsSpeaking = member.IsSpeaking;
-            AvatarImageHelper.UpdateSpeakingBorder(entry.AvatarBorder, member.IsSpeaking);
+            entry.IsSpeaking = showSpeaking;
+            AvatarImageHelper.UpdateSpeakingBorder(entry.AvatarBorder, showSpeaking);
         }
 
         var wasLive = !string.IsNullOrWhiteSpace(entry.LiveStream);
         var isLive = !string.IsNullOrWhiteSpace(member.LiveStream);
-        if (wasLive != isLive || !string.Equals(entry.Name, member.Name, StringComparison.Ordinal))
+        if (wasLive != isLive ||
+            entry.InGame != member.InGame ||
+            !string.Equals(entry.Name, member.Name, StringComparison.Ordinal))
         {
             entry.Name = member.Name;
             entry.LiveStream = member.LiveStream;
+            entry.InGame = member.InGame;
             entry.LiveBadge.Visibility = isLive ? Visibility.Visible : Visibility.Collapsed;
-            ToolTipService.SetToolTip(entry.Button, isLive ? $"{member.Name}（直播中，点击观看）" : member.Name);
+            entry.GameBadge.Visibility = (!isLive && member.InGame) ? Visibility.Visible : Visibility.Collapsed;
+            ToolTipService.SetToolTip(
+                entry.Button,
+                isLive
+                    ? $"{member.Name}（直播中，点击观看）"
+                    : member.InGame
+                        ? $"{member.Name}（小游戏中）"
+                        : member.Name);
         }
         else
         {
@@ -1166,9 +1264,17 @@ public sealed partial class RoomView : UserControl
         _controller.SetVoiceVolume((float)(e.NewValue / 100.0));
     }
 
-    private async void OnAudioDeviceMenuRequested(object sender, RightTappedRoutedEventArgs e)
+    private void OnAudioDeviceMenuRequested(object sender, RightTappedRoutedEventArgs e)
     {
-        if (sender is not FrameworkElement target || _controller.LifecycleState != RoomLifecycleState.InRoom) return;
+        if (sender is FrameworkElement target)
+        {
+            _ = ShowAudioDeviceMenuAsync(target);
+        }
+    }
+
+    private async Task ShowAudioDeviceMenuAsync(FrameworkElement target)
+    {
+        if (_controller.LifecycleState != RoomLifecycleState.InRoom) return;
         var sessionSeq = _controller.CurrentSessionSeq;
         var reqSeq = ++_audioMenuRequestSeq;
 
@@ -1534,6 +1640,205 @@ public sealed partial class RoomView : UserControl
         finally
         {
             _broadcastDialogOpening = false;
+        }
+    }
+
+    private void OnOpenGamePickerClick(object sender, RoutedEventArgs e)
+    {
+        if (_controller.LifecycleState != RoomLifecycleState.InRoom || _controller.ActiveSubRoom is not null)
+        {
+            return;
+        }
+        _ = ShowGamePickerDialogAsync();
+    }
+
+    private async Task ShowGamePickerDialogAsync()
+    {
+        var sessionSeq = _controller.CurrentSessionSeq;
+        GameManifestEntry? selectedNewGame = null;
+        ActiveGameTable? selectedTable = null;
+
+        var dialog = new ContentDialog
+        {
+            Title = "小游戏",
+            CloseButtonText = "关闭",
+        };
+
+        var body = new StackPanel { Spacing = 14, Width = 420 };
+        var tables = _controller.ActiveGameTables;
+        if (tables.Count > 0)
+        {
+            body.Children.Add(new TextBlock
+            {
+                Text = $"房间进行中（{tables.Count} 桌）",
+                FontSize = 13,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 0xC4, 0xB5, 0xFD)),
+            });
+
+            foreach (var table in tables)
+            {
+                var captured = table;
+                var phaseText = string.Equals(table.Phase, GamePhases.Lobby, StringComparison.Ordinal)
+                    ? "等待开始"
+                    : string.Equals(table.Phase, GamePhases.Playing, StringComparison.Ordinal)
+                        ? "对局中"
+                        : "本局已结束";
+                var specSuffix = table.SpectatorCount > 0 ? $" · {table.SpectatorCount}人观战" : string.Empty;
+
+                var rowGrid = new Grid { ColumnSpacing = 10 };
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var info = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+                info.Children.Add(new TextBlock
+                {
+                    Text = $"{table.GameName} · {table.Players.Count}/{table.MaxPlayers}人",
+                    FontSize = 14,
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 0xF1, 0xF5, 0xF9)),
+                });
+                info.Children.Add(new TextBlock
+                {
+                    Text = $"{phaseText}{specSuffix}",
+                    FontSize = 12,
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
+                });
+                rowGrid.Children.Add(info);
+
+                var joinBtn = new Button
+                {
+                    Content = table.CanJoinAsPlayer ? "加入" : "观战",
+                    FontSize = 12,
+                    Padding = new Thickness(14, 6, 14, 6),
+                    CornerRadius = new CornerRadius(10),
+                    Background = new SolidColorBrush(table.CanJoinAsPlayer
+                        ? Color.FromArgb(255, 0x7C, 0x3A, 0xED)
+                        : Color.FromArgb(255, 0x33, 0x41, 0x55)),
+                    Foreground = new SolidColorBrush(Colors.White),
+                    BorderThickness = new Thickness(0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                joinBtn.Click += (_, _) =>
+                {
+                    selectedTable = captured;
+                    dialog.Hide();
+                };
+                Grid.SetColumn(joinBtn, 1);
+                rowGrid.Children.Add(joinBtn);
+
+                body.Children.Add(new Border
+                {
+                    Background = new SolidColorBrush(Color.FromArgb(255, 0x18, 0x1C, 0x2B)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(60, 0x8B, 0x5C, 0xF6)),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(12),
+                    Padding = new Thickness(12, 10, 12, 10),
+                    Child = rowGrid,
+                });
+            }
+        }
+
+        body.Children.Add(new TextBlock
+        {
+            Text = "开一局新游戏",
+            FontSize = 13,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 0xCB, 0xD5, 0xE1)),
+        });
+
+        if (_controller.Assets.Games.Count == 0)
+        {
+            body.Children.Add(new TextBlock
+            {
+                Text = "暂无可用小游戏",
+                FontSize = 13,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
+            });
+        }
+        else
+        {
+            foreach (var game in _controller.Assets.Games)
+            {
+                var captured = game;
+                var cardGrid = new Grid { ColumnSpacing = 12 };
+                cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var iconPath = Path.Combine(_controller.Assets.SharedRootDir, "games", game.Icon.Replace('/', Path.DirectorySeparatorChar));
+                UIElement iconEl = File.Exists(iconPath)
+                    ? new Image { Width = 40, Height = 40, Source = new SvgImageSource(new Uri(iconPath)) }
+                    : new FontIcon { Glyph = "\uE7FC", FontSize = 24, Foreground = new SolidColorBrush(Color.FromArgb(255, 0xA7, 0x8B, 0xFA)) };
+                cardGrid.Children.Add(new Border
+                {
+                    Width = 46,
+                    Height = 46,
+                    CornerRadius = new CornerRadius(12),
+                    Background = new SolidColorBrush(Color.FromArgb(40, 0x7C, 0x3A, 0xED)),
+                    Child = iconEl,
+                });
+
+                var meta = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+                meta.Children.Add(new TextBlock
+                {
+                    Text = $"{game.Name}（{game.MinPlayers}~{game.MaxPlayers}人）",
+                    FontSize = 14,
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 0xF1, 0xF5, 0xF9)),
+                });
+                meta.Children.Add(new TextBlock
+                {
+                    Text = game.Subtitle,
+                    FontSize = 12,
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 0x94, 0xA3, 0xB8)),
+                    TextWrapping = TextWrapping.Wrap,
+                });
+                Grid.SetColumn(meta, 1);
+                cardGrid.Children.Add(meta);
+
+                var startBtn = new Button
+                {
+                    Content = "开桌",
+                    FontSize = 12,
+                    Padding = new Thickness(14, 6, 14, 6),
+                    CornerRadius = new CornerRadius(10),
+                    Background = new SolidColorBrush(Color.FromArgb(255, 0x7C, 0x3A, 0xED)),
+                    Foreground = new SolidColorBrush(Colors.White),
+                    BorderThickness = new Thickness(0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                startBtn.Click += (_, _) =>
+                {
+                    selectedNewGame = captured;
+                    dialog.Hide();
+                };
+                Grid.SetColumn(startBtn, 2);
+                cardGrid.Children.Add(startBtn);
+
+                body.Children.Add(new Border
+                {
+                    Background = new SolidColorBrush(Color.FromArgb(255, 0x14, 0x17, 0x22)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(12),
+                    Padding = new Thickness(12, 10, 12, 10),
+                    Child = cardGrid,
+                });
+            }
+        }
+
+        dialog.Content = new ScrollViewer { MaxHeight = 440, Content = body };
+        await ShowDialogSafeAsync(dialog);
+
+        if (!_controller.IsInRoom || _controller.CurrentSessionSeq != sessionSeq) return;
+        if (selectedTable is not null)
+        {
+            _controller.JoinGameSubRoom(selectedTable);
+        }
+        else if (selectedNewGame is not null)
+        {
+            _controller.CreateGameSubRoom(selectedNewGame);
         }
     }
 }

@@ -65,6 +65,7 @@ GUA_API int32_t GUA_CALL gua_artc_leave_channel(void* handle);
 GUA_API int32_t GUA_CALL gua_artc_mute_local_mic(void* handle, int32_t muted);
 GUA_API int32_t GUA_CALL gua_artc_set_deafened(void* handle, int32_t deafened);
 GUA_API int32_t GUA_CALL gua_artc_set_playout_volume(void* handle, int32_t volume_percent);
+GUA_API int32_t GUA_CALL gua_artc_mute_remote_audio(void* handle, const char* uid, int32_t muted);
 GUA_API int32_t GUA_CALL gua_artc_send_data_channel(void* handle, const uint8_t* data, int32_t length);
 
 // Returns UTF-8 JSON array: [{"id":"...","name":"..."}]
