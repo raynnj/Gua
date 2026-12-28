@@ -3,6 +3,7 @@ import SwiftUI
 import WebKit
 
 /// 将 Bundle 内 `SharedWeb/` 目录映射为 `gua-local://app/` 同源资源，供离线小游戏加载 ES Module 与 SVG 头像。
+@MainActor
 private final class GuaLocalSchemeHandler: NSObject, WKURLSchemeHandler {
     static let scheme = "gua-local"
     private let rootUrl: URL?
@@ -77,6 +78,7 @@ private final class GuaLocalSchemeHandler: NSObject, WKURLSchemeHandler {
 }
 
 /// 防止 WKUserContentController 强引用 Coordinator 导致内存泄漏的弱代理。
+@MainActor
 private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
     private weak var target: (any WKScriptMessageHandler)?
 
@@ -108,14 +110,6 @@ public final class GuaGameWebCoordinator: NSObject, WKScriptMessageHandler, WKNa
         super.init()
         self.outboundToken = viewModel.addGameWebOutboundHandler { [weak self] json in
             self?.deliverToWeb(json)
-        }
-    }
-
-    deinit {
-        if let token = outboundToken, let vm = boundViewModel {
-            Task { @MainActor in
-                vm.removeGameWebOutboundHandler(token)
-            }
         }
     }
 
@@ -169,29 +163,24 @@ public final class GuaGameWebCoordinator: NSObject, WKScriptMessageHandler, WKNa
 
     public func webView(
         _ webView: WKWebView,
-        decidePolicyFor navigationAction: WKNavigationAction,
-        decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
-    ) {
+        decidePolicyFor navigationAction: WKNavigationAction
+    ) async -> WKNavigationActionPolicy {
         let scheme = navigationAction.request.url?.scheme?.lowercased()
-        if scheme == GuaLocalSchemeHandler.scheme || scheme == "about" {
-            decisionHandler(.allow)
-        } else {
-            decisionHandler(.cancel)
-        }
+        return (scheme == GuaLocalSchemeHandler.scheme || scheme == "about") ? .allow : .cancel
     }
 
     public func webView(
         _ webView: WKWebView,
-        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
-        initiatedByFrame frame: WKFrameInfo,
-        type: WKMediaCaptureType,
-        decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void
-    ) {
+        decideMediaCapturePermissionsFor origin: WKSecurityOrigin,
+        initiatedBy frame: WKFrameInfo,
+        type: WKMediaCaptureType
+    ) async -> WKPermissionDecision {
         // 严禁小游戏网页申请麦克风/摄像头权限，确保 ARTC 语音通道纯净
-        decisionHandler(.deny)
+        .deny
     }
 }
 
+@MainActor
 private func makeConfiguredGameWebView(coordinator: GuaGameWebCoordinator) -> WKWebView {
     let config = WKWebViewConfiguration()
     config.setURLSchemeHandler(GuaLocalSchemeHandler(), forURLScheme: GuaLocalSchemeHandler.scheme)

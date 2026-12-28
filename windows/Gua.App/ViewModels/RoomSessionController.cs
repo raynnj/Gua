@@ -1571,7 +1571,7 @@ public sealed class RoomSessionController : IDisposable
         var sender = Volatile.Read(ref _sender);
         if (active is null || sender is null) return false;
         var trimmed = rawText.Trim();
-        if (!MessageValidator.IsGameChatWithinLimit(trimmed)) return false;
+        if (!MessageValidator.ValidateGameChatMessage(trimmed).Ok) return false;
         var profile = _profile;
         if (string.IsNullOrWhiteSpace(profile.Uid)) return false;
 

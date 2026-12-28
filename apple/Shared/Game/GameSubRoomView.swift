@@ -18,7 +18,7 @@ public struct GameSubRoomView<TrailingControls: View>: View {
     public init(
         viewModel: RoomViewModel,
         subRoom: ActiveSubRoomUi,
-        @ViewBuilder trailingControls: () -> TrailingControls = { EmptyView() }
+        @ViewBuilder trailingControls: () -> TrailingControls
     ) {
         self.viewModel = viewModel
         self.subRoom = subRoom
@@ -303,6 +303,14 @@ public struct GameSubRoomView<TrailingControls: View>: View {
         if viewModel.sendSubRoomChat(trimmed) {
             chatInput = ""
             showEmojiPanel = false
+        }
+    }
+}
+
+public extension GameSubRoomView where TrailingControls == EmptyView {
+    init(viewModel: RoomViewModel, subRoom: ActiveSubRoomUi) {
+        self.init(viewModel: viewModel, subRoom: subRoom) {
+            EmptyView()
         }
     }
 }
